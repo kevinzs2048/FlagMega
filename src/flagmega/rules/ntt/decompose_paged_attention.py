@@ -179,6 +179,25 @@ def paged_attention_split_plan(placements, work: PagedAttentionWork):
     return axis, extent
 
 
+def single_participant_split_plan(placements):
+    """One split for a target whose only participant owns the whole context.
+
+    Used only when the target opts in (e.g. one DSP): the partial covers the
+    whole context and the combine normalizes it. Any mesh with more than one
+    participant still needs a real split plan.
+    """
+
+    placements = tuple(placements)
+    if not placements or any(math.prod(placement.hierarchy) != 1 for placement in placements):
+        raise ValueError("Single-participant paged-attention decomposition requires one participant per placement.")
+    rank = placements[0].rank
+    axes = [axis for axis in range(rank)
+            if all(placement.rank == rank and placement.is_physical_block_axis(axis) for placement in placements)]
+    if not axes:
+        raise ValueError("Single-participant paged-attention decomposition requires a physical block axis.")
+    return axes[0], 1
+
+
 def _admissible_split_axes(placements, rank: int) -> list[tuple[int, int]]:
     candidates: list[tuple[int, int]] = []
     for axis in range(rank):
@@ -238,8 +257,8 @@ def decompose_paged_attention_rule(
 
     if split_hierarchy_axis < 0:
         raise ValueError("split_hierarchy_axis must be non-negative.")
-    if split_count <= 1:
-        raise ValueError("split_count must be greater than one.")
+    if split_count < 1:
+        raise ValueError("split_count must be positive.")
     pattern = F.nn.is_paged_attention(
         wildcard("q"),
         wildcard("state"),
@@ -319,6 +338,7 @@ def decompose_paged_attention_rule(
 
 
 __all__ = [
+    "single_participant_split_plan",
     "PagedAttentionWork",
     "decompose_paged_attention_rule",
     "paged_attention_split_plan",

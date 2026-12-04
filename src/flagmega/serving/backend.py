@@ -12,6 +12,7 @@ from pathlib import Path
 import time
 
 from .sampling import SamplingConfig, sample_logits
+from flagmega.runtime.device import device_runtime
 
 
 class ArtifactBackend:
@@ -60,8 +61,9 @@ class ArtifactBackend:
             # Prepared compiler scratch is stream-owned; the capture needs its
             # own binding, separate from the eager compilation launch.
             self._prepare()
-            self.graph = torch.cuda.CUDAGraph()
-            with self._device_context(), torch.cuda.graph(self.graph):
+            runtime = device_runtime(self.device)
+            self.graph = runtime.new_graph()
+            with self._device_context(), runtime.graph_capture(self.graph):
                 self._launch()
         for _ in range(warmups):
             self.state.seq_lens.zero_()
@@ -91,7 +93,7 @@ class ArtifactBackend:
 
     def _device_context(self):
         import torch
-        return torch.cuda.device(self.device) if self.device.type == "cuda" else nullcontext()
+        return device_runtime(self.device).device_scope(self.device) if self.device.type == "cuda" else nullcontext()
 
     def _prepare_on_device(self):
         if self._builtin_token:
@@ -160,7 +162,7 @@ class ArtifactBackend:
     def synchronize(self):
         if self.device.type == "cuda":
             import torch
-            torch.cuda.current_stream(self.device).synchronize()
+            device_runtime(self.device).current_stream(self.device).synchronize()
 
     def info(self):
         import torch
@@ -172,12 +174,12 @@ class ArtifactBackend:
             serving_source.update(source.read_bytes())
         return {"backend": "flagmega", "prefill": "compiled_token_scan", "vllm": False,
                 "device": str(self.device),
-                "gpu": torch.cuda.get_device_name(self.device) if self.device.type == "cuda" else None,
+                "gpu": device_runtime(self.device).device_name(self.device) if self.device.type == "cuda" else None,
                 "cuda_graph": self.graph is not None, "capacity": self.capacity,
                 "num_layers": self.model.state_config.num_layers, "vocab_size": self.vocab_size,
                 "load_ms": self.load_ms, "prepare_ms": self.prepare_ms,
-                "allocated_bytes": torch.cuda.memory_allocated(self.device) if self.device.type == "cuda" else None,
-                "peak_allocated_bytes": torch.cuda.max_memory_allocated(self.device) if self.device.type == "cuda" else None,
+                "allocated_bytes": device_runtime(self.device).memory_allocated(self.device) if self.device.type == "cuda" else None,
+                "peak_allocated_bytes": device_runtime(self.device).max_memory_allocated(self.device) if self.device.type == "cuda" else None,
                 # The generated source's filename depends on the codegen
                 # backend (`generated_kernels.py` for Triton, `.cpp` for the
                 # C++/FTT backend), so take it from the manifest's own codegen

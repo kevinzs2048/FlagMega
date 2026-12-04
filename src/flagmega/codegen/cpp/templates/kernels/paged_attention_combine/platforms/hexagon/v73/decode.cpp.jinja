@@ -1,0 +1,4 @@
+// flagmega-kernel: paged_attention_combine/decode platform=hexagon/v73
+{% if render_calls is defined %}
+{% include "kernels/paged_attention_combine/platforms/hexagon/v73/_function.cpp.jinja" %}
+{% endif %}

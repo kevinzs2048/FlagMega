@@ -18,7 +18,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if call.family == "paged_attention_gated_combine" %}
     auto *const ftt_gate = {{ call.gate | cppexpr }};
 {% endif %}
-{{ entry.strided_loop("attention_output_offsets", call.local_capacity) }} {
+{{ entry.parallel_loop("attention_output_offsets", call.local_capacity) }} {
         if (!(({{ call.active | cppexpr }})
               && ({{ call.writer_active | cppexpr }}))) {
             continue;
@@ -88,6 +88,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         ftt_result[{{ call.result_offset | cppexpr }}] =
             ftt::store_as(ftt_result, attention_merged);
     }
+{{ entry.parallel_loop_end() }}
 }
 
 

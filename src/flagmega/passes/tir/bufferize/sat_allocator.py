@@ -9,7 +9,10 @@ from heapq import heappop, heappush
 from math import isfinite
 from time import perf_counter
 
-from ortools.sat.python import cp_model
+try:
+    from ortools.sat.python import cp_model
+except ImportError:
+    cp_model = None
 
 from flagmega.errors import IRVerificationError
 from flagmega.ir.bufferization import MemorySpace

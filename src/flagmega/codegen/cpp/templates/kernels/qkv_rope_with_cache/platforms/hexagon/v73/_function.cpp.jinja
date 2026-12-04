@@ -1,0 +1,442 @@
+#include <ftt/arch/hexagon/pool.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "qkv_rope_with_cache" and call.variant == "decode" %}
+{# Q/K normalization + RoPE + KV cache write, fused.
+
+   Q and K share the whole body and differ only in their destination: Q writes
+   the attention input, K writes the cache line. V is copied straight through.
+
+   The rounding sequence is the numerical contract and is reproduced exactly:
+   the normalized unit is rounded to the intermediate dtype (when
+   `round_before_scale` is set), the scaled value is rounded again, and only
+   then does RoPE multiply in fp32. Collapsing any of these changes results.
+
+   The rotation pairs `x[i]` with its partner at `partner_offset`, which the
+   renderer computes -- it is Qwen3's half-split convention, where the partner
+   of lane i is lane i + rotary_dim/2, not the adjacent lane. The sign flip
+   applies to the first half only. #}
+{# Each token writes its own cache slot: chunk base position + its sequence
+   coordinate, as the Triton kernel's cache.position macro. #}
+{% macro cache_position(prefix, token) %}
+                    const ftt::dim_t {{ prefix }}_cache_token_position =
+                        qkv_cache_position + ({{ token | cppexpr }});
+                    const ftt::dim_t {{ prefix }}_cache_block_offset =
+                        {{ prefix }}_cache_token_position % {{ call.block_size }}LL;
+                    const ftt::dim_t {{ prefix }}_cache_physical_block = static_cast<ftt::dim_t>(
+                        ftt_block_table[{{ prefix }}_cache_token_position / {{ call.block_size }}LL]);
+{% endmacro %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_sequence_lengths = {{ call.sequence_lengths | cppexpr }};
+    auto *const ftt_block_table = {{ call.block_table | cppexpr }};
+    auto *const ftt_kv_cache = {{ call.kv_cache | cppexpr }};
+    const ftt::dim_t qkv_cache_position =
+        static_cast<ftt::dim_t>(ftt_sequence_lengths[0]);
+    const ftt::dim_t qkv_cache_logical_block =
+        qkv_cache_position / {{ call.block_size }}LL;
+    const ftt::dim_t qkv_cache_block_offset =
+        qkv_cache_position % {{ call.block_size }}LL;
+    const ftt::dim_t qkv_cache_physical_block =
+        static_cast<ftt::dim_t>(ftt_block_table[qkv_cache_logical_block]);
+    (void)qkv_cache_block_offset;
+    (void)qkv_cache_physical_block;
+{% for head in (call.q, call.k) %}
+{% set prefix = "qkv_q" if loop.first else "qkv_k" %}
+    {
+        auto *const ftt_{{ prefix }}_input = {{ head.input | cppexpr }};
+        auto *const ftt_{{ prefix }}_stats = {{ head.stats | cppexpr }};
+        auto *const ftt_{{ prefix }}_scale = {{ head.scale | cppexpr }};
+        auto *const ftt_{{ prefix }}_bias = {{ head.bias | cppexpr }};
+        auto *const ftt_{{ prefix }}_cosine = {{ head.cosine | cppexpr }};
+        auto *const ftt_{{ prefix }}_sine = {{ head.sine | cppexpr }};
+{% if loop.first %}
+        auto *const ftt_{{ prefix }}_output = {{ head.output | cppexpr }};
+{% endif %}
+        bool ftt_{{ prefix }}_done = false;
+{% set ftt_rot = head.rotary_dim | default(head.head_dim) %}
+{% if not head.round_before_scale and head.head_dim % 32 == 0 and head.apply_capacity == head.head_dim and ftt_rot % 64 == 0 and ftt_rot <= head.head_dim %}
+        {
+            // Every row dense (input, scale, bias, rotary tables, {{ "output" if loop.first else "cache" }} at a row
+            // base + dimension; the partner at its half-split position; every element
+            // active; checked once, offsets kept): the row on HVX. FP32 rounding may
+            // differ from the scalar loop (no contraction across the vector ops).
+            constexpr ftt::dim_t ftt_dim = {{ head.head_dim }}LL, ftt_rot = {{ ftt_rot }}LL;
+            static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+            static bool ftt_has_bias;
+            static ftt::dim_t ftt_in[{{ head.outer_capacity }}], ftt_cos[{{ head.outer_capacity }}], ftt_dst[{{ head.outer_capacity }}];
+            static ftt::dim_t ftt_sq[{{ head.outer_capacity }}]{% if head.use_mean %}, ftt_sm[{{ head.outer_capacity }}]{% endif %};
+{% if not loop.first %}
+            // The cache rows on HVX too when each is contiguous and FP16 (checked once).
+            static bool ftt_cache_rows;
+{% endif %}
+            if (!ftt_dense) {
+{% if not loop.first %}
+                ftt_cache_rows = ftt::dim_t(ftt_dim % 64) == 0
+                    && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_kv_cache)>>, _Float16>;
+{% endif %}
+                bool ok = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_input)>>, float>
+                    && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_scale)>>, float>
+                    && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_bias)>>, float>
+                    && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_cosine)>>, float>
+                    && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_sine)>>, float>
+{% if loop.first %}
+                    && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_output)>>, float>
+{% endif %}
+                    ;
+                ftt_has_bias = false;
+                if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_bias)>>, float>) {
+                    const float *const bp = reinterpret_cast<const float *>(ftt_{{ prefix }}_bias);
+                    for (ftt::dim_t e = 0; e < ftt_dim; ++e) if (bp[e] != 0.0f) { ftt_has_bias = true; break; }
+                }
+                for (ftt::dim_t {{ prefix }}_outer_index = 0; ok && {{ prefix }}_outer_index < {{ head.outer_capacity }}LL; ++{{ prefix }}_outer_index) {
+                    ok = ({{ head.compute_active | cppexpr }}) && ({{ head.stats_active | cppexpr }});
+                    ftt_sq[{{ prefix }}_outer_index] = {{ head.stats_square_sum_offset | cppexpr }};
+{% if head.use_mean %}
+                    ftt_sm[{{ prefix }}_outer_index] = {{ head.stats_sum_offset | cppexpr }};
+{% endif %}
+                    for (ftt::dim_t {{ prefix }}_element_offsets = 0; ok && {{ prefix }}_element_offsets < ftt_dim; ++{{ prefix }}_element_offsets) {
+                        const ftt::dim_t e = {{ prefix }}_element_offsets;
+                        const ftt::dim_t partner = e < ftt_rot ? (e < ftt_rot / 2 ? e + ftt_rot / 2 : e - ftt_rot / 2) : e;
+                        const ftt::dim_t in = {{ head.input_offset | cppexpr }};
+                        if (e == 0) ftt_in[{{ prefix }}_outer_index] = in;
+                        ok = ({{ head.apply_active | cppexpr }}) && in == ftt_in[{{ prefix }}_outer_index] + e
+                            && ({{ head.partner_offset | cppexpr }}) == ftt_in[{{ prefix }}_outer_index] + partner
+                            && ({{ head.scale_offset | cppexpr }}) == e && ({{ head.bias_offset | cppexpr }}) == e
+                            && ({{ head.partner_scale_offset | cppexpr }}) == partner && ({{ head.partner_bias_offset | cppexpr }}) == partner
+                            && ({{ head.dimension | cppexpr }}) == e;
+                        if (ok && e < ftt_rot) {
+                            const ftt::dim_t c = {{ head.cosine_offset | cppexpr }};
+                            if (e == 0) ftt_cos[{{ prefix }}_outer_index] = c;
+                            ok = c == ftt_cos[{{ prefix }}_outer_index] + e && ({{ head.sine_offset | cppexpr }}) == c;
+                        }
+{% if loop.first %}
+                        if (ok) {
+                            const ftt::dim_t o = {{ head.output_offset | cppexpr }};
+                            if (e == 0) ftt_dst[{{ prefix }}_outer_index] = o;
+                            ok = ({{ head.output_active | cppexpr }}) && ({{ head.writer_active | cppexpr }}) && o == ftt_dst[{{ prefix }}_outer_index] + e;
+                        }
+{% else %}
+                        if (ok && ftt_cache_rows) {  // the cache row at its dimension-0 offset + dimension
+                            if (!({{ head.writer_active | cppexpr }})) {
+                                ftt_cache_rows = false;
+                            } else {
+{{ cache_position(prefix, head.cache_token) }}
+                                const ftt::dim_t o = {{ head.cache_offset | cppexpr }};
+                                if (e == 0) ftt_dst[{{ prefix }}_outer_index] = o;
+                                else if (o != ftt_dst[{{ prefix }}_outer_index] + e) ftt_cache_rows = false;
+                            }
+                        }
+{% endif %}
+                    }
+                }
+                ftt_dense = ok ? 1 : -1;
+            }
+            if (ftt_dense > 0) {
+                const bool has_bias = ftt_has_bias;
+                ftt::hexagon::parallel_for({{ head.outer_capacity }}LL, [&](ftt::dim_t ftt_outer_begin, ftt::dim_t ftt_outer_end) {
+                    // Hoist small per-head scale/bias vectors out of the row loop (loaded once per thread!).
+                    HVX_Vector scale_v[ftt_dim / 32], bias_v[ftt_dim / 32];
+                    for (ftt::dim_t i = 0; i < ftt_dim / 32; ++i) {
+                        scale_v[i] = *reinterpret_cast<const HVX_UVector *>(reinterpret_cast<const float *>(ftt_{{ prefix }}_scale) + 32 * i);
+                        if (has_bias) bias_v[i] = *reinterpret_cast<const HVX_UVector *>(reinterpret_cast<const float *>(ftt_{{ prefix }}_bias) + 32 * i);
+                    }
+                    const HVX_Vector sign_mask = Q6_V_vsplat_R(static_cast<int>(0x80000000u));
+                    // Prefetch head rows into L2 four rows ahead.
+                    auto ftt_fetch = [&](ftt::dim_t row) {
+                        if (row < ftt_outer_end)
+                            Q6_l2fetch_AP(const_cast<float *>(reinterpret_cast<const float *>(ftt_{{ prefix }}_input) + ftt_in[row]),
+                                          (uint64_t(ftt_dim * 4) << 32) | (uint64_t(ftt_dim * 4) << 16) | 1u);
+                    };
+                    for (ftt::dim_t k = 0; k < 4; ++k) ftt_fetch(ftt_outer_begin + k);
+                    for (ftt::dim_t {{ prefix }}_outer_index = ftt_outer_begin; {{ prefix }}_outer_index < ftt_outer_end; ++{{ prefix }}_outer_index) {
+                        const ftt::dim_t row = {{ prefix }}_outer_index;
+                        ftt_fetch(row + 4);
+{% if head.use_mean %}
+                        const float mean = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sm[row]]) / {{ head.normalization_size }}.0f;
+                        const float variance = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sq[row]]) / {{ head.normalization_size }}.0f - mean * mean;
+                        const HVX_Vector vmean = ftt::hexagon::hvx_f32(mean);
+{% else %}
+                        const float variance = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sq[row]]) / {{ head.normalization_size }}.0f;
+{% endif %}
+                        const float inv_f = ftt::rsqrt(ftt::max(variance, 0.0f) + {{ head.epsilon }}f);
+                        const HVX_Vector inv = ftt::hexagon::hvx_f32(inv_f);
+                        const float *const x = reinterpret_cast<const float *>(ftt_{{ prefix }}_input) + ftt_in[row];
+                        HVX_Vector n[ftt_dim / 32];
+                        for (ftt::dim_t i = 0; i < ftt_dim / 32; ++i) {
+                            const HVX_Vector v = *reinterpret_cast<const HVX_UVector *>(x + 32 * i);
+{% if head.use_mean %}
+                            const HVX_Vector unit = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vsub_VsfVsf(v, vmean)), inv));
+{% else %}
+                            const HVX_Vector unit = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v, inv));
+{% endif %}
+                            const HVX_Vector scaled = Q6_Vqf32_vmpy_VsfVsf(unit, scale_v[i]);
+                            n[i] = Q6_Vsf_equals_Vqf32(has_bias ? Q6_Vqf32_vadd_Vqf32Vsf(scaled, bias_v[i]) : scaled);
+                        }
+                        const float *const cs = reinterpret_cast<const float *>(ftt_{{ prefix }}_cosine) + ftt_cos[row];
+                        const float *const sn = reinterpret_cast<const float *>(ftt_{{ prefix }}_sine) + ftt_cos[row];
+{% if loop.first %}
+                        float *const out = reinterpret_cast<float *>(ftt_{{ prefix }}_output) + ftt_dst[row];
+                        for (ftt::dim_t i = 0; i < ftt_dim / 32; ++i) {
+                            HVX_Vector r = n[i];
+                            if (i < ftt_rot / 32) {
+                                const ftt::dim_t half = ftt_rot / 64;
+                                const HVX_Vector rotated = i < half ? Q6_V_vxor_VV(n[i + half], sign_mask) : n[i - half];
+                                r = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                                    Q6_Vqf32_vmpy_VsfVsf(n[i], *reinterpret_cast<const HVX_UVector *>(cs + 32 * i)),
+                                    Q6_Vqf32_vmpy_VsfVsf(rotated, *reinterpret_cast<const HVX_UVector *>(sn + 32 * i))));
+                            }
+                            *reinterpret_cast<HVX_UVector *>(out + 32 * i) = r;
+                        }
+{% else %}
+                        if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_kv_cache)>>, _Float16>) {
+                            if (ftt_cache_rows) {
+                                const ftt::dim_t {{ prefix }}_element_offsets = 0;
+                                (void){{ prefix }}_element_offsets;
+{{ cache_position(prefix, head.cache_token) }}
+                                _Float16 *const dst = ftt_kv_cache + ({{ head.cache_offset | cppexpr }});
+                                for (ftt::dim_t i = 0; i < ftt_dim / 32; i += 2) {
+                                    HVX_Vector r0 = n[i], r1 = n[i + 1];
+                                    if (i < ftt_rot / 32) {
+                                        const ftt::dim_t half = ftt_rot / 64;
+                                        const HVX_Vector rot0 = i < half ? Q6_V_vxor_VV(n[i + half], sign_mask) : n[i - half];
+                                        r0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                                            Q6_Vqf32_vmpy_VsfVsf(n[i], *reinterpret_cast<const HVX_UVector *>(cs + 32 * i)),
+                                            Q6_Vqf32_vmpy_VsfVsf(rot0, *reinterpret_cast<const HVX_UVector *>(sn + 32 * i))));
+                                    }
+                                    if (i + 1 < ftt_rot / 32) {
+                                        const ftt::dim_t half = ftt_rot / 64;
+                                        const HVX_Vector rot1 = (i + 1) < half ? Q6_V_vxor_VV(n[i + 1 + half], sign_mask) : n[i + 1 - half];
+                                        r1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                                            Q6_Vqf32_vmpy_VsfVsf(n[i + 1], *reinterpret_cast<const HVX_UVector *>(cs + 32 * (i + 1))),
+                                            Q6_Vqf32_vmpy_VsfVsf(rot1, *reinterpret_cast<const HVX_UVector *>(sn + 32 * (i + 1)))));
+                                    }
+                                    const HVX_VectorPair split = Q6_W_vdeal_VVR(r1, r0, -4);
+                                    *reinterpret_cast<HVX_UVector *>(dst + 32 * i) = Q6_Vhf_vcvt_VsfVsf(Q6_V_lo_W(split), Q6_V_hi_W(split));
+                                }
+                                continue;
+                            }
+                        }
+                        alignas(128) float result[ftt_dim];
+                        for (ftt::dim_t i = 0; i < ftt_dim / 32; ++i) {
+                            HVX_Vector r = n[i];
+                            if (i < ftt_rot / 32) {
+                                const ftt::dim_t half = ftt_rot / 64;
+                                const HVX_Vector rotated = i < half ? Q6_V_vxor_VV(n[i + half], sign_mask) : n[i - half];
+                                r = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                                    Q6_Vqf32_vmpy_VsfVsf(n[i], *reinterpret_cast<const HVX_UVector *>(cs + 32 * i)),
+                                    Q6_Vqf32_vmpy_VsfVsf(rotated, *reinterpret_cast<const HVX_UVector *>(sn + 32 * i))));
+                            }
+                            *reinterpret_cast<HVX_Vector *>(result + 32 * i) = r;
+                        }
+                        for (ftt::dim_t {{ prefix }}_element_offsets = 0; {{ prefix }}_element_offsets < ftt_dim; ++{{ prefix }}_element_offsets) {
+                            if (!({{ head.writer_active | cppexpr }})) continue;
+                            const float {{ prefix }}_result = result[{{ prefix }}_element_offsets];
+{{ cache_position(prefix, head.cache_token) }}
+                            ftt_kv_cache[{{ head.cache_offset | cppexpr }}] = ftt::store_as(ftt_kv_cache, {{ prefix }}_result);
+                        }
+{% endif %}
+                    }
+                });
+                ftt_{{ prefix }}_done = true;
+            }
+        }
+{% endif %}
+        // Hexagon (when the dense path did not run): the (token, head) rows over the worker pool.
+        if (!ftt_{{ prefix }}_done) ftt::hexagon::parallel_for({{ head.outer_capacity }}LL, [&](ftt::dim_t ftt_outer_begin, ftt::dim_t ftt_outer_end) {
+        for (ftt::dim_t {{ prefix }}_outer_index = ftt_outer_begin;
+             {{ prefix }}_outer_index < ftt_outer_end;
+             ++{{ prefix }}_outer_index) {
+            if (!(({{ head.compute_active | cppexpr }})
+                  && ({{ head.stats_active | cppexpr }}))) {
+                continue;
+            }
+{% if head.use_mean %}
+            const float {{ prefix }}_mean_sum = ftt::to_float(
+                ftt_{{ prefix }}_stats[{{ head.stats_sum_offset | cppexpr }}]);
+{% endif %}
+            const float {{ prefix }}_square_sum = ftt::to_float(
+                ftt_{{ prefix }}_stats[
+                    {{ head.stats_square_sum_offset | cppexpr }}]);
+{% if head.use_mean %}
+            const float {{ prefix }}_mean =
+                {{ prefix }}_mean_sum / {{ head.normalization_size }}.0f;
+            const float {{ prefix }}_variance =
+                {{ prefix }}_square_sum / {{ head.normalization_size }}.0f
+                - {{ prefix }}_mean * {{ prefix }}_mean;
+{% else %}
+            const float {{ prefix }}_mean = 0.0f;
+            const float {{ prefix }}_variance =
+                {{ prefix }}_square_sum / {{ head.normalization_size }}.0f;
+{% endif %}
+            const float {{ prefix }}_inverse = ftt::rsqrt(
+                ftt::max({{ prefix }}_variance, 0.0f) + {{ head.epsilon }}f);
+{{ entry.strided_loop(prefix ~ "_element_offsets", head.apply_capacity) }} {
+                if (!(({{ head.apply_active | cppexpr }})
+                      && ({{ head.compute_active | cppexpr }}))) {
+                    continue;
+                }
+                const float {{ prefix }}_value = ftt::to_float(
+                    ftt_{{ prefix }}_input[{{ head.input_offset | cppexpr }}]);
+                const float {{ prefix }}_partner = ftt::to_float(
+                    ftt_{{ prefix }}_input[{{ head.partner_offset | cppexpr }}]);
+                const float {{ prefix }}_scale_value = ftt::to_float(
+                    ftt_{{ prefix }}_scale[{{ head.scale_offset | cppexpr }}]);
+                const float {{ prefix }}_bias_value = ftt::to_float(
+                    ftt_{{ prefix }}_bias[{{ head.bias_offset | cppexpr }}]);
+                const float {{ prefix }}_partner_scale = ftt::to_float(
+                    ftt_{{ prefix }}_scale[
+                        {{ head.partner_scale_offset | cppexpr }}]);
+                const float {{ prefix }}_partner_bias = ftt::to_float(
+                    ftt_{{ prefix }}_bias[
+                        {{ head.partner_bias_offset | cppexpr }}]);
+                float {{ prefix }}_unit =
+                    ({{ prefix }}_value - {{ prefix }}_mean)
+                    * {{ prefix }}_inverse;
+                float {{ prefix }}_partner_unit =
+                    ({{ prefix }}_partner - {{ prefix }}_mean)
+                    * {{ prefix }}_inverse;
+{% if head.round_before_scale %}
+                {{ prefix }}_unit = ftt::to_float(ftt::store_as(
+                    ftt_{{ prefix }}_input, {{ prefix }}_unit));
+                {{ prefix }}_partner_unit = ftt::to_float(ftt::store_as(
+                    ftt_{{ prefix }}_input, {{ prefix }}_partner_unit));
+{% endif %}
+                const float {{ prefix }}_normalized =
+                    ftt::to_float(ftt::store_as(
+                        ftt_{{ prefix }}_input,
+                        {{ prefix }}_unit * {{ prefix }}_scale_value
+                            + {{ prefix }}_bias_value));
+                const float {{ prefix }}_partner_normalized =
+                    ftt::to_float(ftt::store_as(
+                        ftt_{{ prefix }}_input,
+                        {{ prefix }}_partner_unit * {{ prefix }}_partner_scale
+                            + {{ prefix }}_partner_bias));
+                const ftt::dim_t {{ prefix }}_dimension =
+                    {{ head.dimension | cppexpr }};
+                const bool {{ prefix }}_rotary =
+                    {{ prefix }}_dimension
+                    < {{ head.rotary_dim | default(head.head_dim) }}LL;
+                const float {{ prefix }}_rotated =
+                    ({{ prefix }}_dimension
+                     < {{ head.rotary_dim | default(head.head_dim) }}LL / 2LL)
+                        ? -{{ prefix }}_partner_normalized
+                        : {{ prefix }}_partner_normalized;
+                const float {{ prefix }}_cosine_value =
+                    {{ prefix }}_rotary
+                        ? ftt::to_float(ftt_{{ prefix }}_cosine[
+                              {{ head.cosine_offset | cppexpr }}])
+                        : 0.0f;
+                const float {{ prefix }}_sine_value =
+                    {{ prefix }}_rotary
+                        ? ftt::to_float(ftt_{{ prefix }}_sine[
+                              {{ head.sine_offset | cppexpr }}])
+                        : 0.0f;
+{# RoPE multiplies in fp32 after the normalization store boundary. #}
+                const float {{ prefix }}_result =
+                    {{ prefix }}_rotary
+                        ? ({{ prefix }}_normalized * {{ prefix }}_cosine_value
+                           + {{ prefix }}_rotated * {{ prefix }}_sine_value)
+                        : {{ prefix }}_normalized;
+{% if loop.first %}
+                if (({{ head.output_active | cppexpr }})
+                    && ({{ head.writer_active | cppexpr }})) {
+                    ftt_{{ prefix }}_output[{{ head.output_offset | cppexpr }}] =
+                        ftt::store_as(ftt_{{ prefix }}_output,
+                                      {{ prefix }}_result);
+                }
+{% else %}
+                if ({{ head.writer_active | cppexpr }}) {
+{{ cache_position(prefix, head.cache_token) }}
+                    ftt_kv_cache[{{ head.cache_offset | cppexpr }}] =
+                        ftt::store_as(ftt_kv_cache, {{ prefix }}_result);
+                }
+{% endif %}
+            }
+        }
+        });
+    }
+{% endfor %}
+    {
+        auto *const ftt_v_input = {{ call.v.input | cppexpr }};
+        bool ftt_v_done = false;
+{% if call.v.capacity % 64 == 0 %}
+        if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_v_input)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_kv_cache)>>, _Float16>) {
+            // Every element active and written, input and cache contiguous over
+            // each 64-element segment (checked once): the segments on HVX.
+            static int ftt_v_dense;  // 0 unchecked, 1 dense, -1 not
+            if (!ftt_v_dense) {
+                bool ok = true;
+                ftt::dim_t in0 = 0, out0 = 0;
+                for (ftt::dim_t qkv_v_offsets = 0; ok && qkv_v_offsets < {{ call.v.capacity }}LL; ++qkv_v_offsets) {
+                    ok = ({{ call.v.active | cppexpr }}) && ({{ call.v.compute_active | cppexpr }}) && ({{ call.v.writer_active | cppexpr }});
+                    if (!ok) break;
+{{ cache_position("qkv_v", call.v.cache_token) }}
+                    const ftt::dim_t in = {{ call.v.input_offset | cppexpr }}, out = {{ call.v.cache_offset | cppexpr }};
+                    const ftt::dim_t e = qkv_v_offsets % 64;
+                    if (e == 0) { in0 = in; out0 = out; }
+                    else ok = in == in0 + e && out == out0 + e;
+                }
+                ftt_v_dense = ok ? 1 : -1;
+            }
+            if (ftt_v_dense > 0) {
+                ftt::hexagon::parallel_for({{ call.v.capacity // 64 }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                    auto ftt_vfetch = [&](ftt::dim_t seg) {
+                        if (seg >= ftt_end) return;
+                        const ftt::dim_t qkv_v_offsets = 64 * seg;
+                        const uint64_t segs = uint64_t(ftt_end - seg < 8 ? ftt_end - seg : 8);
+                        const uint64_t bytes = segs * 64 * 4;
+                        Q6_l2fetch_AP(const_cast<float *>(ftt_v_input + ({{ call.v.input_offset | cppexpr }})),
+                                      (bytes << 32) | (bytes << 16) | 1u);
+                    };
+                    ftt_vfetch(ftt_begin);
+                    for (ftt::dim_t ftt_segment = ftt_begin; ftt_segment < ftt_end; ++ftt_segment) {
+                        if (((ftt_segment - ftt_begin) & 7) == 0) ftt_vfetch(ftt_segment + 8);
+                        const ftt::dim_t qkv_v_offsets = 64 * ftt_segment;
+{{ cache_position("qkv_v", call.v.cache_token) }}
+                        ftt::hexagon::hvx_store_f16(ftt_v_input + ({{ call.v.input_offset | cppexpr }}),
+                                                    ftt_kv_cache + ({{ call.v.cache_offset | cppexpr }}), 64);
+                    }
+                });
+                ftt_v_done = true;
+            }
+        }
+{% endif %}
+        if (!ftt_v_done)
+{{ entry.parallel_loop("qkv_v_offsets", call.v.capacity) }} {
+            if (!(({{ call.v.active | cppexpr }})
+                  && ({{ call.v.compute_active | cppexpr }}))) {
+                continue;
+            }
+            if ({{ call.v.writer_active | cppexpr }}) {
+{{ cache_position("qkv_v", call.v.cache_token) }}
+                ftt_kv_cache[{{ call.v.cache_offset | cppexpr }}] =
+                    ftt::store_as(
+                        ftt_kv_cache,
+                        ftt::to_float(
+                            ftt_v_input[{{ call.v.input_offset | cppexpr }}]));
+            }
+        }
+{{ entry.parallel_loop_end() }}
+    }
+{# One owner publishes the cache position (the call's first token), and
+   advances the sequence length by the call's tokens only after the final
+   layer -- see the slot_mapping note in paged_attention_partial. A prefill
+   call's padded rows (valid_rows) are not tokens of the sequence: their K/V
+   rows after it are overwritten by the next call before any query reads them. #}
+    if (shard_index == 0 && ftt_thread == 0) {
+        auto *const ftt_slot_mapping = {{ call.slot_mapping | cppexpr }};
+        ftt_slot_mapping[0] =
+            ftt::store_index(ftt_slot_mapping, qkv_cache_position);
+        if ({{ call.advance_sequence | cppexpr }}) {
+            ftt_sequence_lengths[0] =
+                ftt::store_index(ftt_sequence_lengths, qkv_cache_position + ftt::hexagon::valid_rows({{ call.num_tokens }}LL));
+        }
+    }
+}
+
+
+{% endif %}
+{% endfor %}

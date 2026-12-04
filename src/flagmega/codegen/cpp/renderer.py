@@ -212,6 +212,7 @@ def _cpp_block_threads(descriptor, capability) -> int:
     # Preserve the measured COREX default. NVIDIA follows the saved physical
     # launch plan instead of inheriting a 16-warp, 64-lane Iluvatar setting.
     default = (CPP_BLOCK_THREADS if descriptor["platform"] == "corex"
+               else 1 if descriptor["platform"] == "hexagon"
                else int(descriptor["num_warps"]) * int(capability.warp_size))
     try:
         threads = int(os.environ.get("FLAGMEGA_CPP_BLOCK_THREADS", default))
@@ -222,6 +223,27 @@ def _cpp_block_threads(descriptor, capability) -> int:
             f"C++ block_threads={threads} must be a positive multiple of the target "
             f"warp size {capability.warp_size}, at most {capability.max_threads_per_block}.")
     return threads
+
+
+# Kernels of a Hexagon program that keep a prefill call's rows independent of
+# each other (padded rows cannot reach a prompt row), and the stateful ones
+# whose v73 templates honor valid_rows (state advanced by the prompt rows only,
+# padded rows kept finite). A program claims valid-rows/v1 only when every
+# kernel is one of these: any other stateful kernel would advance by all rows.
+_HEXAGON_ROW_LOCAL_FAMILIES = frozenset({
+    "block_fp8", "elementwise", "embedding", "greedy_sample", "interleaved_projection", "matmul_glu",
+    "norm_apply", "norm_stats", "paged_attention_combine", "paged_attention_partial", "rotary_embedding",
+})
+_HEXAGON_VALID_ROWS_KERNELS = frozenset({
+    ("qkv_rope_with_cache", "decode"), ("gdn_convolution", "persistent"), ("gdn_recurrent", "persistent"),
+})
+
+
+def _hexagon_valid_rows(descriptor) -> bool:
+    calls = descriptor.get("render_calls", ())
+    return bool(calls) and all(
+        call["family"] in _HEXAGON_ROW_LOCAL_FAMILIES
+        or (call["family"], call.get("variant")) in _HEXAGON_VALID_ROWS_KERNELS for call in calls)
 
 
 def describe_cpp_package(module: IRModule) -> dict[str, object]:
@@ -242,6 +264,272 @@ def describe_cpp_package(module: IRModule) -> dict[str, object]:
         from .programs import describe_cpp_programs
         return describe_cpp_programs(module, descriptor, _describe_cpp_entry)
     return _describe_cpp_entry(module, descriptor)
+
+
+def _pair_hexagon_add_row_stats(descriptor) -> None:
+    """Hexagon: an FP32 add whose result the next call of the same function
+    reduces to per-row square sums (norm_stats/local, RMS) computes those sums
+    itself while it writes the rows; the norm_stats call then copies them.
+
+    The pair is recognized from the call list alone: consecutive ordinals of
+    one device function, the add's result expression is the statistics'
+    source, and the shapes agree (rows x columns, columns a multiple of 32).
+    Both kernels still check density at run time; the statistics kernel
+    computes its own sums whenever the published ones do not match.
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    for index, add in enumerate(calls):
+        if (add.get("family") != "elementwise" or add.get("variant") != "add" or add.get("fusion_lines")
+                or owner(add) is None):
+            continue
+        following = by_position.get((owner(add), int(add["ordinal"]) + 1))
+        if following is None:
+            continue
+        stats = calls[following]
+        rows, columns = stats.get("outer_capacity"), stats.get("reduction_capacity")
+        if (stats.get("family") != "norm_stats" or stats.get("variant") != "local" or stats.get("use_mean")
+                or stats.get("source") != add.get("result") or not isinstance(rows, int)
+                or not isinstance(columns, int) or columns % 32 or rows > 4096
+                or rows * columns != add.get("local_capacity")):
+            continue
+        add["row_stats_rows"], add["row_stats_columns"] = rows, columns
+        stats["row_stats_from_add"] = True
+        calls[index], calls[following] = add, stats
+    descriptor["render_calls"] = calls
+
+
+def _pair_hexagon_glu_handoff(descriptor) -> None:
+    """Hexagon: a matmul_glu call followed (next ordinal, same device function)
+    by a block_fp8 projection may hand its output over as packed FP16
+    activation tiles in VTCM. Flags only; the kernels check the pointers and
+    shapes at run time and otherwise pack as before.
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    for index, glu in enumerate(calls):
+        if glu.get("family") != "matmul_glu" or owner(glu) is None:
+            continue
+        after = by_position.get((owner(glu), int(glu["ordinal"]) + 1))
+        if after is None or calls[after].get("family") != "block_fp8":
+            continue
+        calls[index]["act_handoff_out"] = True
+        calls[after]["act_handoff_in"] = True
+    descriptor["render_calls"] = calls
+
+
+def _pair_hexagon_norm_handoff(descriptor) -> None:
+    """Hexagon: a norm_apply call may hand its rows to the block_fp8 /
+    matmul_glu calls after it in the same device function (until a
+    gdn_recurrent, a paged_attention_partial or the next norm_apply) as
+    packed FP16 activation tiles in VTCM. Flags only; the kernels check every
+    row pointer at run time and otherwise pack as before.
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    stops = {"gdn_recurrent", "paged_attention_partial", "norm_apply"}
+    for index, norm in enumerate(calls):
+        if norm.get("family") != "norm_apply" or owner(norm) is None:
+            continue
+        ordinal, takers = int(norm["ordinal"]) + 1, []
+        while (owner(norm), ordinal) in by_position:
+            after = calls[by_position[(owner(norm), ordinal)]]
+            if after.get("family") in stops:
+                break
+            if after.get("family") in ("block_fp8", "matmul_glu", "interleaved_projection"):
+                takers.append(by_position[(owner(norm), ordinal)])
+            ordinal += 1
+        if takers:
+            calls[index]["act_handoff_out"] = True
+            for taker in takers:
+                calls[taker]["act_handoff_in"] = True
+    descriptor["render_calls"] = calls
+
+
+def _pair_hexagon_gdn_handoff(descriptor) -> None:
+    """Hexagon: a gdn_recurrent call followed (next ordinal, same device
+    function) by a block_fp8 projection may hand its normalized rows over as
+    packed FP16 activation tiles in VTCM. Flags only (checked at run time).
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    for index, rec in enumerate(calls):
+        if rec.get("family") != "gdn_recurrent" or owner(rec) is None:
+            continue
+        after = by_position.get((owner(rec), int(rec["ordinal"]) + 1))
+        if after is None or calls[after].get("family") != "block_fp8":
+            continue
+        calls[index]["act_handoff_out"] = True
+        calls[after]["act_handoff_in"] = True
+    descriptor["render_calls"] = calls
+
+
+def _pair_hexagon_gate_handoff(descriptor) -> None:
+    """Hexagon: an elementwise mul call (the attention output gate) followed
+    (next ordinal, same device function) by a block_fp8 projection may hand
+    its rows over as packed FP16 activation tiles in VTCM; it gets the
+    projection's K as its row width. Flags only (checked at run time).
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    for index, gate in enumerate(calls):
+        if gate.get("family") != "elementwise" or gate.get("variant") != "mul" or owner(gate) is None:
+            continue
+        after = by_position.get((owner(gate), int(gate["ordinal"]) + 1))
+        if after is None or calls[after].get("family") != "block_fp8" or not isinstance(calls[after].get("k"), int):
+            continue
+        calls[index]["handoff_width"] = calls[after]["k"]
+        calls[after]["act_handoff_in"] = True
+    descriptor["render_calls"] = calls
+
+
+def _pair_hexagon_combine_handoff(descriptor) -> None:
+    """Hexagon: a single-shard paged_attention_combine followed (next ordinal,
+    same device function) by a block_fp8 projection (o_proj) may hand its
+    rows over as packed FP16 activation tiles in VTCM."""
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    for index, comb in enumerate(calls):
+        if (comb.get("family") != "paged_attention_combine" or comb.get("context_shards") != 1
+                or not isinstance(comb.get("head_dim"), int) or comb["head_dim"] % 32
+                or owner(comb) is None):
+            continue
+        after = by_position.get((owner(comb), int(comb["ordinal"]) + 1))
+        if after is None:
+            continue
+        mm = calls[after]
+        rows, k = mm.get("local_m", 1), mm.get("k")
+        if (mm.get("family") != "block_fp8" or not isinstance(rows, int) or rows <= 64 or rows % 32
+                or not isinstance(k, int) or k % comb["head_dim"] or rows * k != comb.get("local_capacity")):
+            continue
+        calls[index]["act_handoff_out"] = True
+        calls[index]["handoff_rows"] = rows
+        calls[index]["handoff_width"] = k
+        calls[after]["act_handoff_in"] = True
+    descriptor["render_calls"] = calls
+
+
+def _pair_hexagon_matmul_residual(descriptor) -> None:
+    """Hexagon: a multi-row HMX block_fp8/simt projection (o_proj, mlp_down,
+    gdn_out_proj) immediately followed by an FP32 elementwise/add (residual)
+    may fuse the residual add (and optional RMS row square sums) directly into
+    hmx2_store's epilogue, eliminating intermediate DDR/L2 write+read and the
+    entire add kernel launch. Exact IEEE FP32 addition, 100% fallback-safe."""
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    paired_symbols = {}  # mm_symbol -> (add_symbol, arm_symbol)
+    for index, mm in enumerate(calls):
+        if (mm.get("family") != "block_fp8" or mm.get("variant") != "simt"
+                or mm.get("activation_quantization") != "fp16_hmx"
+                or mm.get("weight_encoding") not in ("Q4_K", "Q5_K", "Q6_K", "Q8_0")
+                or owner(mm) is None):
+            continue
+        rows, cols = mm.get("local_m", 1), mm.get("local_n_capacity")
+        if not isinstance(rows, int) or rows <= 1 or not isinstance(cols, int) or cols % 32:
+            continue
+        after = by_position.get((owner(mm), int(mm["ordinal"]) + 1))
+        if after is None:
+            continue
+        add = calls[after]
+        if (add.get("family") != "elementwise" or add.get("variant") != "add" or add.get("fusion_lines")
+                or add.get("local_capacity") != rows * cols):
+            continue
+        mm_res = mm.get("result")
+        if not mm_res or mm_res == add.get("result"):
+            continue
+        if add.get("lhs") == mm_res and add.get("rhs") != mm_res:
+            mm_side = "lhs"
+        elif add.get("rhs") == mm_res and add.get("lhs") != mm_res:
+            mm_side = "rhs"
+        else:
+            continue
+        add["epilogue_mm_side"] = mm_side
+        add["epilogue_rows"] = rows
+        add["epilogue_cols"] = cols
+        calls[after] = add
+        paired_symbols[str(mm["symbol"])] = (str(add["symbol"]), f"{add['symbol']}__arm_epilogue")
+    descriptor["render_calls"] = calls
+    if not paired_symbols:
+        return
+
+    def wire_events(events):
+        events = [dict(ev) for ev in events]
+        for i, ev in enumerate(events):
+            sym = str(ev.get("symbol", ""))
+            if sym not in paired_symbols:
+                continue
+            add_sym, arm_sym = paired_symbols[sym]
+            for j in range(i + 1, len(events)):
+                if events[j].get("kind") == "barrier":
+                    continue
+                if str(events[j].get("symbol", "")) == add_sym:
+                    ev["arm_epilogue_symbol"] = arm_sym
+                    ev["arm_epilogue_arguments"] = events[j].get("arguments", "")
+                    events[i] = ev
+                break
+        return events
+
+    if "entry_events" in descriptor:
+        descriptor["entry_events"] = wire_events(descriptor["entry_events"])
+    if "device_functions" in descriptor:
+        dev_fns = []
+        for fn in descriptor["device_functions"]:
+            fn = dict(fn)
+            sched = dict(fn.get("schedule", {}))
+            if "consumer_events" in sched:
+                sched["consumer_events"] = wire_events(sched["consumer_events"])
+            fn["schedule"] = sched
+            dev_fns.append(fn)
+        descriptor["device_functions"] = dev_fns
 
 
 def _describe_cpp_entry(module, descriptor):
@@ -273,6 +561,14 @@ def _describe_cpp_entry(module, descriptor):
     _reject_unsupported_constructs(descriptor, module)
     if descriptor.get("distributed_entry") and tuple(descriptor["grid"][1:]) != (1, 1):
         raise CodegenError("C++ distributed mesh addressing requires a one-dimensional physical launch grid.")
+    if platform == "hexagon":
+        _pair_hexagon_add_row_stats(descriptor)
+        _pair_hexagon_glu_handoff(descriptor)
+        _pair_hexagon_norm_handoff(descriptor)
+        _pair_hexagon_gdn_handoff(descriptor)
+        _pair_hexagon_gate_handoff(descriptor)
+        _pair_hexagon_combine_handoff(descriptor)
+        _pair_hexagon_matmul_residual(descriptor)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)
@@ -337,8 +633,14 @@ def _describe_cpp_entry(module, descriptor):
         # mis-sizing the buffers.
         "warp_size": warp_size,
         "warps": block_threads // warp_size,
-        "launch_admission": "cuda-occupancy-cooperative/v1" if platform == "nvidia" else "corex-sm-bound/v1",
+        "launch_admission": ("cuda-occupancy-cooperative/v1" if platform == "nvidia"
+                             else "hexagon-sequential/v1" if platform == "hexagon" else "corex-sm-bound/v1"),
         "launch_abi_version": 2 if platform == "nvidia" else 1,
+        # The launch flags a Hexagon program honors (the program word's high
+        # 16 bits): bit 0 skips the next-token head, bits 4-13 are a prefill
+        # call's valid rows (its rows after them padding).
+        **({"hexagon_launch_flags": ["skip-head/v1"] + (["valid-rows/v1"] if _hexagon_valid_rows(descriptor) else [])}
+           if platform == "hexagon" else {}),
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",
             "count": _grid_barrier_counter_slots(descriptor),
@@ -1005,9 +1307,9 @@ def _reject_unsupported_constructs(
         str(call.get("call"))
         for call in descriptor.get("render_calls", ())
         if ((call.get("family") in {"block_fp8", "matmul_glu", "interleaved_projection"}
-             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K"})
+             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"})
             or (call.get("family") == "embedding"
-                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K"}))
+                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}))
     )
     if unsupported_encodings:
         raise CodegenError(
@@ -1079,7 +1381,7 @@ def render_cpp_source_package(
         descriptor = configure_descriptor(descriptor, cpp_operator_profile)
     source = render_cpp_package(descriptor, CPP_RENDERER_VERSION)
     source_path = destination / "generated_kernels.cpp"
-    source_path.write_text(source, encoding="utf-8")
+    source_path.write_text(source, encoding="utf-8", newline="\n")
     package = {
         "renderer": CPP_RENDERER_VERSION,
         "renderer_spec": "bufferized-tir-cpp",

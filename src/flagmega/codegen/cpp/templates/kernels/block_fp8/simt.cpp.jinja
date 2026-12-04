@@ -7,17 +7,34 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
+{% set rows = call.local_m | default(1) %}
+{% set ftt_quantization = "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none %}
+{% if rows > 1 %}
+    // Several activation rows (a prefill chunk): native_m / linear_row is the row.
+    auto ftt_source_at = [&](ftt::dim_t native_m) { const ftt::dim_t linear_row = native_m; (void)linear_row; return {{ (call.value_row | default(call.value)) | cppexpr }}; };
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    for (ftt::dim_t native_m = 0; native_m < {{ rows }}LL; ++native_m) {
+    const ftt::dim_t linear_row = native_m; (void)linear_row;
+    auto *const ftt_source = ftt_source_at(native_m);
+{% else %}
     auto *const ftt_source = {{ call.value | cppexpr }};
     auto *const ftt_weight = {{ call.weight | cppexpr }};
     auto *const ftt_result = {{ call.result | cppexpr }};
-{{ entry.strided_loop("local_n_offsets", call.local_n_capacity) }} {
+{% endif %}
+    {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, none) }}
+{{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {
         if (!({{ call.n_mask | cppexpr }})) continue;
         const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
             + ({{ call.weight_row_offset | cppexpr }});
-        const float accumulator = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(
-            ftt_source, row, {{ call.k }}LL);
+        const float accumulator = {{ entry.native_dot(call.weight_encoding, ftt_quantization,
+                                                      "ftt_activation", "row", call.k ~ "LL") }};
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, accumulator);
     }
+{{ entry.parallel_loop_end() }}
+{% if rows > 1 %}
+    }
+{% endif %}
 }
 {% endif %}
 {% endfor %}

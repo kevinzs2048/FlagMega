@@ -74,8 +74,8 @@ class PagedAttentionCombine(OpDefinition):
             raise IRSchemaError(
                 "PagedAttentionCombine split_hierarchy_axis must be non-negative."
             )
-        if isinstance(count, bool) or not isinstance(count, int) or count <= 1:
-            raise IRSchemaError("PagedAttentionCombine split_count must exceed one.")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+            raise IRSchemaError("PagedAttentionCombine split_count must be positive.")
         output_dtype = data_type(attrs["output_data_type"])
         if not isinstance(output_dtype, (DType, VectorType)):
             raise IRSchemaError(

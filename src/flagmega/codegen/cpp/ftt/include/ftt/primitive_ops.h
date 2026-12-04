@@ -243,8 +243,13 @@ FTT_DEVICE_INLINE bf16_run_t<Count> load_run(const bfloat16_t *source) {
     bf16_run_t<Count> value;
     FTT_UNROLL
     for (int i = 0; i < Count / 8; ++i) {
+#if defined(__CUDACC__)
         float4 wide = reinterpret_cast<const float4 *>(source)[i];
         __builtin_memcpy(&value.word[i * 4], &wide, sizeof(wide));
+#else
+        // No CUDA vector types: a 16-byte copy, which the compiler lowers to a wide load.
+        __builtin_memcpy(&value.word[i * 4], reinterpret_cast<const unsigned char *>(source) + i * 16, 16);
+#endif
     }
     return value;
 }

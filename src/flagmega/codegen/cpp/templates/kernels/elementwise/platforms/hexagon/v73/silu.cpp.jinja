@@ -1,0 +1,5 @@
+// flagmega-kernel: elementwise/silu platform=hexagon/v73
+{% set elementwise_variant = "silu" %}
+{% if render_calls is defined %}
+{% include "kernels/elementwise/platforms/hexagon/v73/_function.cpp.jinja" %}
+{% endif %}

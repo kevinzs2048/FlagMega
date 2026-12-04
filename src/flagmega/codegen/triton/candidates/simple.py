@@ -218,6 +218,19 @@ def _rms_vector_schedule(contract, parameters):
     )
 
 
+class RoutedExpertsCandidateProvider:
+    """Top-k routed experts over native GGUF stacks: one fused kernel (router, top-k, experts, shared gate)."""
+    op_names = frozenset({"nn.routed_experts"})
+
+    def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
+        del node
+        candidates = tuple(context.configure_implementation(implementation)
+                           for implementation in context.implementations("routed_experts"))
+        if not candidates:
+            return None
+        return _proposal(candidates, context.choose_default("routed_experts", candidates))
+
+
 class GdnCandidateProvider:
     op_names = frozenset({
         "nn.gdn_convolution",
@@ -292,6 +305,7 @@ __all__ = [
     "EmbeddingCandidateProvider",
     "GdnCandidateProvider",
     "GreedySampleCandidateProvider",
+    "RoutedExpertsCandidateProvider",
     "MatmulGluCandidateProvider",
     "RmsNormCandidateProvider",
 ]

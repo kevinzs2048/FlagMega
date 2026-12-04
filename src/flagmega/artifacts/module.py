@@ -239,8 +239,8 @@ def write_artifact(
         "semantic_hash": module.semantic_hash,
         "abi": module_abi(module),
         "sections": [section.to_data() for section in (*sections, *bank_sections)],
-        "final_ir": str(final_ir.relative_to(destination)),
-        "final_text": str(final_ir.with_suffix(companion_suffix(module)).relative_to(destination)),
+        "final_ir": final_ir.relative_to(destination).as_posix(),
+        "final_text": final_ir.with_suffix(companion_suffix(module)).relative_to(destination).as_posix(),
         "selections": [record.to_data() for record in module.selections],
         "metadata": _to_data(module.metadata),
         "rdata": None if rdata is None else {
@@ -439,9 +439,9 @@ def load_artifact(
     elif manifest.get("status") != "compiler_ir":
         raise ArtifactError(f"Unsupported artifact status {manifest.get('status')!r}.")
     require_sections(by_name, required)
-    if str(manifest.get("final_ir")) != by_name["ir.python"].path:
+    if str(manifest.get("final_ir")).replace("\\", "/") != by_name["ir.python"].path:
         raise ArtifactError("Artifact final_ir does not identify the ir.python section.")
-    if str(manifest.get("final_text")) != by_name["ir.text"].path:
+    if str(manifest.get("final_text")).replace("\\", "/") != by_name["ir.text"].path:
         raise ArtifactError("Artifact final_text does not identify the ir.text section.")
     module = _load_ir(resolve_artifact_path(artifact, by_name["ir.python"].path))
     _verify_manifest_module_contract(manifest, module)

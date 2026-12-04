@@ -14,7 +14,7 @@ from flagmega.errors import EvaluationError, IRSchemaError
 from flagmega.ir.memory_effect import MemoryEffect
 from flagmega.ir.model import DType, RefType, TensorType, tensor_type
 from flagmega.ir.ops.core import OpCost, OpDefinition, ParameterKind, input_parameter, op_definition
-from flagmega.ir.ops.nn._gdn_state import GatedDeltaNetState, GatedDeltaNetStateDimKind
+from flagmega.ir.ops.nn._gdn_state import GDN_ACTIVATION_DTYPES, GatedDeltaNetState, GatedDeltaNetStateDimKind
 from flagmega.ir.type_pattern import has_dtype, has_rank, is_ref, is_tensor
 from flagmega.ir.types import VectorType
 
@@ -36,10 +36,10 @@ class GatedDeltaNetStateSlice(OpDefinition):
         if set(fields) != {"convolution", "recurrent"}:
             raise IRSchemaError("GatedDeltaNetStateSlice requires convolution/recurrent fields.")
         result = []
-        for name, rank, dtype in (("convolution", 3, DType.BFLOAT16), ("recurrent", 4, DType.FLOAT32)):
+        for name, rank, dtypes in (("convolution", 3, GDN_ACTIVATION_DTYPES), ("recurrent", 4, {DType.FLOAT32})):
             field = fields[name]
             if (not isinstance(field, TensorType) or field.rank != rank or not isinstance(field.dtype, VectorType)
-                    or field.dtype.elem_type != dtype
+                    or field.dtype.elem_type not in dtypes
                     or any(not dim.is_fixed or dim.fixed_value <= 0 for dim in field.shape)):
                 raise IRSchemaError(f"GatedDeltaNetStateSlice {name} requires the static packed state ABI.")
             result.append((name, tensor_type(field.dtype, (1, *field.shape[1:]), layout=field.layout)))

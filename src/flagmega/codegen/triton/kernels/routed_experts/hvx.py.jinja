@@ -1,0 +1,9 @@
+# flagmega-kernel: routed_experts/hvx platform=generic
+{# nn.routed_experts has a native C++ implementation only (codegen/cpp/templates/kernels/routed_experts). #}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "routed_experts" %}
+{{ require_codegen(false, "routed_experts/hvx is a native C++ (Hexagon) kernel; it has no Triton rendering.") }}
+{% endif %}
+{% endfor %}
+{% endif %}

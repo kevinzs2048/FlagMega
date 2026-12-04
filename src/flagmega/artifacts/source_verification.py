@@ -8,7 +8,10 @@ cannot share a proof. A publisher can register the proof supplied by its
 validated source and completed byte-preserving snapshot operation.
 """
 
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import hashlib
 import json
 import os
@@ -42,11 +45,13 @@ def _locked_receipt(identity, digest):
     key = hashlib.sha256(json.dumps([_SCHEMA, identity, digest], separators=(",", ":")).encode()).hexdigest()
     receipt = root / f"{key}.json"
     with (root / f"{key}.lock").open("ab") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             yield receipt
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            if fcntl is not None:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _proof(identity, digest):
@@ -71,7 +76,8 @@ def _require_unchanged(path, identity):
 
 
 def _wait_past_ctime(ctime_ns: int) -> bool:
-    while time.clock_gettime_ns(_CLOCK_REALTIME_COARSE) <= ctime_ns:
+    clock_now = (lambda: time.clock_gettime_ns(_CLOCK_REALTIME_COARSE)) if hasattr(time, "clock_gettime_ns") else time.time_ns
+    while clock_now() <= ctime_ns:
         # A future ctime can follow a wall-clock correction or come from a
         # remote mount. The local clock cannot qualify the receipt then.
         if ctime_ns > time.time_ns():

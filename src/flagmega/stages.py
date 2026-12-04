@@ -180,15 +180,21 @@ def _decompose_paged_attention(module: IRModule, target: Target) -> IRModule:
     # The split count is a property of the attention work (context geometry and
     # the GQA group), not of the mesh shape; the mesh only says which split
     # counts are expressible.
-    decompose_paged_attention_rule = _ntt_decompose_paged_attention_rule if backend_for(module) == "ntt" else _ftt_decompose_paged_attention_rule
-    paged_attention_split_plan = _ntt_paged_attention_split_plan if backend_for(module) == "ntt" else _ftt_paged_attention_split_plan
-    paged_attention_work = _ntt_paged_attention_work if backend_for(module) == "ntt" else _ftt_paged_attention_work
+    decompose_paged_attention_rule = _ntt_decompose_paged_attention_rule if backend_for(module, target=target) == "ntt" else _ftt_decompose_paged_attention_rule
+    paged_attention_split_plan = _ntt_paged_attention_split_plan if backend_for(module, target=target) == "ntt" else _ftt_paged_attention_split_plan
+    paged_attention_work = _ntt_paged_attention_work if backend_for(module, target=target) == "ntt" else _ftt_paged_attention_work
     work = paged_attention_work(module)
     if work is None:
         # No paged attention in this module, so there is no attention work to
         # plan a split for and the rule would match nothing.
         return module
-    split_axis, split_count = paged_attention_split_plan(target.distributed_placements(module), work)
+    placements = target.distributed_placements(module)
+    if getattr(target, "single_participant_attention", False):
+        # A one-participant target (e.g. a DSP) splits the context once.
+        from flagmega.rules.ntt.decompose_paged_attention import single_participant_split_plan
+        split_axis, split_count = single_participant_split_plan(placements)
+    else:
+        split_axis, split_count = paged_attention_split_plan(placements, work)
     return DataflowRewriter((decompose_paged_attention_rule(split_axis, split_count), )).rewrite(module)
 
 
@@ -374,7 +380,7 @@ register_stage(
         "form-add-norm-stats",
         "attention_decomposed",
         "stats_combined",
-        lambda module, _target: form_add_norm_stats(module),
+        lambda module, target: form_add_norm_stats(module, target=target),
         compatible_input_stages=frozenset({"stats_threaded"}),
     ))
 
@@ -386,12 +392,22 @@ def _fuse_distributed_tensor_boundaries(module, target):
                         rewrite_constants=False).run(result)
 
 
+def _remove_unused_functions(module: IRModule, target: Target) -> IRModule:
+    result = remove_unused_functions(module)
+    if getattr(target, "entry_parameter_pack_views", False):
+        # Opt-in: the target passes entry tensors contiguously, so a pack of the
+        # innermost axis of an entry parameter is a view, not an adapter.
+        from flagmega.passes.functions.entry_parameter_views import view_entry_parameter_packs
+        result = view_entry_parameter_packs(result)
+    return result
+
+
 register_stage(
     Stage(
         "remove-unused-functions",
         "stats_combined",
         "unused_functions_removed",
-        lambda module, _target: remove_unused_functions(module),
+        _remove_unused_functions,
         adapter_checkpoint="02_AutoPackingPass/After",
     ))
 register_stage(

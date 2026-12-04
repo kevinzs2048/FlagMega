@@ -7,6 +7,10 @@
    runtime launches directly, while a C++ package is a shared library, so the
    host side of the launch is generated here too. #}
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if platform | default("") == "hexagon" %}
+// Launch flags of a multi-program library's dispatcher (0 otherwise; bit 0: skip the next-token head).
+extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
+{% endif %}
 
 
 {% macro entry_events_body(events) -%}
@@ -39,10 +43,10 @@
     // tir.call {{ event.call }} -> @{{ event.callee }}
 {% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
-        {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+        {% if platform | default("") == "hexagon" and ("_logits" in callee_symbol or "_next_token" in callee_symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
     }
 {% else %}
-    {{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+    {% if platform | default("") == "hexagon" and ("_logits" in callee_symbol or "_next_token" in callee_symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ callee_symbol }}({{ event.arguments | cppargs }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
 {% endif %}
 {% else %}
 {% if event.barrier_before %}
@@ -55,10 +59,10 @@
     // tir.call {{ event.call }} -> {{ event.family }}/{{ event.variant }} ({{ event.execution_kind }})
 {% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
-        {{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+        {% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if platform | default("") == "hexagon" and ("_logits" in event.symbol or "_next_token" in event.symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
     }
 {% else %}
-    {{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+    {% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if platform | default("") == "hexagon" and ("_logits" in event.symbol or "_next_token" in event.symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
 {% endif %}
 {% endif %}
 {% if program_trace | default(false) %}
@@ -154,6 +158,165 @@ FTT_GLOBAL void {{ symbol }}(
 // the Python runtime obtained from `tensor.data_ptr()`.
 {% if platform == "nvidia" %}
 {% include "entrypoints/_nvidia_launch.cpp.jinja" %}
+{% elif platform == "hexagon" %}
+// Hexagon: the entry runs on the calling DSP thread; there is no stream.
+extern "C" int flagmega_launch(void **arguments, void *stream) {
+    (void)stream;
+    if (arguments == nullptr) {
+        return -1;
+    }
+{% if grid[0] * grid[1] * grid[2] != 1 %}
+#error "The Hexagon entry runs one participant; the plan asked for a larger grid."
+{% endif %}
+    {{ symbol }}(
+{% for argument in signature_arguments %}
+        reinterpret_cast<{{ argument_types[argument].type }} *>(arguments[{{ loop.index0 }}]){{ "," if not loop.last }}
+{% endfor %}
+    );
+    return 0;
+}
+
+#if defined(FTT_HEXAGON_FASTRPC)
+// FastRPC entry used by the device runtime (hexagon_buffer_runner transport).
+// Request: u32 count, then count x {i32 dmabuf fd, u32 0, u64 byte offset}; a
+// negative fd is a null argument. Every fd is mapped into this session by the
+// AP side (fastrpc_mmap) and resolved here with HAP_mmap_get. Reply: i32
+// flagmega_launch status, u32 0, u64 entry microseconds.
+#include "HAP_mem.h"
+#include "HAP_perf.h"
+#include "qurt_memory.h"
+#include "HAP_power.h"
+#include <ftt/arch/hexagon/gdn_spec_hvx.h>
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+#include "HAP_dcvs.h"
+#endif
+// Decode streams the weights once per token: run the DSP core and its bus at
+// their maximum corners with sleep disabled for the life of the session (as
+// the bandwidth measurements did), voted once on the first launch.
+static int _ftt_hexagon_power_vote() {
+    static unsigned client;
+    static int voted;
+    if (voted) return 0;
+    HAP_power_request_t request;
+    __builtin_memset(&request, 0, sizeof(request));
+    request.type = HAP_power_set_apptype;
+    request.apptype = HAP_POWER_COMPUTE_CLIENT_CLASS;
+    if (HAP_power_set(&client, &request)) return 93;
+    __builtin_memset(&request, 0, sizeof(request));
+    request.type = HAP_power_set_DCVS_v3;
+    request.dcvs_v3.set_dcvs_enable = TRUE;
+    request.dcvs_v3.dcvs_enable = FALSE;
+    request.dcvs_v3.set_bus_params = TRUE;
+    request.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.set_core_params = TRUE;
+    request.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    request.dcvs_v3.set_sleep_disable = TRUE;
+    request.dcvs_v3.sleep_disable = TRUE;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    HAP_set_dcvs_v3_protected_bus_corners(&request, 1);
+    HAP_set_ddr_perf_mode(&request, 1);
+#endif
+    if (HAP_power_set(&client, &request)) return 94;
+    __builtin_memset(&request, 0, sizeof(request));
+    request.type = HAP_power_set_HVX;
+    request.hvx.power_up = TRUE;
+    HAP_power_set(&client, &request);
+    voted = 1;
+    return 0;
+}
+extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags;
+extern "C" __attribute__((weak)) int ftt_hexagon_chain_flags = 0;
+extern "C" __attribute__((weak)) unsigned int ftt_hexagon_panel_tag = 0;
+extern "C" __attribute__((weak)) uintptr_t ftt_hexagon_panel_base = 0;
+extern "C" int main(int argc, char **argv) { (void)argc; (void)argv; return 0; }
+extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *out, int out_len,
+                                       unsigned long long *us) {
+    if (in_len < 4 || out_len < 16) return 90;
+    unsigned int count;
+    __builtin_memcpy(&count, in, 4);
+    if (count != {{ signature_arguments | length }}u || in_len < static_cast<int>(4 + 16 * count)) return 91;
+    void *arguments[{{ signature_arguments | length }}];
+    int mapped[{{ signature_arguments | length }}];
+    void *delayed_base[{{ signature_arguments | length }}] = {};
+    unsigned int delayed_len[{{ signature_arguments | length }}] = {};
+    int status = 0;
+    unsigned int resolved = 0;
+    unsigned int seg_tag = 0;
+    uintptr_t seg_base = 0;
+    const unsigned long long start = HAP_perf_get_time_us();
+    for (; resolved < count; ++resolved) {
+        int fd;
+        unsigned int rsv;
+        unsigned long long offset;
+        __builtin_memcpy(&fd, in + 4 + 16 * resolved, 4);
+        __builtin_memcpy(&rsv, in + 8 + 16 * resolved, 4);
+        __builtin_memcpy(&offset, in + 12 + 16 * resolved, 8);
+        mapped[resolved] = fd;
+        if (fd < 0) { arguments[resolved] = nullptr; continue; }
+        void *base = nullptr;
+        uint64 physical = 0;
+        if (resolved > 0 && rsv > 0) {
+            if ((ftt_hexagon_launch_flags & ftt::hexagon::FTT_SPEC_COMMIT_FLAG) != 0) {
+                mapped[resolved] = -1;
+                arguments[resolved] = nullptr;
+                continue;
+            }
+            base = HAP_mmap(nullptr, static_cast<int>(rsv), HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
+            if (base == nullptr || base == reinterpret_cast<void *>(-1)) { status = 92; break; }
+            mapped[resolved] = -1;
+            delayed_base[resolved] = base;
+            delayed_len[resolved] = rsv;
+            seg_tag = static_cast<unsigned int>(fd);
+            seg_base = reinterpret_cast<uintptr_t>(base);
+        } else if (HAP_mmap_get(fd, &base, &physical) != 0 || base == nullptr) {
+            status = 92; break;
+        }
+        arguments[resolved] = static_cast<unsigned char *>(base) + offset;
+    }
+    ftt_hexagon_panel_tag = seg_tag;
+    ftt_hexagon_panel_base = seg_base;
+    // The buffers are dmabuf shared with the CPU, which syncs its side around
+    // the call; the DSP data cache is not coherent with it. Clean and
+    // invalidate the whole DSP data cache (a fixed cost: the cache, not the
+    // buffers) so the entry reads what the CPU wrote and the CPU, and any other
+    // session on this DSP, sees everything the entry wrote.
+    if (status == 0) status = _ftt_hexagon_power_vote();
+    if (status == 0 && !(ftt_hexagon_chain_flags & 1))
+        qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+    if (status == 0) {
+        if ((ftt_hexagon_launch_flags & ftt::hexagon::FTT_SPEC_COMMIT_FLAG) != 0) {
+            const int accepted = (ftt_hexagon_launch_flags >> 4) & 0x3ff;
+            status = ftt::hexagon::gdn_spec_commit_segment(accepted, mapped, arguments, count);
+        } else {
+            if ((ftt_hexagon_launch_flags & ftt::hexagon::FTT_SPEC_VERIFY_FLAG) != 0)
+                ftt::hexagon::gdn_spec_begin_segment(mapped, arguments, count, !(ftt_hexagon_chain_flags & 1));
+            status = flagmega_launch(arguments, nullptr);
+        }
+    }
+    const bool release_end = (status != 0) || !(ftt_hexagon_chain_flags & 2);
+    const bool keep_vtcm = (status == 0) && ((ftt_hexagon_launch_flags & 2) != 0);
+#if defined(FTT_HEXAGON_Q8_0_VTCM_LEASE)
+    // Leave the VTCM to other DSP sessions at chain end unless single-session KEEP_VTCM (bit 1) is set.
+    if (release_end && !keep_vtcm) ftt::hexagon::q8_0_vtcm_release();
+#endif
+    if (release_end) qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+    for (unsigned int i = 0; i < resolved; ++i) {
+        if (delayed_base[i] != nullptr) HAP_munmap(delayed_base[i], static_cast<int>(delayed_len[i]));
+        else if (mapped[i] >= 0) HAP_mmap_put(mapped[i]);
+    }
+    const unsigned long long elapsed = HAP_perf_get_time_us() - start;
+    const unsigned int zero = 0;
+    __builtin_memcpy(out, &status, 4);
+    __builtin_memcpy(out + 4, &zero, 4);
+    __builtin_memcpy(out + 8, &elapsed, 8);
+    *us = elapsed;
+    return 0;
+}
+#endif
 {% else %}
 extern "C" int flagmega_launch(void **arguments, void *stream) {
     if (arguments == nullptr) {

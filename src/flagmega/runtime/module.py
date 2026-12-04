@@ -54,6 +54,7 @@ from flagmega.runtime.prepared import ResourceContract, prepare_jit_kernel
 from flagmega.runtime.nvidia_launch import compilation_knobs, compilation_options
 from flagmega.runtime.kernel_programs import verified_kernel_programs
 from flagmega.runtime.lifecycle import RuntimeModule, RuntimeState
+from flagmega.runtime.device import device_runtime as _device_runtime
 from flagmega.runtime.tensor_descriptor import TensorDescriptorCache
 from flagmega.runtime.state_storage import tensor_state_storage_type
 from flagmega.runtime.function_offsets import (
@@ -83,9 +84,9 @@ def _resource_contract(codegen, target, *, requires_grid_wide_sync: bool = False
         available_sm_count = None
         if requires_grid_wide_sync:
             torch = _torch()
-            target_device = device if device is not None else torch.cuda.current_device()
+            target_device = device if device is not None else _device_runtime(device).current_device()
             available_sm_count = int(
-                torch.cuda.get_device_properties(target_device).multi_processor_count
+                _device_runtime(target_device).device_properties(target_device).multi_processor_count
             )
         return ResourceContract(
             compute_num_warps=int(codegen["num_warps"]), resident_blocks_per_sm=1,
@@ -587,7 +588,7 @@ class GeneratedTirCallGraphModule(RuntimeModule):
                     # registered allocation owns the channel for module life.
                     pools[name] = self._device_window[:nbytes]
                     if torch.device(device).type == "cuda":
-                        torch.cuda.current_stream(device).synchronize()
+                        _device_runtime(device).current_stream(device).synchronize()
             else:
                 raise ArtifactError(
                     f"Unsupported TIR runtime pool storage {storage!r}."

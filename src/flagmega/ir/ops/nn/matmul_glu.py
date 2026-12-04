@@ -90,8 +90,9 @@ class MatMulGlu(OpDefinition):
         value = tensor_of(value_type)
         gate = tensor_of(gate_type)
         up = tensor_of(up_type)
-        if attrs.get("gate_weight_encoding") is not None and value.dtype != DType.BFLOAT16:
-            raise IRSchemaError("Native MatMulGlu currently requires scalar BF16 input/output.")
+        if (attrs.get("gate_weight_encoding") is not None
+                and value.dtype not in {DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32}):
+            raise IRSchemaError("Native MatMulGlu requires scalar BF16, F16 or F32 input/output.")
         verify_block_scaled_precision_inputs(value, gate, tensor_of(gate_scale_type), attrs, "MatMulGlu")
         verify_block_scaled_precision_inputs(value, up, tensor_of(up_scale_type), attrs, "MatMulGlu")
         if up.shape[0] != gate.shape[0] or matrix_width(up, attrs.get("up_weight_encoding")) != matrix_width(

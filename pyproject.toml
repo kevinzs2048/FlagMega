@@ -38,7 +38,12 @@ include = ["flagmega", "flagmega.*"]
 namespaces = false
 
 [tool.setuptools.package-data]
-flagmega = ["codegen/triton/**/*.jinja"]
+flagmega = [
+    "codegen/triton/**/*.jinja",
+    "codegen/cpp/**/*.jinja",
+    "codegen/cpp/ftt/include/**/*",
+    "runtime/device/hexagon_host/**/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

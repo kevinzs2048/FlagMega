@@ -104,8 +104,63 @@ def iluvatar_bi_v150_toolchain() -> CppToolchain:
     )
 
 
+def hexagon_v73_toolchain() -> CppToolchain:
+    """Qualcomm Hexagon SDK clang (HEXAGON_TOOLS_ROOT = .../HEXAGON_Tools/<version>/Tools)."""
+
+    root = Path(os.environ.get("HEXAGON_TOOLS_ROOT", "/opt/hexagon/Tools"))
+    arch = os.environ.get("FLAGMEGA_HEXAGON_ARCH", "v73")
+    compiler_name = "hexagon-clang++.exe" if os.name == "nt" else "hexagon-clang++"
+    compiler = root / "bin" / compiler_name
+    if not compiler.is_file():
+        compiler = root / "bin" / "hexagon-clang++"
+    target_flags = (f"-m{arch}", "-mhvx", "-mhvx-length=128B", "-mhvx-ieee-fp", "-G0")
+    link_flags: tuple[str, ...] = ()
+    sdk = os.environ.get("HEXAGON_SDK_ROOT")
+    if sdk:
+        # A DSP-loadable library for the FastRPC runtime: the SDK's HAP headers,
+        # no host start files, and the target's PIC libc/libgcc (as SDK skels).
+        pic = root / "target" / "hexagon" / "lib" / arch / "G0" / "pic"
+        target_flags += ("-DFTT_HEXAGON_FASTRPC", f"-I{Path(sdk) / 'incs'}", f"-I{Path(sdk) / 'incs' / 'stddef'}",
+                         f"-I{Path(sdk) / 'rtos' / 'qurt' / f'compute{arch}' / 'include' / 'qurt'}",
+                         "-fno-exceptions", "-fno-rtti")
+        if os.name == "nt":
+            # Avoid embedding Windows host paths in DT_NEEDED; the DSP shell provides libc/libm.
+            link_flags = ("-nostdlib", str(pic / "libgcc.a"))
+        else:
+            link_flags = ("-nostdlib", str(pic / "libgcc.a"), "-Wl,--no-as-needed", str(pic / "libc.so"))
+        hexkl = os.environ.get("HEXKL_ROOT")
+        if hexkl:
+            # HMX (prefill) kernels through the QTI HexKL micro API: headers and
+            # the static library of the add-on, located by HEXKL_ROOT (not part
+            # of this tree). Without it the fp16_hmx calls take their scalar path.
+            target_flags += ("-mhmx", "-Drestrict=__restrict", f"-I{Path(hexkl) / 'include'}")
+            link_flags = (str(Path(hexkl) / "lib" / f"hexagon_toolv19_{arch}" / "libhexkl_micro.a"), *link_flags)
+        elif os.environ.get("FLAGMEGA_HEXAGON_NATIVE_HMX", "1" if arch == "v81" else "0") == "1":
+            # Native inline-asm HMX shim for v81+ (and opt-in on v73/v75/v79): no external HexKL needed.
+            target_flags += ("-mhmx", "-DFTT_HEXAGON_NATIVE_HMX=1", "-Drestrict=__restrict")
+        pool_parts = os.environ.get("FLAGMEGA_HEXAGON_POOL_PARTS")
+        if pool_parts:
+            target_flags += (f"-DFTT_POOL_PARTS={pool_parts}",)
+        elif arch == "v81":
+            target_flags += ("-DFTT_POOL_PARTS=8",)
+        if os.environ.get("FLAGMEGA_HEXAGON_Q4K_VRMPY", "0") == "1":
+            target_flags += ("-DFTT_HEXAGON_Q4K_VRMPY=1",)
+        if os.environ.get("FLAGMEGA_HEXAGON_W8A8_HMX") == "1":
+            target_flags += ("-DFTT_HEXAGON_W8A8_HMX=1",)
+        if os.environ.get("FLAGMEGA_HEXAGON_KERNEL_PROFILE") == "1":
+            target_flags += ("-DFTT_KERNEL_PROFILE=1",)
+    return CppToolchain(
+        name="hexagon-v73",
+        compiler=compiler,
+        target_flags=target_flags,
+        link_flags=link_flags,
+        arch_define="FTT_ARCH_HEXAGON",
+    )
+
+
 _TOOLCHAINS = {
     "iluvatar-bi-v150": iluvatar_bi_v150_toolchain,
+    "hexagon-v73": hexagon_v73_toolchain,
 }
 
 
@@ -202,6 +257,152 @@ def build_cpp_package(
             f"{output_path}."
         )
     return output_path
+
+
+# The external symbols of one generated Hexagon program (call_graph template).
+_HEXAGON_PROGRAM_SYMBOLS = ("hexagon_forward_buffers", "main", "flagmega_launch", "flagmega_main",
+                            "flagmega_abi_version", "flagmega_argument_count", "_ftt_grid_barrier_counters")
+
+_HEXAGON_DISPATCH = """// Generated: the FastRPC entry of a multi-program FlagMega DSP library. The
+// program is the reserved u32 of the request's first argument descriptor
+// (bytes 8..11; single-program libraries ignore it).
+#include <stdint.h>
+#include <string.h>
+extern "C" {{
+{declarations}
+// Launch flags (high 16 bits of the program word; bit 0: skip the next-token head).
+int ftt_hexagon_launch_flags = 0;
+// Chain flags during 0xC4A1C4A1 chained dispatch: bit 0 = not first segment, bit 1 = not last segment.
+int ftt_hexagon_chain_flags = 0;
+// Active delayed-mmap rdata region tag (fd) and base VA so dynamic HAP_mmap VAs never alias or miss weight caches.
+unsigned int ftt_hexagon_panel_tag = 0;
+uintptr_t ftt_hexagon_panel_base = 0;
+int main(int argc, char **argv) {{ (void)argc; (void)argv; return 0; }}
+static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *out, int out_len,
+                            unsigned long long *us);
+// Kernel profiling builds (FTT_KERNEL_PROFILE) define this table; a reply longer than 16 bytes carries it.
+__attribute__((weak)) unsigned long long ftt_kernel_profile[1024];
+static void ftt_profile_reply(unsigned char *out, int out_len) {{
+    if (out_len < 16 + int(sizeof(ftt_kernel_profile))) return;
+    memcpy(out + 16, ftt_kernel_profile, sizeof(ftt_kernel_profile));
+    memset(ftt_kernel_profile, 0, sizeof(ftt_kernel_profile));
+}}
+// A chained request runs several programs of this library in one call, in order: u32 magic 0xC4A1C4A1, u32
+// segments, then per segment u32 program word, u32 argument count and its argument descriptors. The reply is
+// the first failing segment's (or the last one's) with the summed entry microseconds.
+int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *out, int out_len,
+                            unsigned long long *us) {{
+    unsigned magic = 0;
+    if (in_len >= 8) memcpy(&magic, in, 4);
+    if (magic != 0xC4A1C4A1u) return ftt_dispatch_one(in, in_len, out, out_len, us);
+    unsigned segments = 0;
+    memcpy(&segments, in + 4, 4);
+    int at = 8;
+    unsigned long long total = 0;
+    static unsigned char request[4 + 64 * 16];
+    for (unsigned segment = 0; segment < segments; ++segment) {{
+        unsigned word = 0, count = 0;
+        if (at + 8 > in_len) return 97;
+        memcpy(&word, in + at, 4);
+        memcpy(&count, in + at + 4, 4);
+        at += 8;
+        if (count == 0 || count > 64 || at + int(16 * count) > in_len) return 98;
+        memcpy(request, &count, 4);
+        memcpy(request + 4, in + at, 16 * count);
+        memcpy(request + 8, &word, 4);  // the program word in the first descriptor's reserved u32
+        at += int(16 * count);
+        unsigned long long segment_us = 0;
+        ftt_hexagon_chain_flags = (segment > 0 ? 1 : 0) | (segment + 1 < segments ? 2 : 0);
+        const int rc = ftt_dispatch_one(request, int(4 + 16 * count), out, out_len, &segment_us);
+        ftt_hexagon_chain_flags = 0;
+        total += segment_us;
+        int status = 0;
+        memcpy(&status, out, 4);
+        if (rc || status) {{ *us = total; return rc; }}
+    }}
+    memcpy(out + 8, &total, 8);
+    *us = total;
+    ftt_profile_reply(out, out_len);
+    return 0;
+}}
+static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *out, int out_len,
+                            unsigned long long *us) {{
+    unsigned program = 0;
+    if (in_len >= 12) memcpy(&program, in + 8, 4);
+    ftt_hexagon_launch_flags = int(program >> 16);
+    program &= 0xffffu;
+    switch (program) {{
+{cases}
+    default: return 96;
+    }}
+}}
+}}
+"""
+
+
+def build_hexagon_program_library(sources, output: str | Path) -> Path:
+    """Link several generated hexagon-v73 sources into one DSP library.
+
+    Program i keeps its kernels and its entry renamed to ``<symbol>__program<i>``;
+    a generated dispatcher is the library's ``hexagon_forward_buffers``. The
+    programs share the library's Hexagon runtime state (one weight-layout
+    ownership table, worker pool and HMX lease), so they may run on one rdata
+    buffer: a decode and a prefill program of the same layers."""
+
+    toolchain = hexagon_v73_toolchain()
+    sources = [Path(source).resolve() for source in sources]
+    output = Path(output).resolve()
+    if len(sources) < 2:
+        raise CodegenError("A multi-program library needs at least two programs.")
+    work = output.parent / (output.name + ".objects")
+    work.mkdir(parents=True, exist_ok=True)
+    for source in sources:
+        if not source.is_file():
+            raise CodegenError(f"Generated C++ source {source} is missing.")
+    try:
+        return _link_hexagon_programs(toolchain, sources, output, work, ())
+    except CodegenError as error:
+        # Past +-8 MiB of text (mixed K-quant weights: two forms of each layer per program) a
+        # direct call cannot reach every function: rebuild with constant-extended calls, and bind
+        # the library's own symbols locally (the prebuilt HexKL code otherwise calls through PLT
+        # entries at the start of the image).
+        if "Relocation overflow" not in str(error) or "B22_PCREL" not in str(error):  # R_HEX_B22_PCREL, R_HEX_PLT_B22_PCREL
+            raise
+    return _link_hexagon_programs(toolchain, sources, output, work, ("-mlong-calls",), ("-Wl,-Bsymbolic",))
+
+
+def _link_hexagon_programs(toolchain, sources, output, work, extra_flags, extra_link_flags=()) -> Path:
+    from concurrent.futures import ThreadPoolExecutor
+    objects, declarations, cases, commands = [], [], [], []
+    for index, source in enumerate(sources):
+        obj = work / f"program{index}.o"
+        renames = tuple(f"-D{symbol}={symbol}__program{index}" for symbol in _HEXAGON_PROGRAM_SYMBOLS)
+        command = (str(toolchain.compiler), *toolchain.target_flags, *extra_flags, "-std=c++20", "-O3",
+                   *toolchain.host_flags, *renames, f"-D{toolchain.arch_define}", f"-I{FTT_INCLUDE_DIR}", "-c",
+                   str(source), "-o", str(obj))
+        commands.append(command)
+        objects.append(str(obj))
+        declarations.append(f"int hexagon_forward_buffers__program{index}(const unsigned char *, int, unsigned char *,"
+                            f" int, unsigned long long *);")
+        cases.append(f"    case {index}: return hexagon_forward_buffers__program{index}(in, in_len, out, out_len, us);")
+    dispatch = work / "dispatch.cpp"
+    dispatch.write_text(_HEXAGON_DISPATCH.format(declarations="\n".join(declarations), cases="\n".join(cases)))
+    dispatch_object = work / "dispatch.o"
+    commands.append((str(toolchain.compiler), *toolchain.target_flags, *extra_flags, "-std=c++20", "-O2",
+                     *toolchain.host_flags, "-c", str(dispatch), "-o", str(dispatch_object)))
+    with ThreadPoolExecutor(max_workers=min(len(commands), os.cpu_count() or 4)) as pool:
+        for future in [pool.submit(_run_build, cmd, toolchain) for cmd in commands]:
+            future.result()
+    _run_build((str(toolchain.compiler), *toolchain.target_flags, *toolchain.host_flags, "-shared",
+                str(dispatch_object), *objects, "-o", str(output), *toolchain.link_flags, *extra_link_flags), toolchain)
+    return output
+
+
+def _run_build(command, toolchain) -> None:
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise CodegenError(f"Building the Hexagon program library failed ({toolchain.name}, exit "
+                           f"{result.returncode}).\nCommand: {' '.join(command)}\n{result.stderr.strip()}")
 
 
 def toolchain_available(target: str) -> bool:

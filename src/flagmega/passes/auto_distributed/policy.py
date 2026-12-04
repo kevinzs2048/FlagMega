@@ -159,6 +159,7 @@ class FttDistributionPolicy:
                     "nn.dsa_paged_attention",
                     "nn.mla_projection",
                     "nn.staged_routing",
+                    "nn.routed_experts",
                     "nn.delta_rule_coefficients",
                     "nn.delta_rule_log_prefix",
                     "nn.delta_rule_block_update",

@@ -1,0 +1,115 @@
+// flagmega-kernel: routed_experts/hvx platform=hexagon/v73
+{# Top-k routed experts of native GGUF K-quant stacks, one token row at a time (ftt/arch/hexagon/moe_hvx.h):
+   router, softmax, top-k, the selected experts' SwiGLU and the sigmoid-gated shared expert. #}
+#include <ftt/arch/hexagon/moe_hvx.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "routed_experts" and call.variant == "hvx" %}
+{% set enc = {"Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k"} %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_value = {{ call.pointers.value | cppexpr }};
+    auto *const ftt_router = {{ call.pointers.router_weight | cppexpr }};
+    auto *const ftt_gate = {{ call.pointers.gate_weight | cppexpr }};
+    auto *const ftt_up = {{ call.pointers.up_weight | cppexpr }};
+    auto *const ftt_down = {{ call.pointers.down_weight | cppexpr }};
+    auto *const ftt_shared = {{ call.pointers.shared | cppexpr }};
+    auto *const ftt_shared_gate = {{ call.pointers.shared_gate_weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_router)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_shared_gate)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>,
+                  "routed_experts: FP32 router, shared gate and result");
+{% if call.tokens > 1 %}
+    // Several rows (prefill): routed together, each selected expert's panels streamed once per call.
+    if (ftt::hexagon::moe_rows_reserve({{ call.tokens }}LL, {{ call.hidden }}LL, {{ call.intermediate }}LL,
+                                       {{ call.top_k }}LL, {{ call.experts }}LL)) {
+        auto &ftt_rows = ftt::hexagon::g_moe_rows;
+        static float *ftt_out_rows[{{ call.tokens }}];
+        for (ftt::dim_t ftt_token = 0; ftt_token < {{ call.tokens }}LL; ++ftt_token)
+            ftt_out_rows[ftt_token] = ftt_result + ({{ call.result_row | cppexpr }});
+        // Zero-copy fast path when value and shared are contiguous FP32 rows (eliminates 4 MB/layer DDR copy!)
+        static int ftt_dense_in;
+        if (!ftt_dense_in) {
+            bool ok = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_value)>>, float>
+                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_shared)>>, float>;
+            for (ftt::dim_t ftt_token = 0; ok && ftt_token < {{ call.tokens }}LL; ++ftt_token) {
+                ok = (({{ call.value_row | cppexpr }}) == ftt_token * {{ call.hidden }}LL)
+                  && (({{ call.shared_row | cppexpr }}) == ftt_token * {{ call.hidden }}LL);
+            }
+            ftt_dense_in = ok ? 1 : -1;
+        }
+        if (ftt_dense_in > 0) {
+            ftt_rows.x_src = reinterpret_cast<const float *>(ftt_value);
+            ftt_rows.shared_src = reinterpret_cast<const float *>(ftt_shared);
+        } else {
+            auto ftt_copy_rows = [&](unsigned ftt_part, unsigned ftt_parts) {
+                const ftt::dim_t t0 = ({{ call.tokens }}LL * ftt_part) / ftt_parts;
+                const ftt::dim_t t1 = ({{ call.tokens }}LL * (ftt_part + 1)) / ftt_parts;
+                for (ftt::dim_t ftt_token = t0; ftt_token < t1; ++ftt_token) {
+                    const auto *const ftt_x_row = ftt_value + ({{ call.value_row | cppexpr }});
+                    const auto *const ftt_s_row = ftt_shared + ({{ call.shared_row | cppexpr }});
+                    float *const dst_x = ftt_rows.x + ftt_token * {{ call.hidden }}LL;
+                    float *const dst_s = ftt_rows.shared + ftt_token * {{ call.hidden }}LL;
+                    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_x_row)>>, float>
+                                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_s_row)>>, float>
+                                  && ({{ call.hidden }}LL % 32 == 0)) {
+                        for (ftt::dim_t i = 0; i < {{ call.hidden }}LL; i += 32) {
+                            *reinterpret_cast<HVX_Vector *>(dst_x + i) = *reinterpret_cast<const HVX_UVector *>(ftt_x_row + i);
+                            *reinterpret_cast<HVX_Vector *>(dst_s + i) = *reinterpret_cast<const HVX_UVector *>(ftt_s_row + i);
+                        }
+                    } else {
+                        for (ftt::dim_t i = 0; i < {{ call.hidden }}LL; ++i) {
+                            dst_x[i] = ftt::to_float(ftt_x_row[i]);
+                            dst_s[i] = ftt::to_float(ftt_s_row[i]);
+                        }
+                    }
+                }
+            };
+            ftt::hexagon::parallel_parts(
+                [](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(ftt_copy_rows) *>(o))(p, ps); },
+                &ftt_copy_rows);
+        }
+        ftt::hexagon::routed_experts_rows<ftt::hexagon::kq_encoding::{{ enc[call.encodings.gate] }},
+                                          ftt::hexagon::kq_encoding::{{ enc[call.encodings.up] }},
+                                          ftt::hexagon::kq_encoding::{{ enc[call.encodings.down] }},
+                                          {{ "true" if call.int8 else "false" }}>(
+            {{ call.tokens }}LL, reinterpret_cast<const float *>(ftt_router), reinterpret_cast<const unsigned char *>(ftt_gate),
+            reinterpret_cast<const unsigned char *>(ftt_up), reinterpret_cast<const unsigned char *>(ftt_down),
+            reinterpret_cast<const float *>(ftt_shared_gate), ftt_out_rows, {{ call.hidden }}LL, {{ call.experts }}LL,
+            {{ call.intermediate }}LL, {{ call.top_k }}, {{ "true" if call.normalize else "false" }});
+        return;
+    }
+{% endif %}
+    alignas(128) static float ftt_x[{{ call.hidden }}], ftt_s[{{ call.hidden }}];
+    for (ftt::dim_t ftt_token = 0; ftt_token < {{ call.tokens }}LL; ++ftt_token) {
+        const auto *const ftt_x_row = ftt_value + ({{ call.value_row | cppexpr }});
+        const auto *const ftt_s_row = ftt_shared + ({{ call.shared_row | cppexpr }});
+        const float *ftt_x_ptr = ftt_x;
+        const float *ftt_s_ptr = ftt_s;
+        if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_x_row)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_s_row)>>, float>) {
+            ftt_x_ptr = reinterpret_cast<const float *>(ftt_x_row);
+            ftt_s_ptr = reinterpret_cast<const float *>(ftt_s_row);
+        } else {
+            for (ftt::dim_t i = 0; i < {{ call.hidden }}LL; ++i) {
+                ftt_x[i] = ftt::to_float(ftt_x_row[i]);
+                ftt_s[i] = ftt::to_float(ftt_s_row[i]);
+            }
+        }
+        ftt::hexagon::routed_experts_token<ftt::hexagon::kq_encoding::{{ enc[call.encodings.gate] }},
+                                           ftt::hexagon::kq_encoding::{{ enc[call.encodings.up] }},
+                                           ftt::hexagon::kq_encoding::{{ enc[call.encodings.down] }},
+                                           {{ "true" if call.int8 else "false" }}>(
+            ftt_x_ptr, reinterpret_cast<const float *>(ftt_router), reinterpret_cast<const unsigned char *>(ftt_gate),
+            reinterpret_cast<const unsigned char *>(ftt_up), reinterpret_cast<const unsigned char *>(ftt_down), ftt_s_ptr,
+            reinterpret_cast<const float *>(ftt_shared_gate), ftt_result + ({{ call.result_row | cppexpr }}),
+            {{ call.hidden }}LL, {{ call.experts }}LL, {{ call.intermediate }}LL, {{ call.top_k }},
+            {{ "true" if call.normalize else "false" }});
+    }
+}
+{% endif %}
+{% endfor %}
+{% endif %}

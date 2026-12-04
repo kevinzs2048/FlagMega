@@ -1,0 +1,16 @@
+// Separate opt-in transport ABI; existing persistent runner ABI is unchanged.
+#include "AEEStdDef.idl"
+#include "remote.idl"
+interface hexagon_buffer_runner : remote_handle64 {
+  long load(in string library, in unsigned long stack_bytes, rout long loader_result);
+  long invoke(in string argument, rout long entry_result);
+  long unload(rout long loader_result);
+  long invoke_buffers(in sequence<uint8> input, rout sequence<uint8> output,
+                      rout unsigned long long kernel_us, rout long entry_result,
+                      rout unsigned long input_fnv1a32, rout unsigned long rpc_input_fnv1a32,
+                      rout unsigned long long rpc_checksum_us,
+                      rout unsigned long long worker_checksum_us,
+                      rout unsigned long long entry_total_us);
+  // Bounded text copied from dlerror immediately after a failed load.
+  long get_loader_error(rout sequence<uint8> text);
+};

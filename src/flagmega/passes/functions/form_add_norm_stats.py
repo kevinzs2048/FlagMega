@@ -42,7 +42,7 @@ class _Plan:
     combine_id: str
 
 
-def form_add_norm_stats(module: IRModule) -> IRModule:
+def form_add_norm_stats(module: IRModule, *, target=None) -> IRModule:
     """Replace ``NormStats(Add(value, addend))`` with a tuple combine.
 
     This is the flat-SSA counterpart of nncase's
@@ -53,7 +53,7 @@ def form_add_norm_stats(module: IRModule) -> IRModule:
     retain their operand order and need no MatMul producer.
     """
 
-    add_norm_stats = NttAddNormStats if backend_for(module) == "ntt" else FttAddNormStats
+    add_norm_stats = NttAddNormStats if backend_for(module, target=target) == "ntt" else FttAddNormStats
     verify_module(module)
     projection_matches = find_projection_residual_norm_matches(module)
     node_map = module.node_map

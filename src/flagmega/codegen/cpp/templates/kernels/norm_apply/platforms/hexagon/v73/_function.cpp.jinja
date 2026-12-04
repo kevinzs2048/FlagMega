@@ -1,0 +1,198 @@
+#include <ftt/arch/hexagon/norm_hvx.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "norm_apply" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    const float norm_apply_inner_count = {{ call.normalization_size }}.0f;
+{% if call.local_capacity % call.normalization_size == 0 and not call.round_before_scale %}
+{% set ftt_rows = call.local_capacity // call.normalization_size %}
+    {
+        // Hexagon: the call is {{ ftt_rows }} whole row(s) in order: statistics once
+        // per row, each row on HVX. The offsets are fixed per call site: checked once.
+        static int ftt_dense;  // 0 unchecked, 1 dense rows, -1 not
+        auto ftt_square_at = [&](ftt::dim_t norm_apply_local_offsets) {
+            return static_cast<ftt::dim_t>({{ call.stats_square_sum_offset | cppexpr }}); };
+{% if call.use_mean %}
+        auto ftt_sum_at = [&](ftt::dim_t norm_apply_local_offsets) {
+            return static_cast<ftt::dim_t>({{ call.stats_sum_offset | cppexpr }}); };
+{% endif %}
+        constexpr ftt::dim_t ftt_n = {{ call.normalization_size }}LL;
+        if (!ftt_dense) {
+            bool ok = true;
+            for (ftt::dim_t norm_apply_local_offsets = 0; ok && norm_apply_local_offsets < {{ call.local_capacity }}LL;
+                 ++norm_apply_local_offsets) {
+                const ftt::dim_t ftt_row = norm_apply_local_offsets / ftt_n, ftt_col = norm_apply_local_offsets % ftt_n;
+                ok = ({{ call.active | cppexpr }}) && ({{ call.writer_active | cppexpr }})
+                    && static_cast<ftt::dim_t>({{ call.source_offset | cppexpr }}) == norm_apply_local_offsets
+                    && static_cast<ftt::dim_t>({{ call.scale_offset | cppexpr }}) == ftt_col
+                    && static_cast<ftt::dim_t>({{ call.bias_offset | cppexpr }}) == ftt_col
+                    && static_cast<ftt::dim_t>({{ call.result_offset | cppexpr }}) == norm_apply_local_offsets
+                    && ftt_square_at(norm_apply_local_offsets) == ftt_square_at(ftt_row * ftt_n)
+{% if call.use_mean %}
+                    && ftt_sum_at(norm_apply_local_offsets) == ftt_sum_at(ftt_row * ftt_n)
+{% endif %}
+                    ;
+            }
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+            auto *const ftt_stats = {{ call.stats | cppexpr }};
+            const ftt::dim_t norm_apply_local_offsets = 0;
+            (void)norm_apply_local_offsets;
+            auto *const ftt_source = {{ call.source | cppexpr }};
+            auto *const ftt_scale = {{ call.scale | cppexpr }};
+            auto *const ftt_bias = {{ call.bias | cppexpr }};
+            auto *const ftt_result = {{ call.result | cppexpr }};
+            bool ftt_ok = true;
+            auto ftt_row_apply = [&](ftt::dim_t ftt_row) {
+{% if call.use_mean %}
+                const float norm_apply_mean = ftt::to_float(ftt_stats[ftt_sum_at(ftt_row * ftt_n)]) / norm_apply_inner_count;
+{% else %}
+                const float norm_apply_mean = 0.0f;
+{% endif %}
+                float norm_apply_variance = ftt::to_float(ftt_stats[ftt_square_at(ftt_row * ftt_n)]) / norm_apply_inner_count;
+{% if call.use_mean %}
+                norm_apply_variance -= norm_apply_mean * norm_apply_mean;
+{% endif %}
+                norm_apply_variance = ftt::max(norm_apply_variance, 0.0f);
+                const float norm_apply_inverse_std = ftt::rsqrt(norm_apply_variance + {{ call.epsilon }}f);
+                if (!ftt::hexagon::norm_apply_row<ftt_n>(ftt_source + ftt_row * ftt_n, ftt_scale, ftt_bias,
+                                                         ftt_result + ftt_row * ftt_n, norm_apply_mean,
+                                                         norm_apply_inverse_std))
+                    ftt_ok = false;
+            };
+{% if ftt_rows == 1 %}
+            ftt_row_apply(0);
+            if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+                if (ftt_ok) ftt::hexagon::norm_i16_act_publish(reinterpret_cast<const float *>(ftt_result), ftt_n);
+            }
+{% else %}
+            ftt::hexagon::norm_i16_act_invalidate();
+{% if call.act_handoff_out | default(false) %}
+            // The projections after this call may take these rows as packed tiles in VTCM: row pairs, each
+            // pair written into the tiles once both rows are done.
+            uint32_t ftt_ho_offset = 0;
+            unsigned char *const ftt_ho_vtcm =
+                std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                    ? ftt::hexagon::act_handoff_region({{ ftt_rows }}LL, ftt_n, ftt_ho_offset) : nullptr;
+            if (ftt_ho_vtcm) {
+                ftt::hexagon::parallel_for({{ ftt_rows // 2 }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                    // The source rows of a pair into L2 two pairs ahead (rows are DDR streams).
+                    const uint64_t ftt_pair_bytes = uint64_t(ftt_n) * sizeof(*ftt_source);
+                    auto ftt_fetch = [&](ftt::dim_t ftt_pair) {
+                        if (ftt_pair < ftt_end && ftt_pair_bytes <= 0xffff)
+                            Q6_l2fetch_AP(const_cast<void *>(static_cast<const void *>(ftt_source + 2 * ftt_pair * ftt_n)),
+                                          (ftt_pair_bytes << 32) | (ftt_pair_bytes << 16) | 2u);
+                    };
+                    ftt_fetch(ftt_begin);
+                    ftt_fetch(ftt_begin + 1);
+                    for (ftt::dim_t ftt_pair = ftt_begin; ftt_pair < ftt_end; ++ftt_pair) {
+                        ftt_fetch(ftt_pair + 2);
+                        const ftt::dim_t ftt_r0 = 2 * ftt_pair, ftt_r1 = ftt_r0 + 1;
+{% if call.use_mean %}
+                        const float ftt_m0 = ftt::to_float(ftt_stats[ftt_sum_at(ftt_r0 * ftt_n)]) / norm_apply_inner_count;
+                        const float ftt_m1 = ftt::to_float(ftt_stats[ftt_sum_at(ftt_r1 * ftt_n)]) / norm_apply_inner_count;
+                        float ftt_v0 = ftt::to_float(ftt_stats[ftt_square_at(ftt_r0 * ftt_n)]) / norm_apply_inner_count - ftt_m0 * ftt_m0;
+                        float ftt_v1 = ftt::to_float(ftt_stats[ftt_square_at(ftt_r1 * ftt_n)]) / norm_apply_inner_count - ftt_m1 * ftt_m1;
+{% else %}
+                        const float ftt_m0 = 0.0f, ftt_m1 = 0.0f;
+                        float ftt_v0 = ftt::to_float(ftt_stats[ftt_square_at(ftt_r0 * ftt_n)]) / norm_apply_inner_count;
+                        float ftt_v1 = ftt::to_float(ftt_stats[ftt_square_at(ftt_r1 * ftt_n)]) / norm_apply_inner_count;
+{% endif %}
+                        ftt_v0 = ftt::max(ftt_v0, 0.0f);
+                        ftt_v1 = ftt::max(ftt_v1, 0.0f);
+                        const float ftt_i0 = ftt::rsqrt(ftt_v0 + {{ call.epsilon }}f);
+                        const float ftt_i1 = ftt::rsqrt(ftt_v1 + {{ call.epsilon }}f);
+                        if (!ftt::hexagon::norm_apply_pair_handoff<ftt_n, ({{ ftt_rows }}LL >= 32)>(
+                                ftt_source + ftt_r0 * ftt_n, ftt_scale, ftt_bias, ftt_result + ftt_r0 * ftt_n,
+                                ftt_m0, ftt_i0, ftt_m1, ftt_i1, ftt_ho_vtcm, ftt_ho_offset, ftt_r0))
+                            ftt_ok = false;
+                    }
+                });
+                if (ftt_ok) {
+                    ftt::hexagon::act_handoff_publish(reinterpret_cast<const float *>(ftt_result), {{ ftt_rows }}LL, ftt_n,
+                                                      ftt_ho_offset);
+                    return;
+                }
+                ftt::hexagon::act_handoff_abort();
+            } else
+{% endif %}
+            ftt::hexagon::parallel_for({{ ftt_rows }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                // Each source row into L2 two rows ahead (rows are DDR streams).
+                const uint64_t ftt_row_bytes = uint64_t(ftt_n) * sizeof(*ftt_source);
+                auto ftt_fetch = [&](ftt::dim_t ftt_row) {
+                    if (ftt_row < ftt_end && ftt_row_bytes <= 0xffff)
+                        Q6_l2fetch_AP(const_cast<void *>(static_cast<const void *>(ftt_source + ftt_row * ftt_n)),
+                                      (ftt_row_bytes << 32) | (ftt_row_bytes << 16) | 1u);
+                };
+                ftt_fetch(ftt_begin);
+                ftt_fetch(ftt_begin + 1);
+                for (ftt::dim_t ftt_row = ftt_begin; ftt_row < ftt_end; ++ftt_row) {
+                    ftt_fetch(ftt_row + 2);
+                    ftt_row_apply(ftt_row);
+                }
+            });
+{% endif %}
+            if (ftt_ok) return;  // non-FP32 operands fail on the first row: the generic loop runs instead
+        }
+    }
+{% endif %}
+{{ entry.parallel_loop("norm_apply_local_offsets", call.local_capacity) }} {
+        if (!({{ call.active | cppexpr }})) {
+            continue;
+        }
+        auto *const ftt_stats = {{ call.stats | cppexpr }};
+{% if call.use_mean %}
+        const float norm_apply_mean =
+            ftt::to_float(ftt_stats[{{ call.stats_sum_offset | cppexpr }}])
+            / norm_apply_inner_count;
+{% else %}
+        const float norm_apply_mean = 0.0f;
+{% endif %}
+        float norm_apply_variance =
+            ftt::to_float(ftt_stats[{{ call.stats_square_sum_offset | cppexpr }}])
+            / norm_apply_inner_count;
+{% if call.use_mean %}
+        norm_apply_variance -= norm_apply_mean * norm_apply_mean;
+{% endif %}
+        norm_apply_variance = ftt::max(norm_apply_variance, 0.0f);
+        const float norm_apply_inverse_std =
+            ftt::rsqrt(norm_apply_variance + {{ call.epsilon }}f);
+        auto *const ftt_source = {{ call.source | cppexpr }};
+        auto *const ftt_scale = {{ call.scale | cppexpr }};
+        auto *const ftt_bias = {{ call.bias | cppexpr }};
+        const float norm_apply_value =
+            ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+        const float norm_apply_scale =
+            ftt::to_float(ftt_scale[{{ call.scale_offset | cppexpr }}]);
+        const float norm_apply_bias =
+            ftt::to_float(ftt_bias[{{ call.bias_offset | cppexpr }}]);
+        float norm_apply_normalized =
+            (norm_apply_value - norm_apply_mean) * norm_apply_inverse_std;
+{% if call.round_before_scale %}
+{# The Triton form round-trips through the input dtype before scaling, which
+   is a numerically visible step, not a formality: it is how this kernel
+   matches the reference implementation's rounding. #}
+        norm_apply_normalized = ftt::to_float(
+            ftt::store_as(ftt_source, norm_apply_normalized));
+{% endif %}
+        const float norm_apply_output =
+            norm_apply_normalized * norm_apply_scale + norm_apply_bias;
+        if ({{ call.writer_active | cppexpr }}) {
+            auto *const ftt_result = {{ call.result | cppexpr }};
+{# Two conversions, as in the Triton form: the computation is rounded to the
+   input dtype first, then stored in the output dtype. #}
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(
+                ftt_result,
+                ftt::to_float(ftt::store_as(ftt_source, norm_apply_output)));
+        }
+    }
+{{ entry.parallel_loop_end() }}
+}
+
+
+{% endif %}
+{% endfor %}

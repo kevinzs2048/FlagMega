@@ -24,8 +24,9 @@ def interleaved_projection_call(raw):
     x, w, s, first, second = (bindings[n] for n in bindings)
     attrs = raw["semantic_attrs"]
     encoding = attrs.get("weight_encoding")
-    if encoding not in {"IQ4_XS", "Q4_K"}:
-        raise CodegenError("InterleavedProjection requires native IQ4_XS or Q4_K rows.")
+    from flagmega.ir.ops.math._quantized import BLOCK_BYTES, BLOCK_ELEMENTS
+    if encoding not in BLOCK_BYTES:
+        raise CodegenError("InterleavedProjection requires native IQ4_XS, Q4_K, Q5_K, Q6_K or Q8_0 rows.")
     try:
         heads, width = tuple(attrs["feature_shape"])
         declared_lanes = tuple(tuple(lanes) for lanes in attrs.get("output_lanes", ((), ())))
@@ -43,10 +44,11 @@ def interleaved_projection_call(raw):
     if len(shape["value"]) != 2:
         raise CodegenError("InterleavedProjection requires rank-two scalar activations.")
     tokens, k = shape["value"]
-    payload = (136 if encoding == "IQ4_XS" else 144) * (k // 256)
-    if (k <= 0 or k % 256 or shape["weight"] != (heads * 2 * width, payload)
+    elements = BLOCK_ELEMENTS[encoding]
+    payload = BLOCK_BYTES[encoding] * (k // elements)
+    if (k <= 0 or k % elements or shape["weight"] != (heads * 2 * width, payload)
             or local["value"] != (tokens, k) or local["weight"][1:] != (payload,)):
-        raise CodegenError("InterleavedProjection requires complete K256 blocks and original whole native rows.")
+        raise CodegenError("InterleavedProjection requires complete native quantization blocks and original whole native rows.")
     if (x["abi"].get("scalar_dtype") not in {"bfloat16", "float32"}
             or w["abi"].get("scalar_dtype") != "uint8"
             or s["abi"].get("scalar_dtype") != "float32"
@@ -61,7 +63,7 @@ def interleaved_projection_call(raw):
     for index, result in enumerate((first, second)):
         name = f"result_{index}"
         if (shape[name] != (tokens, heads, width // lane_counts[index])
-                or result["abi"].get("scalar_dtype") != "bfloat16"
+                or result["abi"].get("scalar_dtype") != (attrs.get("output_data_type") or "bfloat16")
                 or tuple(result["abi"].get("scalar_lane_shape", ())) != declared_lanes[index]
                 or int(result["abi"].get("scalar_lane_count", 1)) != lane_counts[index]
                 or len(local[name]) != 3 or local[name][0] != tokens
@@ -110,4 +112,5 @@ def interleaved_projection_call(raw):
         "field": field, "n_mask": mask, "local_m": tokens,
         "local_n_capacity": local["result_0"][1] * 2 * width,
         "k": k, "weight_encoding": encoding, "tile_n": tile,
+        "activation_quantization": attrs.get("activation_quantization"),
     }

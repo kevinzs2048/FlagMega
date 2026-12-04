@@ -1,53 +1,6 @@
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
-{% for call in render_calls %}
-{% if call.family == "paged_attention_partial" and call.variant == paged_attention_partial_variant %}
-{# Per-context-shard online-softmax state.
-
-   This is the one kernel whose thread mapping cannot follow the pattern used
-   elsewhere. The other templates walk a flat output index because each output
-   element is independent. Here the two reductions run along different axes of
-   the same tile: the score is a dot product along head_dim, and the softmax
-   accumulator is a weighted sum along the token axis. Assigning one thread per
-   output element would make every score a cross-thread reduction.
-
-   So the mapping is: one thread per head_dim element. A thread holds its own
-   accumulator lane for the whole token loop, which keeps the accumulator
-   update thread-local; only the score and the probability sum cross threads,
-   through shared memory once per token.
-
-   Everything numerically load-bearing is preserved from the Triton form: the
-   running max/sum rescaling by exp(previous_max - updated_max), the
-   `context_length` derived from slot_mapping rather than sequence_lengths, and
-   the physical_block clamp -- a stale block_table tail entry would otherwise
-   compute an out-of-bounds address and fault the device (dmesg "XID: 24 mmu
-   page fault"), which a grid barrier then turns into a permanent hang. #}
-static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
-{{ entry.mesh_coordinates() }}
-{{ entry.thread_identity() }}
-{% if call.cpp_attention_staging | default(false) %}
-{% include "kernels/paged_attention_partial/_staged.cpp.jinja" %}
-{% else %}
-{% set score_group = warp_size %}
-{% set value_width = [call.head_dim, block_threads] | min %}
-{% set value_groups = [call.token_tile, block_threads // value_width] | min %}
-{% if shared_arena_reuse | default(false) %}
-    auto *const ftt_attention_score = reinterpret_cast<float *>(_ftt_sme_arena);
-    auto *const ftt_attention_probability = ftt_attention_score + {{ call.token_tile }};
-    auto *const ftt_attention_reduce = ftt_attention_probability + {{ call.token_tile }};
-    auto *const ftt_attention_value_partial = ftt_attention_reduce + 4;
-{% else %}
-    __shared__ float ftt_attention_score[{{ call.token_tile }}];
-    __shared__ float ftt_attention_probability[{{ call.token_tile }}];
-    __shared__ float ftt_attention_reduce[4];
-    __shared__ float ftt_attention_value_partial[{{ value_groups * value_width }}];
-{% endif %}
-    const ftt::dim_t attention_context_shard = {{ call.context_shard | cppexpr }};
-    const ftt::dim_t attention_layer_id = {{ call.layer_id | cppexpr }};
-{# The query and partial-state pointers are rebased per local head, so they
-   depend on this loop's variable and cannot be hoisted out of it. #}
-    for (ftt::dim_t attention_state_offsets = 0;
-         attention_state_offsets < {{ call.local_capacity }}LL;
-         ++attention_state_offsets) {
+{# One local head: its pointers and context range (both paths). #}
+{% macro head_setup(call) -%}
         const ftt::dim_t attention_head = {{ call.head | cppexpr }};
         if (!({{ call.active | cppexpr }})
             || attention_head >= {{ call.num_query_heads }}LL) {
@@ -75,7 +28,60 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         const ftt::dim_t kv_head =
             attention_head
             / ({{ call.num_query_heads }}LL / {{ call.num_kv_heads }}LL);
-        float running_max = -__builtin_inff();
+{%- endmacro %}
+{% for call in render_calls %}
+{% if call.family == "paged_attention_partial" and call.variant == paged_attention_partial_variant %}
+{# Per-context-shard online-softmax state.
+
+   This is the one kernel whose thread mapping cannot follow the pattern used
+   elsewhere. The other templates walk a flat output index because each output
+   element is independent. Here the two reductions run along different axes of
+   the same tile: the score is a dot product along head_dim, and the softmax
+   accumulator is a weighted sum along the token axis. Assigning one thread per
+   output element would make every score a cross-thread reduction.
+
+   So the mapping is: one thread per head_dim element. A thread holds its own
+   accumulator lane for the whole token loop, which keeps the accumulator
+   update thread-local; only the score and the probability sum cross threads,
+   through shared memory once per token.
+
+   Everything numerically load-bearing is preserved from the Triton form: the
+   running max/sum rescaling by exp(previous_max - updated_max), the
+   `context_length` derived from slot_mapping rather than sequence_lengths, and
+   the physical_block clamp -- a stale block_table tail entry would otherwise
+   compute an out-of-bounds address and fault the device (dmesg "XID: 24 mmu
+   page fault"), which a grid barrier then turns into a permanent hang. #}
+{% if (call.probability_rounding | default("normalized")) == "online_fp16" %}
+#error "probability_rounding online_fp16 is not implemented by the generic C++ paged attention."
+{% endif %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{% if call.cpp_attention_staging | default(false) %}
+{% include "kernels/paged_attention_partial/_staged.cpp.jinja" %}
+{% else %}
+{% set score_group = warp_size %}
+{% set value_width = [call.head_dim, block_threads] | min %}
+{% set value_groups = [call.token_tile, block_threads // value_width] | min %}
+{% if shared_arena_reuse | default(false) %}
+    auto *const ftt_attention_score = reinterpret_cast<float *>(_ftt_sme_arena);
+    auto *const ftt_attention_probability = ftt_attention_score + {{ call.token_tile }};
+    auto *const ftt_attention_reduce = ftt_attention_probability + {{ call.token_tile }};
+    auto *const ftt_attention_value_partial = ftt_attention_reduce + 4;
+{% else %}
+    __shared__ float ftt_attention_score[{{ call.token_tile }}];
+    __shared__ float ftt_attention_probability[{{ call.token_tile }}];
+    __shared__ float ftt_attention_reduce[4];
+    __shared__ float ftt_attention_value_partial[{{ value_groups * value_width }}];
+{% endif %}
+    const ftt::dim_t attention_context_shard = {{ call.context_shard | cppexpr }};
+    const ftt::dim_t attention_layer_id = {{ call.layer_id | cppexpr }};
+{# The query and partial-state pointers are rebased per local head, so they
+   depend on this loop's variable and cannot be hoisted out of it. #}
+    for (ftt::dim_t attention_state_offsets = 0;
+         attention_state_offsets < {{ call.local_capacity }}LL;
+         ++attention_state_offsets) {
+{{ head_setup(call) }}        float running_max = -__builtin_inff();
         float running_sum = 0.0f;
 {# Each thread owns the head_dim lanes congruent to its id, so a head wider
    than the CTA still works and the accumulator stays in registers. #}

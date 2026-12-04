@@ -56,6 +56,7 @@ from flagmega.ir.ops.nn.gdn_convolution import GatedDeltaNetConvolution
 from flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
 from flagmega.ir.ops.nn.gdn_state_slice import GatedDeltaNetStateSlice
 from flagmega.ir.ops.nn.greedy_sample import GreedySample
+from flagmega.ir.ops.nn.routed_experts import RoutedExperts
 from flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
 from flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
 from flagmega.ir.ops.nn.kda_gated_step import KdaGatedStep
@@ -1029,6 +1030,36 @@ class _nn:
         )
 
     @staticmethod
+    @_op_function(RoutedExperts)
+    def routed_experts(
+        value: Node,
+        router_weight: Node,
+        gate_weight: Node,
+        up_weight: Node,
+        down_weight: Node,
+        shared: Node,
+        shared_gate_weight: Node,
+        *,
+        top_k: int,
+        intermediate_size: int,
+        gate_encoding: str,
+        up_encoding: str,
+        down_encoding: str,
+        activation_quantization: str | None = None,
+        normalize: bool = True,
+        name: str | None = None,
+        metadata: Metadata = None,
+    ) -> Node:
+        """Top-k routed SwiGLU experts over native GGUF expert stacks (FP32 result)."""
+
+        return RoutedExperts.construct(value, router_weight, gate_weight, up_weight, down_weight, shared,
+                                       shared_gate_weight, top_k=top_k,
+                                       intermediate_size=intermediate_size, gate_encoding=gate_encoding,
+                                       up_encoding=up_encoding, down_encoding=down_encoding,
+                                       activation_quantization=activation_quantization, normalize=normalize,
+                                       name=name, metadata=metadata)
+
+    @staticmethod
     @_op_function(GreedySample)
     def greedy_sample(
         logits: Node,
@@ -1784,6 +1815,7 @@ class _nn:
         b_weight_encoding: str | None = None,
         a_weight_encoding: str | None = None,
         value_head_order: str = "grouped",
+        projection_activation_quantization: str | None = None,
         phase_plan: Mapping[str, object] | None = None,
         name: str | None = None,
         metadata: Metadata = None,
@@ -1815,6 +1847,7 @@ class _nn:
             b_weight_encoding=b_weight_encoding,
             a_weight_encoding=a_weight_encoding,
             value_head_order=value_head_order,
+            projection_activation_quantization=projection_activation_quantization,
             phase_plan=phase_plan,
             name=name,
             metadata=metadata,

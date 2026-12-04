@@ -5,6 +5,7 @@
 from math import prod
 
 from flagmega.errors import RuntimeContractError
+from flagmega.runtime.device import device_runtime as _device_runtime
 from flagmega.ir.program_order import program_ancestors
 from flagmega.runtime.program_resources import maximum_antichain_weight
 
@@ -61,20 +62,20 @@ class ProgramDAG:
         if target != "nvidia-sm90":
             raise RuntimeContractError("Concurrent kernel programs require the declared SM90 resource model.")
         self.specs, self.prepared, self.device = specs, prepared, device
-        properties = torch.cuda.get_device_properties(device)
+        properties = _device_runtime(device).device_properties(device)
         if (properties.major, properties.minor) != (9, 0):
             raise RuntimeContractError("Concurrent kernel programs require an SM90 device.")
         self.resource_report = verify_joint_resources(specs, prepared, properties.multi_processor_count)
         from flagmega.runtime.nvidia_function_config import configure_joint_shared_carveout
 
-        with torch.cuda.device(device):
+        with _device_runtime(device).device_scope(device):
             self.resource_report["shared_carveout_percent"] = configure_joint_shared_carveout(
                 prepared,
                 self.resource_report["shared_bytes"],
                 properties.shared_memory_per_multiprocessor,
             )
-        self.streams = tuple(torch.cuda.Stream(device=device) for _ in range(max(s["stream_index"] for s in specs) + 1))
-        self.events = {s["symbol"]: torch.cuda.Event(enable_timing=False) for s in specs}
+        self.streams = tuple(_device_runtime(device).new_stream(device=device) for _ in range(max(s["stream_index"] for s in specs) + 1))
+        self.events = {s["symbol"]: _device_runtime(device).new_event(enable_timing=False) for s in specs}
         self.mutable = frozenset(index for s in specs for index in s["external_writes"])
         parents = {parent for s in specs for parent in s["depends_on"]}
         self.sinks = tuple(s["symbol"] for s in specs if s["symbol"] not in parents)
@@ -97,11 +98,11 @@ class ProgramDAG:
         import torch
 
         caller = (
-            torch.cuda.current_stream(self.device)
+            _device_runtime(self.device).current_stream(self.device)
             if stream is None
             else stream
             if isinstance(stream, torch.cuda.Stream)
-            else torch.cuda.ExternalStream(stream, device=self.device)
+            else _device_runtime(self.device).external_stream(stream, device=self.device)
         )
         if self.caller_stream is not None and self.caller_stream != caller.cuda_stream:
             raise RuntimeContractError(

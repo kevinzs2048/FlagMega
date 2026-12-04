@@ -170,8 +170,9 @@ def _cpp_program_stream(torch, device, stream):
     Handle zero needs the existing default stream, not an ExternalStream
     constructor (which may interpret zero as a request for a new stream).
     """
-    with torch.cuda.device(device):
-        current = torch.cuda.current_stream(device)
+    from flagmega.runtime.device import device_runtime as _device_runtime
+    with _device_runtime(device).device_scope(device):
+        current = _device_runtime(device).current_stream(device)
         selected = current
         if stream is not None:
             stream_device = getattr(stream, 'device', None)
@@ -179,9 +180,9 @@ def _cpp_program_stream(torch, device, stream):
                 raise RuntimeContractError('Native program stream belongs to another device.')
             handle = int(getattr(stream, 'cuda_stream', stream))
             if handle != int(current.cuda_stream):
-                selected = (torch.cuda.default_stream(device) if handle == 0 else
-                            torch.cuda.ExternalStream(handle, device=device))
-        with torch.cuda.stream(selected):
+                selected = (_device_runtime(device).default_stream(device) if handle == 0 else
+                            _device_runtime(device).external_stream(handle, device=device))
+        with _device_runtime(device).stream_scope(selected):
             yield selected
 
 
@@ -231,13 +232,14 @@ class _CppLaunchMixin:
         NVIDIA queries the compiled function and occupancy before preparation
         and again before launch. COREX retains its software SM-count bound.
         """
+        from flagmega.runtime.device import device_runtime as _device_runtime
 
         if self.codegen.get('cpp_programs') is not None:
             return self._prepare_cpp_programs(external_arguments)
         self._require_loaded()
         self._validate_external_arguments(external_arguments)
         import torch
-        with torch.cuda.device(self._device):
+        with _device_runtime(self._device).device_scope(self._device):
             self._cpp_resource_report = self._cpp_library().validate_resources()
             contract = self.codegen.get("launch_scratch")
             if contract is not None and getattr(self, "_cpp_scratch", None) is None:
@@ -247,7 +249,7 @@ class _CppLaunchMixin:
                         or contract.get("nbytes") != 4 * contract["count"]
                         or contract["count"] != self.codegen.get("grid_barrier_counter_slots")):
                     raise ArtifactError("C++ launch scratch does not match its barrier counter contract.")
-                self._cpp_scratch = torch.empty((contract["count"],), dtype=torch.int32, device=self._device)
+                self._cpp_scratch = _device_runtime(self._device).empty((contract["count"],), dtype=torch.int32, device=self._device)
                 self._cpp_scratch_stream = None
             if self._cpp_resource_report is not None:
                 self._cpp_resource_report.update(
@@ -260,9 +262,9 @@ class _CppLaunchMixin:
             from .operator_profile import ProfileSession
             self._operator_profile_session = ProfileSession(
                 profile, grid=self.codegen["grid"], block_threads=self.codegen["block_threads"])
-            self._operator_profile_trace = torch.empty((profile["trace_nbytes"] // 8,),
+            self._operator_profile_trace = _device_runtime(self._device).empty((profile["trace_nbytes"] // 8,),
                 dtype=torch.uint64, device=self._device)
-            with torch.cuda.device(self._device):
+            with _device_runtime(self._device).device_scope(self._device):
                 self._operator_profile_device_identity=self._cpp_library().profile_device_identity()
                 self._operator_profile_events=[]
                 try:
@@ -271,7 +273,7 @@ class _CppLaunchMixin:
                     for event in self._operator_profile_events:self._cpp_library().profile_event_destroy(event)
                     self._operator_profile_events=[]
                     raise
-                self._operator_clock_output=torch.empty((4,),dtype=torch.uint64,device=self._device)
+                self._operator_clock_output=_device_runtime(self._device).empty((4,),dtype=torch.uint64, device=self._device)
                 self._operator_clock_state={'known_complete':True,'pending':False,'raw':None,'error':None}
         self._prepared = ()
         self.prepare_count += 1
@@ -291,6 +293,7 @@ class _CppLaunchMixin:
     def _launch_external(
         self, external_arguments: tuple[object, ...], *, stream=None
     ) -> None:
+        from flagmega.runtime.device import device_runtime as _device_runtime
         self._require_prepared()
         if self.codegen.get('cpp_programs') is not None:
             return self._launch_cpp_programs(external_arguments, stream=stream)
@@ -315,7 +318,7 @@ class _CppLaunchMixin:
         if stream is None:
             import torch
 
-            stream = torch.cuda.current_stream(self._device).cuda_stream
+            stream = _device_runtime(self._device).current_stream(self._device).cuda_stream
         else:
             stream = getattr(stream, "cuda_stream", stream)
         scratch = getattr(self, "_cpp_scratch", None)
@@ -326,13 +329,14 @@ class _CppLaunchMixin:
                                            "prepare another runtime instance for a different or concurrent stream.")
             self._cpp_scratch_stream = int(stream)
         import torch
-        with torch.cuda.device(self._device):
+        with _device_runtime(self._device).device_scope(self._device):
             self._cpp_library().launch(
                 tuple(_device_pointer(value) for value in (*external_arguments, *pool_arguments)),
                 int(stream), scratch=0 if scratch is None else _device_pointer(scratch),
             )
 
     def _prepare_cpp_programs(self, external_arguments):
+        from flagmega.runtime.device import device_runtime as _device_runtime
         from .cpp_programs import CppProgramFrame, CppCounterEpochFrame
         import torch
         self._require_loaded()
@@ -340,43 +344,44 @@ class _CppLaunchMixin:
         old = getattr(self, '_cpp_program_frame', None)
         if old is not None:
             old.require_releasable()
-        with torch.cuda.device(self._device):
-            if torch.cuda.is_current_stream_capturing():
+        with _device_runtime(self._device).device_scope(self._device):
+            if _device_runtime(self._device).is_capturing():
                 raise RuntimeContractError('Native program preparation is forbidden during capture.')
             if isinstance(old, CppCounterEpochFrame):
                 old.release()
             library = self._cpp_library()
-            device = torch.cuda.current_device()
+            device = _device_runtime(self._device).current_device()
             self._cpp_resource_report = library.prepare(device=device)
             size = max((e['scratch_nbytes'] for e in library.manifest['entries']), default=0)
-            self._cpp_scratch = torch.empty((size,), dtype=torch.uint8, device=self._device) if size else None
+            self._cpp_scratch = _device_runtime(self._device).empty((size,), dtype=torch.uint8, device=self._device) if size else None
             roots = (*external_arguments, *(self._pool_values[str(p['name'])] for p in self.runtime_binding['pools']))
             if library.counter_epoch_plan is not None:
                 self._cpp_program_frame = CppCounterEpochFrame(library, roots, device=device,
-                    scratch=self._cpp_scratch.data_ptr(), scratch_bytes=size,
+                    scratch=_device_runtime(self._device).device_address(self._cpp_scratch), scratch_bytes=size,
                     keepalive=(self, self._cpp_scratch, *self._pool_values.values()))
             else:
                 self._cpp_program_frame = CppProgramFrame(library, roots, device=device,
-                    scratch=self._cpp_scratch.data_ptr() if size else 0, scratch_bytes=size)
+                    scratch=_device_runtime(self._device).device_address(self._cpp_scratch) if size else 0, scratch_bytes=size)
             if library.profile is not None:
                 trace_bytes = library.profile['trace_nbytes']
-                self._cpp_program_trace = torch.empty((trace_bytes // 8,), dtype=torch.uint64, device=self._device)
-                self._cpp_program_frame.configure_trace(self._cpp_program_trace.data_ptr(), trace_bytes)
+                self._cpp_program_trace = _device_runtime(self._device).empty((trace_bytes // 8,), dtype=torch.uint64, device=self._device)
+                self._cpp_program_frame.configure_trace(_device_runtime(self._device).device_address(self._cpp_program_trace), trace_bytes)
         self._prepared = ()
         self.prepare_count += 1
         self._mark_prepared()
 
     def _launch_cpp_programs(self, external_arguments, *, stream=None):
+        from flagmega.runtime.device import device_runtime as _device_runtime
         import torch
         self._validate_external_arguments(external_arguments)
         with _cpp_program_stream(torch, self._device, stream) as selected:
             frame = self._cpp_program_frame
             roots = (*external_arguments, *(self._pool_values[str(p['name'])] for p in self.runtime_binding['pools']))
             if frame.library.counter_epoch_plan is not None:
-                frame.submit(roots, selected, capturing=torch.cuda.is_current_stream_capturing())
+                frame.submit(roots, selected, capturing=_device_runtime(frame.device).is_capturing())
             else:
                 frame.bind(roots)
-                frame.enqueue(int(selected.cuda_stream), capturing=torch.cuda.is_current_stream_capturing())
+                frame.enqueue(int(selected.cuda_stream), capturing=_device_runtime(frame.device).is_capturing())
 
     def capture_cpp_programs(self, external_arguments, *, stream=None, before=None, after=None, keepalive=()):
         """Capture the complete normal plan and return its managed replay owner.
@@ -386,6 +391,7 @@ class _CppLaunchMixin:
         before/after retain original same-graph input updates and GPU feedback;
         keepalive must contain their additional tensor roots.
         """
+        from flagmega.runtime.device import device_runtime as _device_runtime
         self._require_prepared()
         import torch
         frame = self._cpp_program_frame
@@ -393,23 +399,25 @@ class _CppLaunchMixin:
             raise RuntimeContractError('Managed counter epoch capture requires an explicit normal plan.')
         self._validate_external_arguments(external_arguments)
         with _cpp_program_stream(torch, self._device, stream) as selected:
-            if torch.cuda.is_current_stream_capturing():
+            if _device_runtime(frame.device).is_capturing():
                 raise RuntimeContractError('Nested counter epoch graph capture is unsupported.')
             roots = (*external_arguments, *(self._pool_values[str(p['name'])] for p in self.runtime_binding['pools']))
             return frame.capture(roots, selected, torch, before=before, after=after, keepalive=keepalive)
 
     def retire_cpp_program_graphs(self):
         """Actually retire owned graphs, including a failed capture quarantine."""
+        from flagmega.runtime.device import device_runtime as _device_runtime
         import torch
-        if torch.cuda.is_current_stream_capturing():
-            raise RuntimeContractError('Graph retirement requires execution outside capture.')
         frame = self._cpp_program_frame
+        if _device_runtime(frame.device).is_capturing():
+            raise RuntimeContractError('Graph retirement requires execution outside capture.')
         if frame.library.counter_epoch_plan is None:
             raise RuntimeContractError('No managed counter epoch graph owner.')
         frame.retire_graphs()
 
     def enqueue_cpp_program_trace(self, external_arguments, *, stream, epoch):
         """Enqueue into preallocated ranges; collection is a separate completion boundary."""
+        from flagmega.runtime.device import device_runtime as _device_runtime
         self._require_prepared()
         import torch
         self._validate_external_arguments(external_arguments)
@@ -417,14 +425,15 @@ class _CppLaunchMixin:
             frame = self._cpp_program_frame
             roots = (*external_arguments, *(self._pool_values[str(p['name'])] for p in self.runtime_binding['pools']))
             frame.bind(roots)
-            frame.enqueue(int(selected.cuda_stream), capturing=torch.cuda.is_current_stream_capturing(), trace_epoch=epoch)
+            frame.enqueue(int(selected.cuda_stream), capturing=_device_runtime(frame.device).is_capturing(), trace_epoch=epoch)
 
     def collect_cpp_program_trace(self, stream, *, epoch):
+        from flagmega.runtime.device import device_runtime as _device_runtime
         import struct
         import torch
         from flagmega.codegen.cpp.program_profile import validate_observation
         frame = self._cpp_program_frame
-        if torch.cuda.is_current_stream_capturing() or not frame.trace_pending or int(stream.cuda_stream) != frame.stream:
+        if _device_runtime(frame.device).is_capturing() or not frame.trace_pending or int(stream.cuda_stream) != frame.stream:
             raise RuntimeContractError('Trace collection requires its owned stream outside capture.')
         stream.synchronize()
         raw = self._cpp_program_trace.view(torch.uint8).cpu().numpy().tobytes()
@@ -461,9 +470,10 @@ class _CppLaunchMixin:
 
     def complete_cpp_programs(self, stream, *, graph_released=False):
         """Retire a native frame after its owned stream and graph lifetime."""
+        from flagmega.runtime.device import device_runtime as _device_runtime
         import torch
         frame = self._cpp_program_frame
-        if torch.cuda.is_current_stream_capturing() or not hasattr(stream, 'synchronize') or int(stream.cuda_stream) != frame.stream:
+        if _device_runtime(frame.device).is_capturing() or not hasattr(stream, 'synchronize') or int(stream.cuda_stream) != frame.stream:
             raise RuntimeContractError('Native completion requires its owned stream outside capture.')
         if frame.library.counter_epoch_plan is not None:
             if graph_released:
@@ -507,14 +517,15 @@ class _CppLaunchMixin:
         The caller must persist this token before the next launch. No graph path,
         timing eligibility or independent aggregation receipt is provided here.
         """
+        from flagmega.runtime.device import device_runtime as _device_runtime
         self._require_prepared()
         self._validate_external_arguments(external_arguments)
         if self.codegen.get("operator_profile") is None:
             raise RuntimeContractError("Ordinary artifact has no diagnostic trace ABI.")
         if getattr(self,'_operator_clock_state',{}).get('pending'):raise RuntimeContractError('Clock observation not durably consumed; no model enqueue.')
         import torch
-        with torch.cuda.device(self._device):
-            stream = torch.cuda.current_stream(self._device) if stream is None else stream
+        with _device_runtime(self._device).device_scope(self._device):
+            stream = _device_runtime(self._device).current_stream(self._device) if stream is None else stream
             if not hasattr(stream, "synchronize") or not hasattr(stream, "cuda_stream"):
                 raise RuntimeContractError("Diagnostic collection requires an owned CUDA stream object.")
             trace = self._operator_profile_trace
@@ -522,8 +533,8 @@ class _CppLaunchMixin:
             if str(stream.device)!=str(torch.device(self._device)):raise RuntimeContractError('Diagnostic stream belongs to another device.')
             expected=getattr(self,'_operator_profile_expected_stream',None)
             if expected is not None and expected!=int(stream.cuda_stream):raise RuntimeContractError('Capture archive belongs to another stream.')
-            epoch = session.reserve(int(stream.cuda_stream), pointer=trace.data_ptr(),
-                capacity=trace.numel()*trace.element_size(), capturing=torch.cuda.is_current_stream_capturing())
+            epoch = session.reserve(int(stream.cuda_stream), pointer=_device_runtime(self._device).device_address(trace),
+                capacity=trace.numel()*trace.element_size(), capturing=_device_runtime(self._device).is_capturing())
             pools = tuple(self._pool_values[str(p["name"])] for p in self.runtime_binding["pools"])
             scratch = getattr(self, "_cpp_scratch", None)
             if str(stream.device)!=str(torch.device(self._device)):raise RuntimeContractError('Diagnostic stream belongs to another device.')
@@ -531,7 +542,7 @@ class _CppLaunchMixin:
             def enqueue():
                 self._cpp_library().launch_profile(
                     tuple(_device_pointer(v) for v in (*external_arguments,*pools)),int(stream.cuda_stream),
-                    scratch=0 if scratch is None else scratch.data_ptr(),trace=trace.data_ptr(),
+                    scratch=0 if scratch is None else _device_runtime(self._device).device_address(scratch),trace=_device_runtime(self._device).device_address(trace),
                     capacity=trace.numel()*trace.element_size(),epoch=epoch,events=events)
             raw=session.capture(enqueue,stream.synchronize,lambda: trace.view(torch.uint8).cpu().numpy().tobytes(),
                                 failure_sink=getattr(self,'_operator_profile_failure_sink',None))
@@ -548,11 +559,12 @@ class _CppLaunchMixin:
 
     def calibrate_profile_clock(self,iterations,seed,epoch,*,stream,failure_sink=None):
         """Normal auxiliary kernel, owned events; returns raw observation, never a passed receipt."""
+        from flagmega.runtime.device import device_runtime as _device_runtime
         self._require_prepared()
         from .profile_clock import LADDER
         if iterations not in LADDER or type(seed) is not int or not 0<=seed<(1<<32) or type(epoch) is not int or not 0<epoch<(1<<64):raise RuntimeContractError('Bounded clock controls required.')
         import torch
-        with torch.cuda.device(self._device):
+        with _device_runtime(self._device).device_scope(self._device):
             if not hasattr(stream,'synchronize') or str(stream.device)!=str(torch.device(self._device)):raise RuntimeContractError('Owned same-device stream required.')
             if self._operator_profile_session.pending or self._operator_profile_session.poisoned:raise RuntimeContractError('Model trace still pending/poisoned.')
             state=self._operator_clock_state
@@ -560,7 +572,7 @@ class _CppLaunchMixin:
             out=self._operator_clock_output;events=self._operator_profile_events;lib=self._cpp_library()
             state.update(pending=True,known_complete=False,raw=None,error=None)
             try:
-                status=lib._library.flagmega_profile_clock_calibrate(out.data_ptr(),32,epoch,iterations,seed,int(stream.cuda_stream),events[0],events[1])
+                status=lib._library.flagmega_profile_clock_calibrate(_device_runtime(self._device).device_address(out),32,epoch,iterations,seed,int(stream.cuda_stream),events[0],events[1])
                 if status:raise RuntimeContractError(f'Clock enqueue failed {status}.')
                 stream.synchronize();state['known_complete']=True
                 raw=out.view(torch.uint8).cpu().numpy().tobytes();state['raw']=raw
@@ -600,15 +612,16 @@ class _CppLaunchMixin:
         state['pending']=False
 
     def close(self, *, synchronize=True):
+        from flagmega.runtime.device import device_runtime as _device_runtime
         frame = getattr(self, '_cpp_program_frame', None)
         if frame is not None and frame.pending and synchronize:
             import torch
-            if torch.cuda.is_current_stream_capturing() or frame.captured:
+            if _device_runtime(frame.device).is_capturing() or frame.captured:
                 raise RuntimeContractError('Complete and release the owned graph before closing its native frame.')
             if frame.library.counter_epoch_plan is not None:
                 frame.synchronize()
             else:
-                frame.complete(lambda: torch.cuda.synchronize(torch.device(self._device)))
+                frame.complete(lambda: _device_runtime(frame.device).synchronize(torch.device(self._device)))
             synchronize = False
         return super().close(synchronize=synchronize)
 

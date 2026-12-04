@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from flagmega.runtime.device import device_runtime as _device_runtime
 from math import prod
 from pathlib import Path
 
@@ -113,7 +114,7 @@ class SharedReadonlyPool:
                                        chip*index['segment_nbytes']+offset,
                                        offset, prod(shape))
         if self.device.type == "cuda":
-            torch.cuda.synchronize(self.device)
+            _device_runtime(self.device).synchronize(self.device)
         self._regions.update(claims)
         return self.tensor
 

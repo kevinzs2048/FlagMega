@@ -7,6 +7,7 @@ from __future__ import annotations
 from enum import Enum
 
 from flagmega.errors import RuntimeContractError
+from flagmega.runtime.device import device_runtime as _device_runtime
 
 
 class RuntimeState(str, Enum):
@@ -60,8 +61,9 @@ class RuntimeModule:
                 import torch
             except ImportError as error:
                 raise RuntimeContractError("Closing a CUDA runtime module requires PyTorch.") from error
-            if torch.cuda.is_available():
-                torch.cuda.synchronize(torch.device(self._device))
+            runtime = _device_runtime(self._device)
+            if runtime.is_available():
+                runtime.synchronize(torch.device(self._device))
         self._release_resources()
         self._device = None
         self._runtime_state = RuntimeState.CLOSED

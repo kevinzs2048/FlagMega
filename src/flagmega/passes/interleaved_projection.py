@@ -24,8 +24,9 @@ def form_interleaved_projection(module):
     replacements, removed = {}, set()
     for projection in module.nodes:
         if (projection.op != "math.block_scaled_matmul" or projection.attrs.get("weight_encoding") is None
-                or projection.attrs.get("output_data_type") not in (None, "bfloat16")
-                or not isinstance(projection.type, TensorType) or projection.type.dtype != DType.BFLOAT16
+                or projection.attrs.get("activation_quantization") not in (None, "int16_block32", "fp16_hmx")
+                or not isinstance(projection.type, TensorType)
+                or projection.type.dtype not in (DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32)
                 or projection.id in exported or len(users[projection.id]) != 1):
             continue
         factored = users[projection.id][0]
@@ -61,7 +62,11 @@ def form_interleaved_projection(module):
         inputs = tuple(module.node_map[n] for n in projection.inputs)
         formed = make_node("nn.interleaved_projection", projection.id, inputs,
                            {k: projection.attrs[k] for k in ("weight_block_n", "weight_block_k", "weight_encoding")}
-                           | {"feature_shape": (heads, width)},
+                           | {"feature_shape": (heads, width)}
+                           | ({} if projection.type.dtype == DType.BFLOAT16
+                              else {"output_data_type": projection.type.dtype.value})
+                           | ({"activation_quantization": projection.attrs["activation_quantization"]}
+                              if projection.attrs.get("activation_quantization") else {}),
                            {**projection.metadata, "formed_by": "FormInterleavedProjection"})
         replacements[projection.id] = formed
         for view, field in selected:

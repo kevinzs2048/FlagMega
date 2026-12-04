@@ -53,9 +53,9 @@ class Embedding(OpDefinition):
             try:
                 dtype = DType(attrs["output_data_type"])
             except (TypeError, ValueError) as error:
-                raise IRSchemaError("Embedding output_data_type must be bfloat16 or float32.") from error
-            if dtype not in {DType.BFLOAT16, DType.FLOAT32}:
-                raise IRSchemaError("Embedding output_data_type must be bfloat16 or float32.")
+                raise IRSchemaError("Embedding output_data_type must be bfloat16, float16 or float32.") from error
+            if dtype not in {DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32}:
+                raise IRSchemaError("Embedding output_data_type must be bfloat16, float16 or float32.")
             if encoding is None:
                 raise IRSchemaError("Embedding output_data_type requires native decoded weights.")
             result["output_data_type"] = dtype.value

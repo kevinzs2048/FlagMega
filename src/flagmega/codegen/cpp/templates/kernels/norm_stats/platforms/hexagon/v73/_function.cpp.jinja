@@ -1,0 +1,199 @@
+#include <ftt/arch/hexagon/gdn_hvx.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "norm_stats" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+{# The Triton form reduces a tile vector with `tl.sum` and has one program per
+   outer row. Here the CTA's threads split the reduction axis and combine
+   through shared memory, so the result is one scalar per outer index -- and
+   the reduction order differs from the Triton backend's, which is visible in
+   the low bits of a bf16 statistic. #}
+    {# Only one slot per warp is written: the warp-shuffle stage folds inside each
+   warp and just the lane-0 thread publishes, so this needs `block_threads /
+   warp_size` floats rather than one per thread. That matters because shared
+   memory is a single budget for the whole inlined megakernel -- every device
+   function's declaration is co-resident -- and oversizing these five buffers
+   cost 40 KB of a 64 KB budget. Exceeding it does not fail the launch, it
+   silently reads garbage. #}
+{% if shared_arena_reuse | default(false) %}
+    auto *const ftt_norm_partial = reinterpret_cast<float *>(_ftt_sme_arena);
+{% else %}
+    __shared__ float ftt_norm_partial[{{ warps }}];
+{% endif %}
+{% if call.use_mean %}
+{% if shared_arena_reuse | default(false) %}
+    auto *const ftt_norm_mean_partial = reinterpret_cast<float *>(_ftt_sme_arena) + {{ warps }};
+{% else %}
+    __shared__ float ftt_norm_mean_partial[{{ warps }}];
+{% endif %}
+{% endif %}
+{% if call.reduction_capacity % 32 == 0 %}
+    {
+        // Every row dense (source at row base + index, a fixed row stride),
+        // every element and row active (checked once; result offsets kept):
+        // the rows on HVX over the worker pool. The summation order differs
+        // from the loop's by FP32 rounding.
+        auto ftt_source_at = [&](ftt::dim_t norm_outer_index, ftt::dim_t norm_reduction_offsets) -> ftt::dim_t {
+            return {{ call.source_offset | cppexpr }}; };
+        static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+        static ftt::dim_t ftt_row_stride, ftt_row_base;
+        static ftt::dim_t ftt_result_offset[{{ call.outer_capacity }}]{% if call.use_mean %}, ftt_result_offset_square[{{ call.outer_capacity }}]{% endif %};
+        if (!ftt_dense) {
+            bool ok = true;
+            ftt_row_base = ftt_source_at(0, 0);
+            ftt_row_stride = {{ "ftt_source_at(1, 0) - ftt_row_base" if call.outer_capacity > 1 else (call.reduction_capacity ~ "LL") }};
+            for (ftt::dim_t norm_outer_index = 0; ok && norm_outer_index < {{ call.outer_capacity }}LL; ++norm_outer_index) {
+                auto *const ftt_source = {{ call.source | cppexpr }};
+                ok = reinterpret_cast<const void *>(ftt_source) == reinterpret_cast<const void *>({{ call.source | cppexpr | replace("norm_outer_index", "0LL") }})
+                    && ({{ call.outer_active | cppexpr }}) && ({{ call.writer_active | cppexpr }});
+                for (ftt::dim_t norm_reduction_offsets = 0; ok && norm_reduction_offsets < {{ call.reduction_capacity }}LL; ++norm_reduction_offsets)
+                    ok = ({{ call.source_active | cppexpr }})
+                        && ftt_source_at(norm_outer_index, norm_reduction_offsets)
+                               == ftt_row_base + norm_outer_index * ftt_row_stride + norm_reduction_offsets;
+                ftt_result_offset[norm_outer_index] = {{ call.result_offsets[0] | cppexpr }};
+{% if call.use_mean %}
+                ftt_result_offset_square[norm_outer_index] = {{ call.result_offsets[1] | cppexpr }};
+{% endif %}
+            }
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+            const ftt::dim_t norm_outer_index = 0;
+            (void)norm_outer_index;
+            auto *const ftt_source = {{ call.source | cppexpr }};
+            auto *const ftt_result = {{ call.result | cppexpr }};
+            if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>) {
+{% if call.row_stats_from_add | default(false) and not call.use_mean %}
+                // The add before this call published these rows' square sums.
+                const ftt::hexagon::row_stats_board ftt_board = ftt::hexagon::g_row_stats_board;
+                ftt::hexagon::g_row_stats_board = {};
+                if (ftt_board.source == ftt_source + ftt_row_base && ftt_board.rows == {{ call.outer_capacity }}LL
+                    && ftt_board.columns == {{ call.reduction_capacity }}LL && ftt_row_stride == {{ call.reduction_capacity }}LL) {
+                    for (ftt::dim_t row = 0; row < {{ call.outer_capacity }}LL; ++row)
+                        ftt_result[ftt_result_offset[row]] = ftt::store_as(ftt_result, ftt::hexagon::g_row_stats[row]);
+                    return;
+                }
+{% endif %}
+                ftt::hexagon::parallel_for({{ call.outer_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                    // Rows into L2 ahead, eight at a time (each row a DDR stream).
+                    constexpr uint64_t ftt_row_bytes = uint64_t({{ call.reduction_capacity }}) * 4;
+                    auto ftt_fetch = [&](ftt::dim_t first) {
+                        if (first >= ftt_end || ftt_row_bytes > 0xffff || ftt_row_stride * 4 > 0xffff) return;
+                        const uint64_t rows = uint64_t(ftt_end - first < 8 ? ftt_end - first : 8);
+                        Q6_l2fetch_AP(const_cast<float *>(ftt_source + ftt_row_base + first * ftt_row_stride),
+                                      (uint64_t(ftt_row_stride * 4) << 32) | (ftt_row_bytes << 16) | rows);
+                    };
+                    ftt_fetch(ftt_begin);
+                    for (ftt::dim_t row = ftt_begin; row < ftt_end; ++row) {
+                        if (((row - ftt_begin) & 7) == 0) ftt_fetch(row + 8);
+                        const float *const x = ftt_source + ftt_row_base + row * ftt_row_stride;
+                        HVX_Vector sq0 = Q6_V_vzero(), sq1 = Q6_V_vzero();
+{% if call.use_mean %}
+                        HVX_Vector sm0 = Q6_V_vzero(), sm1 = Q6_V_vzero();
+{% endif %}
+                        ftt::dim_t i = 0;
+                        for (; i + 64 <= {{ call.reduction_capacity }}LL; i += 64) {
+                            const HVX_Vector v0 = *reinterpret_cast<const HVX_UVector *>(x + i);
+                            const HVX_Vector v1 = *reinterpret_cast<const HVX_UVector *>(x + i + 32);
+                            sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(v0, v0));
+                            sq1 = Q6_Vqf32_vadd_Vqf32Vqf32(sq1, Q6_Vqf32_vmpy_VsfVsf(v1, v1));
+{% if call.use_mean %}
+                            sm0 = Q6_Vqf32_vadd_Vqf32Vsf(sm0, v0);
+                            sm1 = Q6_Vqf32_vadd_Vqf32Vsf(sm1, v1);
+{% endif %}
+                        }
+                        if (i < {{ call.reduction_capacity }}LL) {
+                            const HVX_Vector v0 = *reinterpret_cast<const HVX_UVector *>(x + i);
+                            sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(v0, v0));
+{% if call.use_mean %}
+                            sm0 = Q6_Vqf32_vadd_Vqf32Vsf(sm0, v0);
+{% endif %}
+                        }
+                        const HVX_Vector squares = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1));
+{% if call.use_mean %}
+                        const HVX_Vector sums = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sm0, sm1));
+                        ftt_result[ftt_result_offset[row]] = ftt::store_as(ftt_result, ftt::hexagon::hvx_sum_sf(sums));
+                        ftt_result[ftt_result_offset_square[row]] = ftt::store_as(ftt_result, ftt::hexagon::hvx_sum_sf(squares));
+{% else %}
+                        ftt_result[ftt_result_offset[row]] = ftt::store_as(ftt_result, ftt::hexagon::hvx_sum_sf(squares));
+{% endif %}
+                    }
+                });
+                return;
+            }
+        }
+    }
+{% endif %}
+    for (ftt::dim_t norm_outer_index = 0;
+         norm_outer_index < {{ call.outer_capacity }}LL; ++norm_outer_index) {
+        float norm_square_sum = 0.0f;
+{% if call.use_mean %}
+        float norm_sum = 0.0f;
+{% endif %}
+        auto *const ftt_source = {{ call.source | cppexpr }};
+{{ entry.strided_loop("norm_reduction_offsets", call.reduction_capacity) }} {
+            if (!({{ call.source_active | cppexpr }})) {
+                continue;
+            }
+            const float norm_value =
+                ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+            norm_square_sum += norm_value * norm_value;
+{% if call.use_mean %}
+            norm_sum += norm_value;
+{% endif %}
+        }
+{# Two-stage tree reduction: fold inside each warp with shuffles, then fold the
+   per-warp totals.
+
+   The previous form had thread 0 walk all `ftt_threads` shared slots serially.
+   That is 1023 dependent shared-memory reads per statistic, and this kernel
+   runs twice per layer (query and key) across 4 outer heads and 28 layers, so
+   it cost 5.38 ms/token end to end -- the second largest item in the model --
+   for a reduction over only 128 values. Measured 3.63 ms for query_norm_stats
+   and 1.81 ms for key_norm_stats in isolation before this change.
+
+   Only `warps` slots are written now instead of `ftt_threads`, and the final
+   fold is over `warps` (16 at a 1024-wide CTA) rather than 1024. #}
+{% set warp = warp_size %}
+        norm_square_sum = ftt::arch::warp_reduce_sum(norm_square_sum);
+{% if call.use_mean %}
+        norm_sum = ftt::arch::warp_reduce_sum(norm_sum);
+{% endif %}
+        if ((ftt_thread % {{ warp }}LL) == 0) {
+            ftt_norm_partial[ftt_thread / {{ warp }}LL] = norm_square_sum;
+{% if call.use_mean %}
+            ftt_norm_mean_partial[ftt_thread / {{ warp }}LL] = norm_sum;
+{% endif %}
+        }
+        ftt::arch::cta_sync();
+        if (ftt_thread == 0) {
+            for (ftt::dim_t warp_index = 1;
+                 warp_index < (ftt_threads / {{ warp }}LL); ++warp_index) {
+                norm_square_sum += ftt_norm_partial[warp_index];
+{% if call.use_mean %}
+                norm_sum += ftt_norm_mean_partial[warp_index];
+{% endif %}
+            }
+            if (({{ call.outer_active | cppexpr }})
+                && ({{ call.writer_active | cppexpr }})) {
+                auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.use_mean %}
+                ftt_result[{{ call.result_offsets[0] | cppexpr }}] =
+                    ftt::store_as(ftt_result, norm_sum);
+                ftt_result[{{ call.result_offsets[1] | cppexpr }}] =
+                    ftt::store_as(ftt_result, norm_square_sum);
+{% else %}
+                ftt_result[{{ call.result_offsets[0] | cppexpr }}] =
+                    ftt::store_as(ftt_result, norm_square_sum);
+{% endif %}
+            }
+        }
+        ftt::arch::cta_sync();
+    }
+}
+
+
+{% endif %}
+{% endfor %}

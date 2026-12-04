@@ -15,6 +15,16 @@
    renderer computes -- it is Qwen3's half-split convention, where the partner
    of lane i is lane i + rotary_dim/2, not the adjacent lane. The sign flip
    applies to the first half only. #}
+{# Each token writes its own cache slot: chunk base position + its sequence
+   coordinate, as the Triton kernel's cache.position macro. #}
+{% macro cache_position(prefix, token) %}
+                    const ftt::dim_t {{ prefix }}_cache_token_position =
+                        qkv_cache_position + ({{ token | cppexpr }});
+                    const ftt::dim_t {{ prefix }}_cache_block_offset =
+                        {{ prefix }}_cache_token_position % {{ call.block_size }}LL;
+                    const ftt::dim_t {{ prefix }}_cache_physical_block = static_cast<ftt::dim_t>(
+                        ftt_block_table[{{ prefix }}_cache_token_position / {{ call.block_size }}LL]);
+{% endmacro %}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
@@ -146,6 +156,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 }
 {% else %}
                 if ({{ head.writer_active | cppexpr }}) {
+{{ cache_position(prefix, head.cache_token) }}
                     ftt_kv_cache[{{ head.cache_offset | cppexpr }}] =
                         ftt::store_as(ftt_kv_cache, {{ prefix }}_result);
                 }
@@ -162,6 +173,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 continue;
             }
             if ({{ call.v.writer_active | cppexpr }}) {
+{{ cache_position("qkv_v", call.v.cache_token) }}
                 ftt_kv_cache[{{ call.v.cache_offset | cppexpr }}] =
                     ftt::store_as(
                         ftt_kv_cache,
@@ -170,16 +182,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
         }
     }
-{# One owner publishes the cache position, and advances the sequence length
-   only after the final layer -- see the slot_mapping note in
-   paged_attention_partial. #}
+{# One owner publishes the cache position (the call's first token), and
+   advances the sequence length by the call's tokens only after the final
+   layer -- see the slot_mapping note in paged_attention_partial. #}
     if (shard_index == 0 && ftt_thread == 0) {
         auto *const ftt_slot_mapping = {{ call.slot_mapping | cppexpr }};
         ftt_slot_mapping[0] =
             ftt::store_index(ftt_slot_mapping, qkv_cache_position);
         if ({{ call.advance_sequence | cppexpr }}) {
             ftt_sequence_lengths[0] =
-                ftt::store_index(ftt_sequence_lengths, qkv_cache_position + 1);
+                ftt::store_index(ftt_sequence_lengths, qkv_cache_position + {{ call.num_tokens }});
         }
     }
 }

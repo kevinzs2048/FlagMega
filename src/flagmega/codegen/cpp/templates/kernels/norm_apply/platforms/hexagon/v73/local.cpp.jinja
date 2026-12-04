@@ -1,0 +1,4 @@
+// flagmega-kernel: norm_apply/local platform=hexagon/v73
+{% if render_calls is defined %}
+{% include "kernels/norm_apply/platforms/hexagon/v73/_function.cpp.jinja" %}
+{% endif %}

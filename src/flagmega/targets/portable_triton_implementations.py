@@ -265,6 +265,14 @@ def portable_triton_implementation_model(
             requires=("fp8_mma", ),
         ),
         _implementation(
+            "tir.routed_experts.hvx",
+            "routed_experts",
+            "hvx",
+            {},
+            contract={"routing": "softmax_top_k_renormalized"},
+            facts={"native_cpp_only": True},
+        ),
+        _implementation(
             "tir.greedy_sample.distributed_argmax",
             "greedy_sample",
             "distributed_argmax",
@@ -2117,6 +2125,7 @@ def portable_triton_implementation_model(
         "interleaved_projection": ("tir.interleaved_projection.simt",),
         "matmul_glu": ("tir.matmul_glu.mma", "tir.matmul_glu.simt"),
         "greedy_sample": ("tir.greedy_sample.distributed_argmax",),
+        "routed_experts": ("tir.routed_experts.hvx",),
         "rms_norm": ("tir.rms_norm.local",),
         "norm_stats": (
             "tir.norm_stats.local",

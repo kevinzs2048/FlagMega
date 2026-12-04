@@ -1,0 +1,5 @@
+// flagmega-kernel: elementwise/sigmoid platform=hexagon/v73
+{% set elementwise_variant = "sigmoid" %}
+{% if render_calls is defined %}
+{% include "kernels/elementwise/platforms/hexagon/v73/_function.cpp.jinja" %}
+{% endif %}

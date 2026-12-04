@@ -7,19 +7,41 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
+{% set rows = call.local_m | default(1) %}
+{% set ftt_quantization = "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none %}
+{% if rows > 1 %}
+    // Several activation rows (a prefill chunk): native_m / linear_row is the row.
+    auto ftt_source_at = [&](ftt::dim_t native_m) { const ftt::dim_t linear_row = native_m; (void)linear_row; return {{ call.value | cppexpr }} + ({{ call.source_row_offset | cppexpr }}); };
+    auto *const ftt_gate = {{ call.gate_weight | cppexpr }};
+    auto *const ftt_up = {{ call.up_weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    for (ftt::dim_t native_m = 0; native_m < {{ rows }}LL; ++native_m) {
+    const ftt::dim_t linear_row = native_m; (void)linear_row;
+    auto *const ftt_source = ftt_source_at(native_m);
+{% else %}
     auto *const ftt_source = {{ call.value | cppexpr }};
     auto *const ftt_gate = {{ call.gate_weight | cppexpr }};
     auto *const ftt_up = {{ call.up_weight | cppexpr }};
     auto *const ftt_result = {{ call.result | cppexpr }};
-{{ entry.strided_loop("local_n_offsets", call.local_n_capacity) }} {
+{% endif %}
+    {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation", "ftt_source", call.k, none) }}
+{{ entry.parallel_loop("local_n_offsets", call.local_n_capacity) }} {
         if (!(local_n_offsets < ({{ call.active_n | cppexpr }}))) continue;
         const auto *gate_row = reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }});
         const auto *up_row = reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }});
-        const float gate = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(ftt_source, gate_row, {{ call.k }}LL);
-        const float up = ftt::quantized::dot<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(ftt_source, up_row, {{ call.k }}LL);
+        const float gate = {{ entry.native_dot(call.weight_encoding, ftt_quantization,
+                                               "ftt_activation", "gate_row", call.k ~ "LL") }};
+        const float up = {{ entry.native_dot(call.weight_encoding, ftt_quantization,
+                                             "ftt_activation", "up_row", call.k ~ "LL") }};
+{% if rows == 1 %}
         // Native fused GLU has no BF16 boundary between projection and SiLU.
+{% endif %}
         ftt_result[{{ call.destination_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt::silu(gate) * up);
     }
+{{ entry.parallel_loop_end() }}
+{% if rows > 1 %}
+    }
+{% endif %}
 }
 {% endif %}
 {% endfor %}

@@ -19,6 +19,7 @@ from flagmega.ir.ops.nn.gdn_convolution import GatedDeltaNetConvolution
 from flagmega.ir.ops.nn.gdn_recurrent_core import GatedDeltaNetRecurrentCore
 from flagmega.ir.ops.nn.gdn_state_slice import GatedDeltaNetStateSlice
 from flagmega.ir.ops.nn.greedy_sample import GreedySample
+from flagmega.ir.ops.nn.routed_experts import RoutedExperts
 from flagmega.ir.ops.nn.kda import KdaConvolution, KdaRecurrentCore
 from flagmega.ir.ops.nn.kda_gated_recurrent_core import KdaGatedRecurrentCore
 from flagmega.ir.ops.nn.kda_gated_step import KdaGatedStep
@@ -82,6 +83,7 @@ __all__ = [
     "GatedDeltaNetRecurrentCore",
     "GatedDeltaNetStateSlice",
     "GreedySample",
+    "RoutedExperts",
     "SparseExperts",
     "SparseExpertsGateUp",
     "SparseExpertsDown",

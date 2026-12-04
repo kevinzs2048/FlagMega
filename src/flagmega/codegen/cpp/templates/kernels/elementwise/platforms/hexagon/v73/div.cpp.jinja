@@ -1,0 +1,5 @@
+// flagmega-kernel: elementwise/div platform=hexagon/v73
+{% set elementwise_variant = "div" %}
+{% if render_calls is defined %}
+{% include "kernels/elementwise/platforms/hexagon/v73/_function.cpp.jinja" %}
+{% endif %}

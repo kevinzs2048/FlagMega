@@ -757,10 +757,13 @@ class GGUFCheckpoint:
             return self._build_qwen3_config()
         if arch == "dflash":
             return self._build_dflash_config()
-        if arch not in {"qwen35", "qwen3next"}:
-            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen3next or dflash.")
+        if arch not in {"qwen35", "qwen3next", "qwen35moe"}:
+            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen35moe, qwen3next or dflash.")
+        moe = arch == "qwen35moe"
         hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
-        intermediate = _gguf_positive_int(self._metadata(f"{arch}.feed_forward_length"), "feed_forward_length")
+        intermediate = _gguf_positive_int(
+            self._metadata(f"{arch}.expert_feed_forward_length" if moe else f"{arch}.feed_forward_length"),
+            "expert_feed_forward_length" if moe else "feed_forward_length")
         layers = _gguf_positive_int(self._metadata(f"{arch}.block_count"), "block_count")
         inner = _gguf_positive_int(self._metadata(f"{arch}.ssm.inner_size"), "ssm.inner_size")
         key_heads = _gguf_positive_int(self._metadata(f"{arch}.ssm.group_count"), "ssm.group_count")
@@ -826,9 +829,20 @@ class GGUFCheckpoint:
             float(self._metadata(f"{arch}.rope.dimension_count", 64)) /
             int(self._metadata(f"{arch}.attention.key_length", 256)),
         }
+        if moe:
+            # Routed experts (stacked [experts, out, in] matrices) and one sigmoid-gated shared expert per layer.
+            text.update({
+                "num_experts": _gguf_positive_int(self._metadata(f"{arch}.expert_count"), "expert_count"),
+                "num_experts_per_tok": _gguf_positive_int(self._metadata(f"{arch}.expert_used_count"), "expert_used_count"),
+                "moe_intermediate_size": intermediate,
+                "shared_expert_intermediate_size": _gguf_positive_int(
+                    self._metadata(f"{arch}.expert_shared_feed_forward_length", intermediate),
+                    "expert_shared_feed_forward_length"),
+                "norm_topk_prob": True,
+            })
         return {
-            "model_type": "qwen3_5",
-            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5_moe" if moe else "qwen3_5",
+            "architectures": ["Qwen3_5MoeForConditionalGeneration" if moe else "Qwen3_5ForConditionalGeneration"],
             "text_config": text,
             "quantization_config": {
                 "quant_method": "gguf",
@@ -838,7 +852,7 @@ class GGUFCheckpoint:
             },
             "gguf": {
                 "path": self.path.name, "architecture": arch, "value_head_order":
-                "tiled" if arch == "qwen35" else "grouped",
+                "tiled" if arch in ("qwen35", "qwen35moe") else "grouped",
                 "nextn_predict_layers": int(self._metadata(f"{arch}.nextn_predict_layers", 0)),
             },
         }
@@ -927,6 +941,8 @@ class GGUFCheckpoint:
                 continue
             if raw == "token_embd.weight":
                 aliases[prefix + "embed_tokens.weight"] = raw
+                if "output.weight" not in self._raw:
+                    aliases["lm_head.weight"] = raw
                 continue
             if not raw.startswith("blk."):
                 continue
@@ -960,6 +976,15 @@ class GGUFCheckpoint:
                 "ffn_gate.weight": "mlp.gate_proj.weight",
                 "ffn_up.weight": "mlp.up_proj.weight",
                 "ffn_down.weight": "mlp.down_proj.weight",
+                # qwen35moe: router, stacked routed experts, shared expert and its gate.
+                "ffn_gate_inp.weight": "mlp.gate.weight",
+                "ffn_gate_exps.weight": "mlp.experts.gate_proj",
+                "ffn_up_exps.weight": "mlp.experts.up_proj",
+                "ffn_down_exps.weight": "mlp.experts.down_proj",
+                "ffn_gate_shexp.weight": "mlp.shared_expert.gate_proj.weight",
+                "ffn_up_shexp.weight": "mlp.shared_expert.up_proj.weight",
+                "ffn_down_shexp.weight": "mlp.shared_expert.down_proj.weight",
+                "ffn_gate_inp_shexp.weight": "mlp.shared_expert_gate.weight",
                 "nextn.eh_proj.weight": "nextn.eh_proj.weight",
                 "nextn.enorm.weight": "nextn.enorm.weight",
                 "nextn.hnorm.weight": "nextn.hnorm.weight",

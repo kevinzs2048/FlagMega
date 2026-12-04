@@ -375,10 +375,14 @@ class Qwen35Layer0Importer:
         return layer_prefix[:-len(suffix)]
 
     @staticmethod
-    def _parse_config(config: Mapping[str, Any]) -> Qwen35LayerConfig:
+    def _parse_config(config: Mapping[str, Any], *, allow_pure_attention: bool = False) -> Qwen35LayerConfig:
         model_type = str(config.get("model_type", ""))
         architectures = tuple(str(value) for value in config.get("architectures", ()))
-        if model_type != "qwen3_5" and "Qwen3_5ForConditionalGeneration" not in architectures:
+        allowed_types = ("qwen3_5", "qwen3_5_moe", "qwen3") if allow_pure_attention else ("qwen3_5", "qwen3_5_moe")
+        allowed_archs = ({"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration", "Qwen3ForCausalLM"}
+                         if allow_pure_attention else
+                         {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"})
+        if model_type not in allowed_types and not (allowed_archs & set(architectures)):
             raise ImporterError(
                 f"Expected Qwen3.5/Qwen3.8 config, got model_type={model_type!r}, architectures={architectures}.")
         text_config_value = config.get("text_config")
@@ -389,7 +393,10 @@ class Qwen35Layer0Importer:
         else:
             raise ImporterError("Qwen text_config must be an object when present.")
         layer_types = text_config.get("layer_types")
-        if not isinstance(layer_types, list) or not layer_types or layer_types[0] not in {"linear", "linear_attention"}:
+        if layer_types is None and allow_pure_attention and model_type == "qwen3":
+            layer_types = ["full_attention"] * _positive_int(text_config, "num_hidden_layers")
+        allowed_l0 = {"linear", "linear_attention", "full_attention"} if allow_pure_attention else {"linear", "linear_attention"}
+        if not isinstance(layer_types, list) or not layer_types or layer_types[0] not in allowed_l0:
             raise ImporterError("Qwen layer 0 must be a linear-attention layer.")
         quantization = text_config.get("quantization_config", config.get("quantization_config"))
         if not isinstance(quantization, Mapping):
@@ -404,18 +411,21 @@ class Qwen35Layer0Importer:
             if fmt != "e4m3":
                 raise ImporterError(f"Qwen3.8 layer import requires E4M3 FP8, got {fmt!r}.")
         block = quantization.get("weight_block_size")
+        if block is None and quant_method == "gguf" and allow_pure_attention:
+            block = [128, 128]
         if not isinstance(block, list) or len(block) != 2:
             raise ImporterError("quantization_config.weight_block_size must be [N, K].")
+        pure_attention = allow_pure_attention and all(k == "full_attention" for k in layer_types)
         result = Qwen35LayerConfig(
             vocab_size=_positive_int(text_config, "vocab_size"),
             num_hidden_layers=_positive_int(text_config, "num_hidden_layers"),
             hidden_size=_positive_int(text_config, "hidden_size"),
             intermediate_size=_positive_int(text_config, "intermediate_size"),
-            num_key_heads=_positive_int(text_config, "linear_num_key_heads"),
-            num_value_heads=_positive_int(text_config, "linear_num_value_heads"),
-            key_head_dim=_positive_int(text_config, "linear_key_head_dim"),
-            value_head_dim=_positive_int(text_config, "linear_value_head_dim"),
-            conv_kernel_size=_positive_int(text_config, "linear_conv_kernel_dim"),
+            num_key_heads=1 if pure_attention and "linear_num_key_heads" not in text_config else _positive_int(text_config, "linear_num_key_heads"),
+            num_value_heads=1 if pure_attention and "linear_num_value_heads" not in text_config else _positive_int(text_config, "linear_num_value_heads"),
+            key_head_dim=64 if pure_attention and "linear_key_head_dim" not in text_config else _positive_int(text_config, "linear_key_head_dim"),
+            value_head_dim=64 if pure_attention and "linear_value_head_dim" not in text_config else _positive_int(text_config, "linear_value_head_dim"),
+            conv_kernel_size=4 if pure_attention and "linear_conv_kernel_dim" not in text_config else _positive_int(text_config, "linear_conv_kernel_dim"),
             epsilon=float(text_config.get("rms_norm_eps", 1e-6)),
             weight_block_n=int(block[0]),
             weight_block_k=int(block[1]),

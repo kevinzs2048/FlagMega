@@ -312,8 +312,10 @@ def _require_split_count(axis: int, count: int) -> None:
         raise IRSchemaError(
             "Paged-attention split_hierarchy_axis must be a non-negative integer."
         )
-    if isinstance(count, bool) or not isinstance(count, int) or count <= 1:
-        raise IRSchemaError("Paged-attention split_count must be greater than one.")
+    # One split is the single-participant case: one partial covers the whole
+    # context and the combine normalizes it.
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise IRSchemaError("Paged-attention split_count must be positive.")
 
 
 def _require_hidden_size(

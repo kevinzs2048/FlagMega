@@ -17,6 +17,7 @@ from typing import Any, Sequence
 
 from flagmega.errors import RuntimeContractError
 from flagmega.runtime.diagnostic_resources import BoundDiagnosticEntry
+from flagmega.runtime.device import device_runtime as _device_runtime
 
 
 @dataclass(frozen=True)
@@ -324,7 +325,7 @@ def _prepare_global_scratch(compiled, arguments: Sequence[object], grid: Sequenc
     # stream.  Make the one-time counter initialization globally visible
     # before the prepared object is published; steady-state launches remain
     # asynchronous and are still restricted to one stream below.
-    torch.cuda.synchronize(device)
+    _device_runtime(device).synchronize(device)
     byte_offset = (-storage.data_ptr()) % alignment
     buffer = storage.narrow(0, byte_offset, nbytes)
     return _PreparedGlobalScratch(storage, buffer, nbytes, alignment)

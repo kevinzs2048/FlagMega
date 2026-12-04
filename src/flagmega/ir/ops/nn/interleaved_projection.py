@@ -38,6 +38,8 @@ class InterleavedProjection(OpDefinition):
     feature_shape = attribute_parameter()
     field_count = attribute_parameter(default=2)
     output_lanes = attribute_parameter(default=((), ()))
+    output_data_type = attribute_parameter(default=None)
+    activation_quantization = attribute_parameter(default=None)
 
     @classmethod
     def normalize_attrs(cls, attributes):
@@ -47,16 +49,28 @@ class InterleavedProjection(OpDefinition):
             raise IRSchemaError("InterleavedProjection feature_shape requires positive (heads, width).")
         if attrs["field_count"] != 2 or type(attrs["field_count"]) is not int:
             raise IRSchemaError("InterleavedProjection currently supports exactly two fields.")
-        if attrs["weight_encoding"] not in {"IQ4_XS", "Q4_K"}:
-            raise IRSchemaError("InterleavedProjection requires native IQ4_XS or Q4_K storage.")
+        if attrs["weight_encoding"] not in {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}:
+            raise IRSchemaError("InterleavedProjection requires native IQ4_XS, Q4_K, Q5_K, Q6_K or Q8_0 storage.")
         for name in ("weight_block_n", "weight_block_k"):
             if type(attrs[name]) is not int or attrs[name] <= 0:
                 raise IRSchemaError(f"InterleavedProjection {name} must be positive.")
         lanes = attrs["output_lanes"]
         if not isinstance(lanes, (tuple, list)) or len(lanes) != 2:
             raise IRSchemaError("InterleavedProjection output_lanes requires two lane shapes.")
-        return {**attrs, "feature_shape": tuple(shape),
-                "output_lanes": tuple(normalize_output_lanes(x, "InterleavedProjection") for x in lanes)}
+        result = {**attrs, "feature_shape": tuple(shape),
+                  "output_lanes": tuple(normalize_output_lanes(x, "InterleavedProjection") for x in lanes)}
+        output = result.pop("output_data_type", None)
+        if output is not None and DType(output) != DType.BFLOAT16:
+            if DType(output) not in {DType.FLOAT16, DType.FLOAT32}:
+                raise IRSchemaError("InterleavedProjection output_data_type must be BF16, F16 or F32.")
+            result["output_data_type"] = DType(output).value
+        quantization = result.pop("activation_quantization", None)
+        if quantization is not None:
+            from flagmega.ir.ops.math._block_scaled import NATIVE_ACTIVATION_QUANTIZATIONS
+            if quantization not in NATIVE_ACTIVATION_QUANTIZATIONS:
+                raise IRSchemaError("InterleavedProjection activation_quantization must be a native quantization.")
+            result["activation_quantization"] = quantization
+        return result
 
     @classmethod
     def ir_attrs(cls, attrs):
@@ -84,7 +98,8 @@ class InterleavedProjection(OpDefinition):
         for lanes in attrs.get("output_lanes", ((), ())):
             if width % prod(lanes):
                 raise IRSchemaError("InterleavedProjection field width must divide output_lanes.")
-            fields.append(tensor_type(VectorType(DType.BFLOAT16, lanes) if lanes else DType.BFLOAT16,
+            scalar = DType(attrs.get("output_data_type") or DType.BFLOAT16.value)
+            fields.append(tensor_type(VectorType(scalar, lanes) if lanes else scalar,
                                       (value.shape[0], heads, width // prod(lanes))))
         if not any(isinstance(t, DistributedType) for t in kinds):
             return TupleType(tuple(fields))
@@ -142,8 +157,10 @@ class InterleavedProjection(OpDefinition):
 
     @classmethod
     def evaluate(cls, node, arguments, context):
+        output = context.torch_dtype(DType(node.attrs.get("output_data_type") or DType.BFLOAT16.value))
         projected = block_scaled_linear(*arguments, block_n=node.attrs["weight_block_n"],
-            block_k=node.attrs["weight_block_k"], weight_encoding=node.attrs["weight_encoding"], output_dtype=context.torch.bfloat16)
+            block_k=node.attrs["weight_block_k"], weight_encoding=node.attrs["weight_encoding"], output_dtype=output,
+            activation_quantization=node.attrs.get("activation_quantization") or "dynamic_fp8")
         heads, width = node.attrs["feature_shape"]
         projected = projected.reshape(projected.shape[0], heads, 2, width)
         return tuple(projected[:, :, index, :].contiguous().reshape(projected.shape[0], heads,

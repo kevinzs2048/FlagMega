@@ -5,7 +5,7 @@
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
-{{ entry.strided_loop("local_offsets", call.local_capacity) }} {
+{{ entry.parallel_loop("local_offsets", call.local_capacity) }} {
         if (!({{ call.active | cppexpr }})) {
             continue;
         }
@@ -46,6 +46,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         ftt_result[{{ call.result_offset | cppexpr }}] =
             ftt::store_as(ftt_result, ftt_value);
     }
+{{ entry.parallel_loop_end() }}
 }
 
 

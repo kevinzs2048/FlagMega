@@ -1,0 +1,146 @@
+// flagmega-kernel: interleaved_projection/simt platform=hexagon/v73
+#include <ftt/quantized_ops.h>
+#include <ftt/arch/hexagon/q8_0_hvx.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "interleaved_projection" and call.variant == "simt" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_source = {{ call.value | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result_0 = {{ call.result_0 | cppexpr }};
+    auto *const ftt_result_1 = {{ call.result_1 | cppexpr }};
+{% set ftt_kq = {"Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k"}.get(call.weight_encoding) %}
+{% set ftt_pfx = "kq_" if ftt_kq else "q8_0_" %}
+{% set ftt_targ = ("ftt::quantized::encoding::" ~ ftt_kq ~ ", ") if ftt_kq else "" %}
+{% set ftt_native = call.weight_encoding == "Q8_0" or ftt_kq is not none %}
+{% set ftt_hmx = ftt_native and (call.activation_quantization | default(none)) == "fp16_hmx" and call.local_m > 1 %}
+{% if ftt_hmx and call.local_n_capacity % 32 == 0 %}
+    {
+        // Every 32-column block of a row lands contiguously in one of the two
+        // FP32 outputs at a fixed row stride (checked once): HMX writes there.
+        // Offsets (and which output) are fixed per call site; the buffers'
+        // addresses are not (a new FastRPC call may map them elsewhere).
+        auto ftt_field_at = [&](ftt::dim_t interleaved_m, ftt::dim_t interleaved_offsets) -> int {
+            return ({{ call.field | cppexpr }}) == 0 ? 0 : 1; };
+        auto ftt_offset_at = [&](ftt::dim_t interleaved_m, ftt::dim_t interleaved_offsets) -> ftt::dim_t {
+            return (({{ call.field | cppexpr }}) == 0) ? ({{ call.destination_0_offset | cppexpr }})
+                                                        : ({{ call.destination_1_offset | cppexpr }}); };
+        static int ftt_direct;  // 0 unchecked, 1 dense blocks, -1 not
+        static unsigned char ftt_block_field[{{ call.local_n_capacity // 32 }}];
+        static ftt::dim_t ftt_block_offset[{{ call.local_n_capacity // 32 }}];
+        static ftt::dim_t ftt_direct_stride;
+        if (!ftt_direct) {
+            bool ok = std::is_same_v<std::remove_pointer_t<decltype(ftt_result_0)>, float>
+                && std::is_same_v<std::remove_pointer_t<decltype(ftt_result_1)>, float>;
+            const ftt::dim_t stride = ftt_offset_at(1, 0) - ftt_offset_at(0, 0);
+            for (ftt::dim_t block = 0; ok && block < {{ call.local_n_capacity // 32 }}LL; ++block) {
+                ftt_block_field[block] = static_cast<unsigned char>(ftt_field_at(0, block * 32));
+                ftt_block_offset[block] = ftt_offset_at(0, block * 32);
+                for (ftt::dim_t interleaved_m = 0; ok && interleaved_m < {{ call.local_m }}LL; ++interleaved_m)
+                    for (ftt::dim_t j = 0; ok && j < 32; ++j) {
+                        const ftt::dim_t interleaved_offsets = block * 32 + j;
+                        ok = ({{ call.n_mask | cppexpr }})
+                            && ftt_field_at(interleaved_m, interleaved_offsets) == ftt_block_field[block]
+                            && ftt_offset_at(interleaved_m, interleaved_offsets) == ftt_block_offset[block] + interleaved_m * stride + j;
+                    }
+            }
+            ftt_direct = ok ? 1 : -1;
+            ftt_direct_stride = stride;
+        }
+        float *ftt_blocks[{{ call.local_n_capacity // 32 }}];
+        if (ftt_direct > 0)
+            for (ftt::dim_t block = 0; block < {{ call.local_n_capacity // 32 }}LL; ++block)
+                ftt_blocks[block] = (ftt_block_field[block] ? reinterpret_cast<float *>(ftt_result_1)
+                                                            : reinterpret_cast<float *>(ftt_result_0)) + ftt_block_offset[block];
+{% if call.act_handoff_in | default(false) %}
+        ftt::hexagon::g_act_handoff.consume = ftt_direct > 0;  // the norm before may have left the rows packed
+{% endif %}
+        if (ftt_direct > 0 && ftt::hexagon::{{ ftt_pfx }}hmx_rows<{{ ftt_targ }}{{ call.k }}, {{ call.local_m }}>(
+                [&](ftt::dim_t interleaved_m) { return ftt_source + ({{ call.source_row_offset | cppexpr }}); },
+                [&](ftt::dim_t interleaved_offsets) { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
+                    return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
+                [&](ftt::dim_t interleaved_offsets) -> bool { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
+                    return {{ call.n_mask | cppexpr }}; },
+                {{ call.local_n_capacity }}LL, nullptr, ftt_direct_stride, ftt_blocks))
+            return;
+    }
+{% endif %}
+{% if ftt_hmx %}
+    // Every row of the chunk on HMX at once (the weights stream once).
+    float *const ftt_hmx_rows = ftt::hexagon::row_scratch(1, {{ call.local_m * call.local_n_capacity }}LL);
+    const bool ftt_hmx = ftt::hexagon::{{ ftt_pfx }}hmx_rows<{{ ftt_targ }}{{ call.k }}, {{ call.local_m }}>(
+        [&](ftt::dim_t interleaved_m) { return ftt_source + ({{ call.source_row_offset | cppexpr }}); },
+        [&](ftt::dim_t interleaved_offsets) { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
+            return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
+        [&](ftt::dim_t interleaved_offsets) -> bool { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
+            return {{ call.n_mask | cppexpr }}; },
+        {{ call.local_n_capacity }}LL, ftt_hmx_rows);
+{% endif %}
+    for (ftt::dim_t interleaved_m = 0; interleaved_m < {{ call.local_m }}LL; ++interleaved_m) {
+{% set ftt_hvx = ftt_native and (call.activation_quantization | default(none)) == "int16_block32" %}
+{% if ftt_hvx %}
+    alignas(128) static float ftt_hvx_rows[{{ call.local_n_capacity }}];
+    const bool ftt_hvx = ftt::hexagon::{{ ftt_pfx }}rows<{{ ftt_targ }}{{ call.k }}>(ftt_source + ({{ call.source_row_offset | cppexpr }}),
+        [&](ftt::dim_t interleaved_offsets) { return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },
+        [&](ftt::dim_t interleaved_offsets) -> bool { return {{ call.n_mask | cppexpr }}; },
+        {{ call.local_n_capacity }}LL, ftt_hvx_rows);
+{% if call.local_n_capacity % 32 == 0 %}
+    {
+        // Every 32-row block of the product lands contiguously in one of the two FP32 outputs (checked
+        // once): copied block by block instead of value by value.
+        auto ftt_field_at = [&](ftt::dim_t interleaved_offsets) -> int {
+            return ({{ call.field | cppexpr }}) == 0 ? 0 : 1; };
+        auto ftt_offset_at = [&](ftt::dim_t interleaved_offsets) -> ftt::dim_t {
+            return (({{ call.field | cppexpr }}) == 0) ? ({{ call.destination_0_offset | cppexpr }})
+                                                        : ({{ call.destination_1_offset | cppexpr }}); };
+        static int ftt_copy_blocks;  // 0 unchecked, 1 dense blocks, -1 not
+        static unsigned char ftt_copy_field[{{ call.local_n_capacity // 32 }}];
+        static ftt::dim_t ftt_copy_offset[{{ call.local_n_capacity // 32 }}];
+        if (!ftt_copy_blocks) {
+            bool ok = std::is_same_v<std::remove_pointer_t<decltype(ftt_result_0)>, float>
+                && std::is_same_v<std::remove_pointer_t<decltype(ftt_result_1)>, float>;
+            for (ftt::dim_t block = 0; ok && block < {{ call.local_n_capacity // 32 }}LL; ++block) {
+                ftt_copy_field[block] = static_cast<unsigned char>(ftt_field_at(block * 32));
+                ftt_copy_offset[block] = ftt_offset_at(block * 32);
+                for (ftt::dim_t j = 0; ok && j < 32; ++j) {
+                    const ftt::dim_t interleaved_offsets = block * 32 + j;
+                    ok = ({{ call.n_mask | cppexpr }}) && ftt_field_at(interleaved_offsets) == ftt_copy_field[block]
+                        && ftt_offset_at(interleaved_offsets) == ftt_copy_offset[block] + j;
+                }
+            }
+            ftt_copy_blocks = ok ? 1 : -1;
+        }
+        if (ftt_hvx && ftt_copy_blocks > 0) {
+            for (ftt::dim_t block = 0; block < {{ call.local_n_capacity // 32 }}LL; ++block) {
+                float *const ftt_to = (ftt_copy_field[block] ? reinterpret_cast<float *>(ftt_result_1)
+                                                             : reinterpret_cast<float *>(ftt_result_0)) + ftt_copy_offset[block];
+                *reinterpret_cast<HVX_UVector *>(ftt_to) = *reinterpret_cast<const HVX_Vector *>(ftt_hvx_rows + block * 32);
+            }
+            continue;
+        }
+    }
+{% endif %}
+{% endif %}
+    {{ entry.native_activation(call.activation_quantization | default(none), "ftt_activation",
+        "ftt_source + (" ~ (call.source_row_offset | cppexpr) ~ ")", call.k, "ftt_hvx" if ftt_hvx else ("ftt_hmx" if ftt_hmx else none)) }}
+{{ entry.parallel_loop("interleaved_offsets", call.local_n_capacity) }} {
+        if (!({{ call.n_mask | cppexpr }})) continue;
+        const float accumulator = {% if ftt_hvx %}ftt_hvx ? ftt_hvx_rows[interleaved_offsets] : {% endif %}{% if ftt_hmx %}ftt_hmx ? ftt_hmx_rows[interleaved_m * {{ call.local_n_capacity }}LL + interleaved_offsets] : {% endif %}{{ entry.native_dot(call.weight_encoding, "fp16_hmx" if (call.activation_quantization | default(none)) == "fp16_hmx" else none,
+            "ftt_activation",
+            "reinterpret_cast<const unsigned char *>(ftt_weight) + (" ~ (call.weight_row_offset | cppexpr) ~ ")",
+            call.k ~ "LL") }};
+        if (({{ call.field | cppexpr }}) == 0)
+            ftt_result_0[{{ call.destination_0_offset | cppexpr }}] = ftt::store_as(ftt_result_0, accumulator);
+        else
+            ftt_result_1[{{ call.destination_1_offset | cppexpr }}] = ftt::store_as(ftt_result_1, accumulator);
+    }
+{{ entry.parallel_loop_end() }}
+    }
+}
+{% endif %}
+{% endfor %}
+{% endif %}

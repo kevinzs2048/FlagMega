@@ -54,6 +54,9 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
     norm_math_mode = attribute_parameter(default="fast")
     b_weight_encoding = attribute_parameter(default=None)
     a_weight_encoding = attribute_parameter(default=None)
+    # Native activation quantization of the a/b projection input (see
+    # math._block_scaled.NATIVE_ACTIVATION_QUANTIZATIONS); None keeps it.
+    projection_activation_quantization = attribute_parameter(default=None)
     value_head_order = attribute_parameter(default="grouped")
     phase_plan = attribute_parameter(default=None)
 
@@ -99,6 +102,14 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
                 raise IRSchemaError(f"GatedDeltaNetRecurrentCore {name} must be a string or None.")
             if value is not None:
                 values[name] = value
+        quantization = attrs.get("projection_activation_quantization")
+        if quantization is not None:
+            from flagmega.ir.ops.math._block_scaled import NATIVE_ACTIVATION_QUANTIZATIONS
+            if (quantization not in NATIVE_ACTIVATION_QUANTIZATIONS
+                    or values.get("b_weight_encoding") is None or values.get("a_weight_encoding") is None):
+                raise IRSchemaError("GatedDeltaNetRecurrentCore projection_activation_quantization requires "
+                                    "native a/b weights and a native activation quantization.")
+            values["projection_activation_quantization"] = quantization
         head_order = attrs.get("value_head_order", "grouped")
         if head_order not in ("grouped", "tiled"):
             raise IRSchemaError("GatedDeltaNetRecurrentCore value_head_order must be grouped or tiled.")
@@ -261,9 +272,11 @@ def gated_delta_net_recurrent_core(
         raise EvaluationError("GatedDeltaNet recurrent QKV/Z dimensions do not match attributes.")
     recurrent_state = state.recurrent_layer(0).float()
     from flagmega.ir.ops.math._quantized import native_linear
+    from flagmega.ir.ops.math._block_scaled import quantize_native_activation
     def project(weight, encoding):
         if encoding is not None:
-            return native_linear(projection_input, weight, encoding, output_dtype=projection_input.dtype)
+            quantized = quantize_native_activation(projection_input, attrs.get("projection_activation_quantization"))
+            return native_linear(quantized, weight, encoding, output_dtype=projection_input.dtype)
         return torch.matmul(projection_input, weight.to(projection_input.dtype).transpose(0, 1))
     b_projection = project(b_weight, attrs.get("b_weight_encoding"))
     a_projection = project(a_weight, attrs.get("a_weight_encoding"))

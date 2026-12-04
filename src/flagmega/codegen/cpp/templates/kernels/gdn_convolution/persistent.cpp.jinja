@@ -10,7 +10,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_gdn_state = {{ call.state | cppexpr }};
     auto *const ftt_gdn_weight = {{ call.weight | cppexpr }};
     auto *const ftt_gdn_result = {{ call.result | cppexpr }};
-{{ entry.strided_loop("local_channels", call.local_capacity) }} {
+{{ entry.parallel_loop("local_channels", call.local_capacity) }} {
         if (!(local_channels < ({{ call.active_channels | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
         const ftt::dim_t channel = {{ call.global_channel | cppexpr }};
         const ftt::dim_t weight_base = {{ call.weight_offset | cppexpr }};
@@ -52,6 +52,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_gdn_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_gdn_result, ftt::silu(accumulator));
         }
     }
+{{ entry.parallel_loop_end() }}
 }
 {% endif %}
 {% endfor %}

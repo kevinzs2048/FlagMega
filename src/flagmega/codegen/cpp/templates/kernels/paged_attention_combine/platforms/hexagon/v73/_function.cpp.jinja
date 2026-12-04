@@ -1,0 +1,237 @@
+#include <ftt/arch/hexagon/math_hvx.h>
+#include <ftt/arch/hexagon/hmx_q8_0.h>
+#include <type_traits>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == attention_combine_family|default("paged_attention_combine") and call.variant == "decode" %}
+{# Merge per-context-shard online-softmax states into one attention output.
+
+   Two passes over the shards, as in the Triton form: the first finds the
+   merged maximum, the second rescales each shard's sum and accumulator by
+   exp(shard_max - merged_max). The two-pass structure is what makes the merge
+   numerically stable -- rescaling against a running maximum instead would
+   change the result. #}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_partial_max = {{ call.partial_max | cppexpr }};
+    auto *const ftt_partial_sum = {{ call.partial_sum | cppexpr }};
+    auto *const ftt_partial_accumulator = {{ call.partial_accumulator | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    // Attention output may reuse block_local_data previously published by input_norm (e.g. Qwen3 where query_size == hidden_size).
+    ftt::hexagon::norm_i16_act_invalidate();
+{% if call.family == "paged_attention_gated_combine" %}
+    auto *const ftt_gate = {{ call.gate | cppexpr }};
+{% endif %}
+{% if call.context_shards == 1 and call.family == "paged_attention_combine" and call.head_dim | default(0) %}
+    {
+        // One context shard: merged = acc / sum (the factor exp(max - max) is
+        // exactly 1). With every output active, the result and accumulator at
+        // base + index and the sum at base + index / head_dim (checked once),
+        // the rows run through plain pointers over the worker pool.
+        auto ftt_offsets = [&](ftt::dim_t attention_output_offsets, ftt::dim_t &result, ftt::dim_t &sum, ftt::dim_t &acc) {
+            const ftt::dim_t attention_part = 0;
+            const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
+            const ftt::dim_t attention_sum_index = {{ call.partial_sum_owner | cppexpr }};
+            const ftt::dim_t attention_accumulator_index = {{ call.partial_accumulator_owner | cppexpr }};
+            (void)attention_part; (void)attention_index; (void)attention_sum_index; (void)attention_accumulator_index;
+            result = {{ call.result_offset | cppexpr }};
+            sum = attention_sum_index * {{ call.partial_sum_owner_stride }}LL + ({{ call.partial_sum_offset | cppexpr }});
+            acc = attention_accumulator_index * {{ call.partial_accumulator_owner_stride }}LL + ({{ call.partial_accumulator_offset | cppexpr }});
+        };
+        constexpr ftt::dim_t ftt_dim = {{ call.head_dim }}LL;
+        static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+        static ftt::dim_t ftt_result_base, ftt_sum_base, ftt_acc_base;
+        if (!ftt_dense) {
+            bool ok = {{ "true" if call.local_capacity % call.head_dim == 0 else "false" }};
+            ftt_offsets(0, ftt_result_base, ftt_sum_base, ftt_acc_base);
+            for (ftt::dim_t attention_output_offsets = 0; ok && attention_output_offsets < {{ call.local_capacity }}LL;
+                 ++attention_output_offsets) {
+                ftt::dim_t result, sum, acc;
+                ftt_offsets(attention_output_offsets, result, sum, acc);
+                ok = ({{ call.active | cppexpr }}) && ({{ call.writer_active | cppexpr }})
+                    && result == ftt_result_base + attention_output_offsets && acc == ftt_acc_base + attention_output_offsets
+                    && sum == ftt_sum_base + attention_output_offsets / ftt_dim;
+            }
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+{% if call.act_handoff_out | default(false) and call.head_dim % 32 == 0 and call.handoff_rows is defined and call.handoff_width is defined %}
+            if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                          && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_partial_accumulator)>>, float>) {
+                constexpr ftt::dim_t ftt_ho_rows = {{ call.handoff_rows }}LL;
+                constexpr ftt::dim_t ftt_ho_width = {{ call.handoff_width }}LL;
+                constexpr ftt::dim_t ftt_ho_heads = ftt_ho_width / ftt_dim;
+                constexpr ftt::dim_t ftt_ho_kt = ftt_ho_width / 32;
+                constexpr ftt::dim_t ftt_head_v = ftt_dim / 32;
+                uint32_t ftt_ho_offset = 0;
+                unsigned char *const ftt_ho_vtcm = ftt::hexagon::act_handoff_region(ftt_ho_rows, ftt_ho_width, ftt_ho_offset);
+                if (ftt_ho_vtcm) {
+                    ftt::hexagon::parallel_for((ftt_ho_rows / 2) * ftt_ho_heads, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                        const bool ftt_aligned_ok = !((reinterpret_cast<uintptr_t>(ftt_result + ftt_result_base)
+                            | reinterpret_cast<uintptr_t>(ftt_partial_accumulator + ftt_acc_base) | (ftt_dim * 4)) & 127);
+                        for (ftt::dim_t u = ftt_begin; u < ftt_end; ++u) {
+                            const ftt::dim_t tp = u / ftt_ho_heads, h = u % ftt_ho_heads;
+                            const ftt::dim_t t0 = 2 * tp, t1 = t0 + 1;
+                            const ftt::dim_t r0 = t0 * ftt_ho_heads + h, r1 = t1 * ftt_ho_heads + h;
+                            const HVX_Vector inv0 = ftt::hexagon::hvx_f32(1.0f / ftt::to_float(ftt_partial_sum[ftt_sum_base + r0]));
+                            const HVX_Vector inv1 = ftt::hexagon::hvx_f32(1.0f / ftt::to_float(ftt_partial_sum[ftt_sum_base + r1]));
+                            const float *__restrict s0 = ftt_partial_accumulator + ftt_acc_base + r0 * ftt_dim;
+                            const float *__restrict s1 = ftt_partial_accumulator + ftt_acc_base + r1 * ftt_dim;
+                            float *__restrict d0 = ftt_result + ftt_result_base + r0 * ftt_dim;
+                            float *__restrict d1 = ftt_result + ftt_result_base + r1 * ftt_dim;
+                            const ftt::dim_t rt = t0 / 32, p = (t0 % 32) / 2;
+                            HVX_Vector *__restrict tb = reinterpret_cast<HVX_Vector *>(
+                                ftt_ho_vtcm + ftt_ho_offset + (rt * ftt_ho_kt + h * ftt_head_v) * 2048) + p;
+                            for (int k = 0; k < int(ftt_head_v); ++k) {
+                                const HVX_Vector a0 = ftt_aligned_ok ? reinterpret_cast<const HVX_Vector *>(s0)[k]
+                                    : *reinterpret_cast<const HVX_UVector *>(s0 + k * 32);
+                                const HVX_Vector a1 = ftt_aligned_ok ? reinterpret_cast<const HVX_Vector *>(s1)[k]
+                                    : *reinterpret_cast<const HVX_UVector *>(s1 + k * 32);
+                                const HVX_Vector o0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a0, inv0));
+                                const HVX_Vector o1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a1, inv1));
+                                if (ftt_aligned_ok) {
+                                    reinterpret_cast<HVX_Vector *>(d0)[k] = o0;
+                                    reinterpret_cast<HVX_Vector *>(d1)[k] = o1;
+                                } else {
+                                    *reinterpret_cast<HVX_UVector *>(d0 + k * 32) = o0;
+                                    *reinterpret_cast<HVX_UVector *>(d1 + k * 32) = o1;
+                                }
+                                tb[k * 16] = Q6_Vhf_vcvt_VsfVsf(o0, o1);
+                            }
+                        }
+                    });
+                    ftt::hexagon::act_handoff_publish(ftt_result + ftt_result_base, ftt_ho_rows, ftt_ho_width, ftt_ho_offset);
+                    return;
+                }
+            }
+{% endif %}
+            ftt::hexagon::parallel_for({{ call.local_capacity }}LL / ftt_dim, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+                const bool ftt_aligned_ok = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                    && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_partial_accumulator)>>, float>
+                    && !((reinterpret_cast<uintptr_t>(ftt_result + ftt_result_base)
+                         | reinterpret_cast<uintptr_t>(ftt_partial_accumulator + ftt_acc_base) | (ftt_dim * 4)) & 127);
+                const bool ftt_nt_ok = ftt_aligned_ok && (({{ call.local_capacity }}LL * 4LL) > 2LL * 1024LL * 1024LL);
+                const HVX_VectorPred ftt_q_all = ftt::hexagon::hvx_pred_all_true();
+                // The accumulator rows (contiguous) into L2 eight rows ahead.
+                auto ftt_fetch = [&](ftt::dim_t first) {
+                    if (first >= ftt_end) return;
+                    const uint64_t bytes = uint64_t((ftt_end - first < 8 ? ftt_end - first : 8) * ftt_dim) * sizeof(*ftt_partial_accumulator);
+                    if (bytes <= 0xffff)
+                        Q6_l2fetch_AP(const_cast<void *>(static_cast<const void *>(ftt_partial_accumulator + ftt_acc_base + first * ftt_dim)),
+                                      (bytes << 32) | (bytes << 16) | 1u);
+                };
+                ftt_fetch(ftt_begin);
+                for (ftt::dim_t row = ftt_begin; row < ftt_end; ++row) {
+                    if (((row - ftt_begin) & 7) == 0) ftt_fetch(row + 8);
+                    const float sum = ftt::to_float(ftt_partial_sum[ftt_sum_base + row]);
+                    if constexpr ({{ "true" if call.head_dim % 32 == 0 else "false" }}
+                                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_partial_accumulator)>>, float>) {
+                        // HVX: acc * (1 / sum) via pipelined qf32; NT store when >2 MB avoids 4 MB DDR RFO!
+                        const HVX_Vector inverse = ftt::hexagon::hvx_f32(1.0f / sum);
+                        if (ftt_nt_ok) {
+                            const HVX_Vector *__restrict src = reinterpret_cast<const HVX_Vector *>(ftt_partial_accumulator + ftt_acc_base + row * ftt_dim);
+                            float *__restrict dst = ftt_result + ftt_result_base + row * ftt_dim;
+                            for (int k = 0; k < int(ftt_dim / 32); ++k)
+                                ftt::hexagon::hvx_store_nt_aligned(dst + k * 32, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(src[k], inverse)), ftt_q_all);
+                        } else if (ftt_aligned_ok) {
+                            const HVX_Vector *__restrict src = reinterpret_cast<const HVX_Vector *>(ftt_partial_accumulator + ftt_acc_base + row * ftt_dim);
+                            HVX_Vector *__restrict dst = reinterpret_cast<HVX_Vector *>(ftt_result + ftt_result_base + row * ftt_dim);
+                            for (int k = 0; k < int(ftt_dim / 32); ++k)
+                                dst[k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(src[k], inverse));
+                        } else {
+                            const HVX_UVector *__restrict src = reinterpret_cast<const HVX_UVector *>(ftt_partial_accumulator + ftt_acc_base + row * ftt_dim);
+                            float *__restrict dst = ftt_result + ftt_result_base + row * ftt_dim;
+                            for (int k = 0; k < int(ftt_dim / 32); ++k)
+                                *reinterpret_cast<HVX_UVector *>(dst + k * 32) = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(src[k], inverse));
+                        }
+                    } else {
+                        for (ftt::dim_t d = 0; d < ftt_dim; ++d) {
+                            const ftt::dim_t i = row * ftt_dim + d;
+                            ftt_result[ftt_result_base + i] = ftt::store_as(ftt_result,
+                                ftt::to_float(ftt_partial_accumulator[ftt_acc_base + i]) / sum);
+                        }
+                    }
+                }
+            });
+            return;
+        }
+    }
+{% endif %}
+{{ entry.parallel_loop("attention_output_offsets", call.local_capacity) }} {
+        if (!(({{ call.active | cppexpr }})
+              && ({{ call.writer_active | cppexpr }}))) {
+            continue;
+        }
+        const ftt::dim_t attention_head = {{ call.head | cppexpr }};
+        const ftt::dim_t attention_dimension = {{ call.dimension | cppexpr }};
+        (void)attention_head;
+        (void)attention_dimension;
+        float attention_merged_max = -__builtin_inff();
+        FTT_UNROLL
+        for (ftt::dim_t attention_part = 0;
+             attention_part < {{ call.context_shards }}LL; ++attention_part) {
+            const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
+            attention_merged_max = ftt::max(
+                attention_merged_max,
+                ftt::to_float(ftt_partial_max[
+                    attention_index * {{ call.partial_max_owner_stride }}LL
+                    + ({{ call.partial_max_offset | cppexpr }})]));
+        }
+        float attention_merged_sum = 0.0f;
+        float attention_merged_accumulator = 0.0f;
+{# Each state is read from its own source owner: a state with a unit Dim
+   extent (max, sum) can live on a different owner than the accumulator when
+   Dim is sharded. Owners equal to the max owner reuse attention_index. #}
+{% set sum_index = "attention_index" if call.partial_sum_owner == call.partial_owner else "attention_sum_index" %}
+{% set accumulator_index = "attention_index" if call.partial_accumulator_owner == call.partial_owner else "attention_accumulator_index" %}
+        FTT_UNROLL
+        for (ftt::dim_t attention_part = 0;
+             attention_part < {{ call.context_shards }}LL; ++attention_part) {
+            const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
+{% if sum_index != "attention_index" %}
+            const ftt::dim_t attention_sum_index = {{ call.partial_sum_owner | cppexpr }};
+{% endif %}
+{% if accumulator_index != "attention_index" %}
+            const ftt::dim_t attention_accumulator_index = {{ call.partial_accumulator_owner | cppexpr }};
+{% endif %}
+            const float attention_factor = ftt::exp(
+                ftt::to_float(ftt_partial_max[
+                    attention_index * {{ call.partial_max_owner_stride }}LL
+                    + ({{ call.partial_max_offset | cppexpr }})])
+                - attention_merged_max);
+            attention_merged_sum +=
+                ftt::to_float(ftt_partial_sum[
+                    {{ sum_index }} * {{ call.partial_sum_owner_stride }}LL
+                    + ({{ call.partial_sum_offset | cppexpr }})])
+                * attention_factor;
+            attention_merged_accumulator +=
+                ftt::to_float(ftt_partial_accumulator[
+                    {{ accumulator_index }} * {{ call.partial_accumulator_owner_stride }}LL
+                    + ({{ call.partial_accumulator_offset | cppexpr }})])
+                * attention_factor;
+        }
+        float attention_merged =
+            attention_merged_accumulator / attention_merged_sum;
+{% if call.family == "paged_attention_gated_combine" %}
+{# The gate is rounded to the output dtype before and after multiplying, as in
+   the Triton form. #}
+        const float attention_sigmoid = ftt::to_float(ftt::store_as(
+            ftt_result,
+            ftt::sigmoid(
+                ftt::to_float(ftt_gate[{{ call.gate_offset | cppexpr }}]))));
+        attention_merged = ftt::to_float(ftt::store_as(
+            ftt_result,
+            ftt::to_float(ftt::store_as(ftt_result, attention_merged))
+                * attention_sigmoid));
+{% endif %}
+        ftt_result[{{ call.result_offset | cppexpr }}] =
+            ftt::store_as(ftt_result, attention_merged);
+    }
+{{ entry.parallel_loop_end() }}
+}
+
+
+{% endif %}
+{% endfor %}

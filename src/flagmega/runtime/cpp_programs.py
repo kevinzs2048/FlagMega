@@ -16,6 +16,7 @@ from math import prod
 from pathlib import Path
 
 from flagmega.errors import ArtifactError, RuntimeContractError
+from flagmega.runtime.device import device_runtime as _device_runtime
 from flagmega.codegen.cpp.program_abi import (
     ABI_VERSION, PROGRAM_SCHEMA, ArgTag, ArgSlot, ResourceRecord, canonical_json,
     identity, slot, validate_slots, SCALAR_TAGS, ProgramRow, PlanResult, PlanStage,
@@ -487,12 +488,12 @@ class CppCounterEpochFrame:
                     address, size = _pointer(value)
                     if address < self.scratch + self.scratch_bytes and self.scratch < address + size:
                         raise RuntimeContractError('Capture feedback root overlaps counter scratch.')
-            graph = _CppCounterEpochGraph(self, torch.cuda.CUDAGraph(), retained)
+            graph = _CppCounterEpochGraph(self, _device_runtime(self.device).new_graph(), retained)
             self._graphs.append(graph)
             self.pending = self.captured = self._capture_in_progress = True
             self._hold()
             try:
-                with torch.cuda.graph(graph._graph, stream=stream):
+                with _device_runtime(self.device).graph_capture(graph._graph, stream=stream):
                     if before is not None:
                         before()
                     self._submit()
@@ -587,12 +588,12 @@ class _CppCounterEpochGraph:
             # Torch graph replay uses the current stream, so select the retained
             # owned stream even when the caller's current stream is different.
             import torch
-            if torch.cuda.is_current_stream_capturing():
+            if _device_runtime(frame.device).is_capturing():
                 raise RuntimeContractError('Owned replay cannot be embedded in an unmanaged graph capture.')
             frame.pending = True
             frame._hold()
             try:
-                with torch.cuda.stream(frame._stream):
+                with _device_runtime(frame.device).stream_scope(frame._stream):
                     self._graph.replay()
             except BaseException as error:
                 frame.poisoned = error
@@ -601,6 +602,6 @@ class _CppCounterEpochGraph:
     def close(self):
         if not self._closed:
             import torch
-            if torch.cuda.is_current_stream_capturing():
+            if _device_runtime(self._frame.device).is_capturing():
                 raise RuntimeContractError('Owned graph close requires execution outside capture.')
             self._frame.retire_graphs()
