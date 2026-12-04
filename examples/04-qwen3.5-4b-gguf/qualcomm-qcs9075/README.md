@@ -193,9 +193,13 @@ The `GGML_HEXAGON_*` settings keep llama.cpp's buffers inside the board's per-ma
 because the Hexagon backend cannot store a BF16 KV cache. `benchmark.py --llama-json lp-w8a16.json` decodes the
 same input tokens and reports the first generated token that differs from llama.cpp's.
 
-Long contexts (a `--num-blocks 72` build):
+Long contexts (a `--num-blocks 72` build). Build it with fewer prefill sizes: the W8A16 third part maps 1.86 GB of
+weights in one buffer, and with all 14 prefill programs its library leaves too little of the session's address space
+for it (`Hexagon dmabuf allocation of 1858942976 bytes failed`):
 
 ```sh
+python $TUTORIAL/build.py --gguf Qwen3.5-4B-Q8_0.gguf --out ~/q35-4b-w8a16-18k --num-blocks 72 \
+    --prefill-sizes 320,256,64,32,8,2
 python long_context.py q35-4b-w8a16-18k --lengths 4096,8192,16384 --out long.json
 ```
 
