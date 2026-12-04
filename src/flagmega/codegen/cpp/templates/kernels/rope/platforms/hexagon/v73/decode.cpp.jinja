@@ -1,0 +1,149 @@
+// flagmega-kernel: rope/decode platform=hexagon/v73
+#include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/math_hvx.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "rope" and call.variant == "decode" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const rope_source = {{ call.source | cppexpr }};
+    auto *const rope_cosine = {{ call.cosine | cppexpr }};
+    auto *const rope_sine = {{ call.sine | cppexpr }};
+    auto *const rope_result = {{ call.result | cppexpr }};
+{% if call.head_dim % 32 == 0 and call.rotary_dim % 64 == 0 and call.rotary_dim <= call.head_dim and call.local_capacity % call.head_dim == 0 %}
+    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(rope_source)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(rope_cosine)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(rope_sine)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(rope_result)>>, float>) {
+        constexpr ftt::dim_t ftt_dim = {{ call.head_dim }}LL;
+        constexpr ftt::dim_t ftt_rot = {{ call.rotary_dim }}LL;
+        constexpr ftt::dim_t ftt_rows = {{ call.local_capacity // call.head_dim }}LL;
+        static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+        static ftt::dim_t ftt_heads;
+        static ftt::dim_t ftt_cos_stride;
+        if (!ftt_dense) {
+            bool ok = true;
+            ftt::dim_t h_per_tok = ftt_rows;
+            ftt::dim_t c_stride = 0;
+            ftt::dim_t c0 = 0;
+            {
+                const ftt::dim_t rope_offsets = 0;
+                c0 = ({{ call.cosine_offset | cppexpr }});
+                if (c0 != 0) ok = false;
+            }
+            for (ftt::dim_t r = 1; ok && r < ftt_rows; ++r) {
+                const ftt::dim_t rope_offsets = r * ftt_dim;
+                const ftt::dim_t cr = ({{ call.cosine_offset | cppexpr }});
+                if (cr != c0) {
+                    h_per_tok = r;
+                    c_stride = cr - c0;
+                    break;
+                }
+            }
+            if (ok && (ftt_rows % h_per_tok) != 0) ok = false;
+            for (ftt::dim_t rope_offsets = 0; ok && rope_offsets < {{ call.local_capacity }}LL; ++rope_offsets) {
+                const ftt::dim_t r = rope_offsets / ftt_dim;
+                const ftt::dim_t d = rope_offsets % ftt_dim;
+                const ftt::dim_t partner = d < ftt_rot ? (d < ftt_rot / 2 ? d + ftt_rot / 2 : d - ftt_rot / 2) : d;
+                const ftt::dim_t expected_cos = (r / h_per_tok) * c_stride + d;
+                ok = ({{ call.active | cppexpr }})
+                    && ({{ call.dimension | cppexpr }}) == d
+                    && ({{ call.source_offset | cppexpr }}) == rope_offsets
+                    && ({{ call.result_offset | cppexpr }}) == rope_offsets
+                    && (d >= ftt_rot
+                        || (({{ call.partner_offset | cppexpr }}) == r * ftt_dim + partner
+                            && ({{ call.cosine_offset | cppexpr }}) == expected_cos
+                            && ({{ call.sine_offset | cppexpr }}) == expected_cos));
+            }
+            ftt_heads = h_per_tok;
+            ftt_cos_stride = c_stride;
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+            const float *const src = reinterpret_cast<const float *>(rope_source);
+            const float *const cs_base = reinterpret_cast<const float *>(rope_cosine);
+            const float *const sn_base = reinterpret_cast<const float *>(rope_sine);
+            float *const dst = reinterpret_cast<float *>(rope_result);
+            const ftt::dim_t heads = ftt_heads;
+            const ftt::dim_t n_toks = ftt_rows / heads;
+            const ftt::dim_t c_stride = ftt_cos_stride;
+            constexpr ftt::dim_t n_vec = ftt_dim / 32;
+            constexpr ftt::dim_t r_vec = ftt_rot / 32;
+            constexpr ftt::dim_t half = ftt_rot / 64;
+            auto run_tokens = [&](ftt::dim_t t_begin, ftt::dim_t t_end) {
+                const HVX_Vector sign_mask = Q6_V_vsplat_R(static_cast<int>(0x80000000u));
+                const uint64_t tok_bytes = uint64_t(heads * ftt_dim * 4);
+                const bool can_fetch_tok = (tok_bytes <= 0xffffu);
+                const uint64_t row_fcfg = (uint64_t(ftt_dim * 4) << 32) | (uint64_t(ftt_dim * 4) << 16) | 1u;
+                for (ftt::dim_t t = t_begin; t < t_end; ++t) {
+                    if (can_fetch_tok && t + 1 < t_end) {
+                        Q6_l2fetch_AP(const_cast<float *>(src + (t + 1) * heads * ftt_dim),
+                                      (tok_bytes << 32) | (tok_bytes << 16) | 1u);
+                    }
+                    const float *const cs = cs_base + t * c_stride;
+                    const float *const sn = sn_base + t * c_stride;
+                    HVX_Vector cv[r_vec], sv[r_vec];
+                    for (ftt::dim_t i = 0; i < r_vec; ++i) {
+                        cv[i] = *reinterpret_cast<const HVX_UVector *>(cs + 32 * i);
+                        sv[i] = *reinterpret_cast<const HVX_UVector *>(sn + 32 * i);
+                    }
+                    const ftt::dim_t r_base = t * heads;
+                    if (!can_fetch_tok) {
+                        for (ftt::dim_t k = 0; k < 4 && k < heads; ++k)
+                            Q6_l2fetch_AP(const_cast<float *>(src + (r_base + k) * ftt_dim), row_fcfg);
+                    }
+                    for (ftt::dim_t h = 0; h < heads; ++h) {
+                        if (!can_fetch_tok && h + 4 < heads)
+                            Q6_l2fetch_AP(const_cast<float *>(src + (r_base + h + 4) * ftt_dim), row_fcfg);
+                        const float *const x = src + (r_base + h) * ftt_dim;
+                        float *const o = dst + (r_base + h) * ftt_dim;
+                        HVX_Vector v[n_vec];
+                        for (ftt::dim_t i = 0; i < n_vec; ++i)
+                            v[i] = *reinterpret_cast<const HVX_UVector *>(x + 32 * i);
+                        for (ftt::dim_t i = 0; i < n_vec; ++i) {
+                            HVX_Vector out = v[i];
+                            if (i < r_vec) {
+                                const HVX_Vector rotated = i < half ? Q6_V_vxor_VV(v[i + half], sign_mask) : v[i - half];
+                                out = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                                    Q6_Vqf32_vmpy_VsfVsf(v[i], cv[i]),
+                                    Q6_Vqf32_vmpy_VsfVsf(rotated, sv[i])));
+                            }
+                            *reinterpret_cast<HVX_UVector *>(o + 32 * i) = out;
+                        }
+                    }
+                }
+            };
+            if (n_toks >= 8) {
+                ftt::hexagon::parallel_for(n_toks, [&](ftt::dim_t a, ftt::dim_t b) { run_tokens(a, b); });
+            } else {
+                run_tokens(0, n_toks);
+            }
+            return;
+        }
+    }
+{% endif %}
+    auto run_generic = [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+        for (ftt::dim_t rope_offsets = ftt_begin; rope_offsets < ftt_end; ++rope_offsets) {
+            if (!({{ call.active | cppexpr }})) continue;
+            const ftt::dim_t rope_dimension = {{ call.dimension | cppexpr }};
+            float rope_value = ftt::to_float(rope_source[{{ call.source_offset | cppexpr }}]);
+            if (rope_dimension < {{ call.rotary_dim }}LL) {
+                const float rope_partner = ftt::to_float(rope_source[{{ call.partner_offset | cppexpr }}]);
+                const float rope_rotated = rope_dimension < {{ call.rotary_dim }}LL / 2LL
+                    ? -rope_partner : rope_partner;
+                const float rope_cos = ftt::to_float(rope_cosine[{{ call.cosine_offset | cppexpr }}]);
+                const float rope_sin = ftt::to_float(rope_sine[{{ call.sine_offset | cppexpr }}]);
+                rope_value = rope_value * rope_cos + rope_rotated * rope_sin;
+            }
+            rope_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(rope_result, rope_value);
+        }
+    };
+{% if call.local_capacity >= 4096 %}
+    ftt::hexagon::parallel_for({{ call.local_capacity }}LL, [&](ftt::dim_t a, ftt::dim_t b) { run_generic(a, b); });
+{% else %}
+    run_generic(0, {{ call.local_capacity }}LL);
+{% endif %}
+}
+{% endif %}
+{% endfor %}

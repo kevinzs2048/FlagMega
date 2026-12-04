@@ -1,0 +1,144 @@
+// flagmega-kernel: update_paged_attention_kv_cache/decode platform=hexagon/v73
+#include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/math_hvx.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family in ("update_paged_attention_kv_cache", "update_paged_attention_kv_cache_pair") and call.variant == "decode" %}
+static FTT_DEVICE void {{ call.symbol }}__write({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const cache_sequence_lengths = {{ call.sequence_lengths | cppexpr }};
+    auto *const cache_block_table = {{ call.block_table | cppexpr }};
+    auto *const cache_slots = {{ call.slots | cppexpr }};
+    auto *const cache_kv = {{ call.kv_cache | cppexpr }};
+    const ftt::dim_t cache_position = static_cast<ftt::dim_t>(cache_sequence_lengths[0]);
+{% if call.head_dim % 64 == 0 and call.local_capacity == call.num_tokens * call.num_kv_heads * call.head_dim %}
+    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(cache_slots)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(cache_kv)>>, _Float16>) {
+        constexpr ftt::dim_t ftt_dim = {{ call.head_dim }}LL;
+        constexpr ftt::dim_t ftt_kv_heads = {{ call.num_kv_heads }}LL;
+        constexpr ftt::dim_t ftt_rows = {{ call.num_tokens * call.num_kv_heads }}LL;
+        static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+        if (!ftt_dense) {
+            bool ok = true;
+            for (ftt::dim_t cache_offsets = 0; ok && cache_offsets < {{ call.local_capacity }}LL; ++cache_offsets) {
+                const ftt::dim_t row = cache_offsets / ftt_dim;
+                const ftt::dim_t tok = row / ftt_kv_heads;
+                const ftt::dim_t hd = row % ftt_kv_heads;
+                const ftt::dim_t d = cache_offsets % ftt_dim;
+                ok = ({{ call.active | cppexpr }}) && ({{ call.writer_active | cppexpr }})
+                    && ({{ call.logical_token | cppexpr }}) == tok
+                    && ({{ call.logical_head | cppexpr }}) == hd
+                    && ({{ call.logical_dimension | cppexpr }}) == d
+                    && ({{ call.slots_offset | cppexpr }}) == cache_offsets;
+            }
+            ftt_dense = ok ? 1 : -1;
+        }
+        if (ftt_dense > 0) {
+            const float *const src_base = reinterpret_cast<const float *>(cache_slots);
+            const ftt::dim_t layer_id = ({{ call.layer_id | cppexpr }});
+            const ftt::dim_t cache_index = ({{ call.cache_index | cppexpr }});
+            auto run_rows = [&](ftt::dim_t r_begin, ftt::dim_t r_end) {
+                const uint64_t row_fcfg = (uint64_t(ftt_dim * 4) << 32) | (uint64_t(ftt_dim * 4) << 16) | 1u;
+                for (ftt::dim_t k = 0; k < 4 && r_begin + k < r_end; ++k)
+                    Q6_l2fetch_AP(const_cast<float *>(src_base + (r_begin + k) * ftt_dim), row_fcfg);
+                for (ftt::dim_t row = r_begin; row < r_end; ++row) {
+                    if (row + 4 < r_end)
+                        Q6_l2fetch_AP(const_cast<float *>(src_base + (row + 4) * ftt_dim), row_fcfg);
+                    const ftt::dim_t tok = row / ftt_kv_heads;
+                    const ftt::dim_t hd = row % ftt_kv_heads;
+                    const ftt::dim_t token_pos = cache_position + tok;
+                    const ftt::dim_t logical_block = token_pos / {{ call.block_size }}LL;
+                    const ftt::dim_t block_offset = token_pos % {{ call.block_size }}LL;
+                    const ftt::dim_t physical_block = static_cast<ftt::dim_t>(cache_block_table[logical_block]);
+                    const ftt::dim_t dst_off =
+                        (((((physical_block * {{ call.num_layers }}LL + layer_id)
+                             * 2LL + cache_index) * {{ call.block_size }}LL
+                            + block_offset) * ftt_kv_heads + hd)
+                          * ftt_dim);
+                    ftt::hexagon::hvx_store_f16(src_base + row * ftt_dim, cache_kv + dst_off, ftt_dim);
+{% if call.shared_kv %}
+                    ftt::hexagon::hvx_store_f16(
+                        src_base + row * ftt_dim,
+                        cache_kv + dst_off + {{ call.block_size * call.num_kv_heads * call.head_dim }}LL,
+                        ftt_dim);
+{% endif %}
+                }
+            };
+            if constexpr (ftt_rows >= 32) {
+                ftt::hexagon::parallel_for(ftt_rows, [&](ftt::dim_t a, ftt::dim_t b) { run_rows(a, b); });
+            } else {
+                run_rows(0, ftt_rows);
+            }
+            if (({{ call.metadata_writer_active | cppexpr }}) && ftt_thread == 0) {
+                auto *const cache_slot_mapping = {{ call.slot_mapping | cppexpr }};
+                auto *const cache_query_start = {{ call.query_start_loc | cppexpr }};
+                cache_slot_mapping[0] = ftt::store_index(cache_slot_mapping, cache_position);
+                cache_query_start[0] = ftt::store_index(cache_query_start, 0);
+                cache_query_start[1] = ftt::store_index(cache_query_start, {{ call.num_tokens }});
+            }
+            return;
+        }
+    }
+{% endif %}
+    auto run_generic = [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+        for (ftt::dim_t cache_offsets = ftt_begin; cache_offsets < ftt_end; ++cache_offsets) {
+            if (!(({{ call.active | cppexpr }}) && ({{ call.writer_active | cppexpr }}))) continue;
+            const ftt::dim_t cache_token_position = cache_position + ({{ call.logical_token | cppexpr }});
+            const ftt::dim_t cache_logical_block = cache_token_position / {{ call.block_size }}LL;
+            const ftt::dim_t cache_block_offset = cache_token_position % {{ call.block_size }}LL;
+            const ftt::dim_t cache_physical_block = static_cast<ftt::dim_t>(cache_block_table[cache_logical_block]);
+            const ftt::dim_t cache_head = {{ call.logical_head | cppexpr }};
+            const ftt::dim_t cache_dimension = {{ call.logical_dimension | cppexpr }};
+            const ftt::dim_t cache_destination =
+                (((((cache_physical_block * {{ call.num_layers }}LL + ({{ call.layer_id | cppexpr }}))
+                     * 2LL + ({{ call.cache_index | cppexpr }})) * {{ call.block_size }}LL
+                    + cache_block_offset) * {{ call.num_kv_heads }}LL + cache_head)
+                  * {{ call.head_dim }}LL + cache_dimension);
+            const float cache_value = ftt::to_float(cache_slots[{{ call.slots_offset | cppexpr }}]);
+            cache_kv[cache_destination] = ftt::store_as(cache_kv, cache_value);
+{% if call.shared_kv %}
+            cache_kv[cache_destination + {{ call.block_size * call.num_kv_heads * call.head_dim }}LL] =
+                ftt::store_as(cache_kv, cache_value);
+{% endif %}
+        }
+    };
+{% if call.local_capacity >= 4096 %}
+    ftt::hexagon::parallel_for({{ call.local_capacity }}LL, [&](ftt::dim_t a, ftt::dim_t b) { run_generic(a, b); });
+{% else %}
+    run_generic(0, {{ call.local_capacity }}LL);
+{% endif %}
+    if (({{ call.metadata_writer_active | cppexpr }}) && ftt_thread == 0) {
+        auto *const cache_slot_mapping = {{ call.slot_mapping | cppexpr }};
+        auto *const cache_query_start = {{ call.query_start_loc | cppexpr }};
+        cache_slot_mapping[0] = ftt::store_index(cache_slot_mapping, cache_position);
+        cache_query_start[0] = ftt::store_index(cache_query_start, 0);
+        cache_query_start[1] = ftt::store_index(cache_query_start, {{ call.num_tokens }});
+    }
+}
+
+static FTT_DEVICE void {{ call.symbol }}__advance({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    if (({{ call.metadata_writer_active | cppexpr }}) && ftt_thread == 0) {
+        auto *const cache_sequence_lengths = {{ call.sequence_lengths | cppexpr }};
+        const ftt::dim_t cache_position = static_cast<ftt::dim_t>(cache_sequence_lengths[0]);
+        cache_sequence_lengths[0] = ftt::store_index(
+            cache_sequence_lengths, cache_position + ftt::hexagon::valid_rows({{ call.num_tokens }}LL));
+    }
+}
+
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{% if distributed_entry and platform | default("") != "nvidia" %}
+    unsigned int *const ftt_grid_barrier = _ftt_grid_barrier_counters;
+{% endif %}
+{{ entry.mesh_coordinates() }}
+{{ entry.barrier_group_slots() }}
+    {{ call.symbol }}__write({{ call.arguments | join(", ") }}{% if platform | default("") == "nvidia" and distributed_entry %}{{ ", " if call.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}, ftt_program_trace{% endif %});
+    if ({{ call.advance_sequence | cppexpr }}) {
+{{ entry.stage_barrier() | indent(8, true) }}
+        {{ call.symbol }}__advance({{ call.arguments | join(", ") }}{% if platform | default("") == "nvidia" and distributed_entry %}{{ ", " if call.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}, ftt_program_trace{% endif %});
+    }
+}
+{% endif %}
+{% endfor %}
