@@ -1038,7 +1038,8 @@ class _nn:
         up_weight: Node,
         down_weight: Node,
         shared: Node,
-        shared_gate_weight: Node,
+        shared_gate_weight: Node | None = None,
+        router_bias: Node | None = None,
         *,
         top_k: int,
         intermediate_size: int,
@@ -1047,16 +1048,23 @@ class _nn:
         down_encoding: str,
         activation_quantization: str | None = None,
         normalize: bool = True,
+        scoring: str = "softmax",
+        scaling: float = 1.0,
         name: str | None = None,
         metadata: Metadata = None,
     ) -> Node:
         """Top-k routed SwiGLU experts over native GGUF expert stacks (FP32 result)."""
 
+        if shared_gate_weight is None:
+            shared_gate_weight = _builtin.none()
+        if router_bias is None:
+            router_bias = _builtin.none()
         return RoutedExperts.construct(value, router_weight, gate_weight, up_weight, down_weight, shared,
-                                       shared_gate_weight, top_k=top_k,
+                                       shared_gate_weight, router_bias, top_k=top_k,
                                        intermediate_size=intermediate_size, gate_encoding=gate_encoding,
                                        up_encoding=up_encoding, down_encoding=down_encoding,
                                        activation_quantization=activation_quantization, normalize=normalize,
+                                       scoring=scoring, scaling=scaling,
                                        name=name, metadata=metadata)
 
     @staticmethod

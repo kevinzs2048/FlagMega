@@ -61,11 +61,22 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
     rope_theta: float
     layer_types: tuple[str, ...]
     gated_attention: bool = True
-    # Mixture of experts (qwen35moe; 0 experts: the dense MLP).
+    separate_attention_gate: bool = False
+    qk_norm: bool = True
+    # Mixture of experts (qwen35moe / minicpm5_moe; 0 experts: the dense MLP).
+    leading_dense_block_count: int = 0
     num_experts: int = 0
     num_experts_per_tok: int = 0
     moe_intermediate_size: int = 0
     shared_expert_intermediate_size: int = 0
+    shared_expert_gated: bool = True
+    router_scoring: str = 'softmax'
+    router_bias: bool = False
+    norm_topk_prob: bool = True
+    routed_scaling_factor: float = 1.0
+
+    def is_moe_layer(self, layer: int) -> bool:
+        return self.num_experts > 0 and layer >= self.leading_dense_block_count
 
     @property
     def query_size(self):
@@ -83,12 +94,14 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
         kv_heads = _positive_int(text, 'num_key_value_heads')
         dim = _positive_int(text, 'head_dim')
         rope = text.get('rope_parameters', {})
-        is_qwen3 = str(source.get('model_type', '')) == 'qwen3'
-        default_rotary = 1.0 if is_qwen3 else 0.25
+        model_type = str(source.get('model_type', ''))
+        is_qwen3 = model_type == 'qwen3'
+        is_minicpm5 = model_type == 'minicpm5_moe'
+        default_rotary = 1.0 if (is_qwen3 or is_minicpm5) else 0.25
         fraction = float(rope.get('partial_rotary_factor', text.get('partial_rotary_factor', default_rotary)))
         theta = float(rope.get('rope_theta', text.get('rope_theta', 10000000.0)))
         rotary = dim * fraction
-        kinds = tuple(text.get('layer_types') or (('full_attention',) * base.num_hidden_layers if is_qwen3 else ()))
+        kinds = tuple(text.get('layer_types') or (('full_attention',) * base.num_hidden_layers if (is_qwen3 or is_minicpm5) else ()))
         if len(kinds) != base.num_hidden_layers or any(k not in ('linear_attention', 'full_attention') for k in kinds):
             raise ImporterError('Dense Qwen3.5 layer_types must describe every decoder layer.')
         if heads % kv_heads or not 0 < rotary <= dim or not rotary.is_integer() or int(rotary) % 2:
@@ -100,23 +113,35 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
         experts = int(text.get('num_experts', 0) or 0)
         moe = {}
         if experts:
-            moe = {'num_experts': experts, 'num_experts_per_tok': _positive_int(text, 'num_experts_per_tok'),
-                   'moe_intermediate_size': _positive_int(text, 'moe_intermediate_size'),
-                   'shared_expert_intermediate_size': _positive_int(text, 'shared_expert_intermediate_size')}
+            moe = {
+                'leading_dense_block_count': int(text.get('leading_dense_block_count', 0) or 0),
+                'num_experts': experts,
+                'num_experts_per_tok': _positive_int(text, 'num_experts_per_tok'),
+                'moe_intermediate_size': _positive_int(text, 'moe_intermediate_size'),
+                'shared_expert_intermediate_size': _positive_int(text, 'shared_expert_intermediate_size'),
+                'shared_expert_gated': bool(text.get('shared_expert_gated', not is_minicpm5)),
+                'router_scoring': str(text.get('router_scoring', 'sigmoid' if is_minicpm5 else 'softmax')),
+                'router_bias': bool(text.get('router_bias', is_minicpm5)),
+                'norm_topk_prob': bool(text.get('norm_topk_prob', True)),
+                'routed_scaling_factor': float(text.get('routed_scaling_factor', 1.0)),
+            }
             if moe['num_experts_per_tok'] > experts:
-                raise ImporterError('Qwen3.5 MoE num_experts_per_tok exceeds num_experts.')
+                raise ImporterError('MoE num_experts_per_tok exceeds num_experts.')
         gated_default = False if is_qwen3 else True
         return cls(**vars(base), num_attention_heads=heads, num_key_value_heads=kv_heads, head_dim=dim,
                    rotary_dim=int(rotary), rope_theta=theta, layer_types=kinds,
-                   gated_attention=bool(text.get('gated_attention', gated_default)), **moe)
+                   gated_attention=bool(text.get('gated_attention', gated_default)),
+                   separate_attention_gate=bool(text.get('separate_attention_gate', is_minicpm5)),
+                   qk_norm=bool(text.get('qk_norm', not is_minicpm5)), **moe)
 
-    def weight_shapes(self, kind):
+    def weight_shapes(self, kind, *, is_moe=None):
         h, i = self.hidden_size, self.intermediate_size
+        use_moe = (self.num_experts > 0) if is_moe is None else bool(is_moe)
         result = {
             'input_layernorm.weight': (h, ), 'post_attention_layernorm.weight': (h, ), 'mlp.gate_proj.weight': (i, h),
             'mlp.up_proj.weight': (i, h), 'mlp.down_proj.weight': (h, i)
         }
-        if self.num_experts:
+        if use_moe:
             e, f, fs = self.num_experts, self.moe_intermediate_size, self.shared_expert_intermediate_size
             for key in ('mlp.gate_proj.weight', 'mlp.up_proj.weight', 'mlp.down_proj.weight'):
                 del result[key]
@@ -124,8 +149,11 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
                 'mlp.gate.weight': (e, h), 'mlp.experts.gate_proj': (e, f, h), 'mlp.experts.up_proj': (e, f, h),
                 'mlp.experts.down_proj': (e, h, f), 'mlp.shared_expert.gate_proj.weight': (fs, h),
                 'mlp.shared_expert.up_proj.weight': (fs, h), 'mlp.shared_expert.down_proj.weight': (h, fs),
-                'mlp.shared_expert_gate.weight': (h, )
             })
+            if self.shared_expert_gated:
+                result['mlp.shared_expert_gate.weight'] = (h, )
+            if self.router_bias:
+                result['mlp.gate.e_score_correction_bias'] = (e, )
         if kind == 'linear_attention':
             result.update({
                 'linear_attn.in_proj_qkv.weight': (self.conv_dim, h), 'linear_attn.in_proj_z.weight':
@@ -136,12 +164,22 @@ class Qwen35DenseConfig(Qwen35LayerConfig):
                 'linear_attn.norm.weight': (self.value_head_dim, ), 'linear_attn.out_proj.weight': (h, self.value_dim)
             })
         else:
-            q_out = (2 * self.query_size) if self.gated_attention else self.query_size
+            if self.gated_attention and self.separate_attention_gate:
+                result.update({
+                    'self_attn.q_proj.weight': (self.query_size, h),
+                    'self_attn.gate_proj.weight': (self.query_size, h),
+                })
+            else:
+                q_out = (2 * self.query_size) if self.gated_attention else self.query_size
+                result['self_attn.q_proj.weight'] = (q_out, h)
             result.update({
-                'self_attn.q_proj.weight': (q_out, h), 'self_attn.k_proj.weight': (self.kv_size, h),
-                'self_attn.v_proj.weight': (self.kv_size, h), 'self_attn.q_norm.weight': (self.head_dim, ),
-                'self_attn.k_norm.weight': (self.head_dim, ), 'self_attn.o_proj.weight': (h, self.query_size)
+                'self_attn.k_proj.weight': (self.kv_size, h),
+                'self_attn.v_proj.weight': (self.kv_size, h),
+                'self_attn.o_proj.weight': (h, self.query_size),
             })
+            if self.qk_norm:
+                result['self_attn.q_norm.weight'] = (self.head_dim, )
+                result['self_attn.k_norm.weight'] = (self.head_dim, )
         return result
 
 
@@ -229,7 +267,7 @@ class Qwen35DenseImporter:
         tokens, leading = self.num_tokens, self.token_leading
         quantization = {} if numerics.activation_quantization is None else {
             'activation_quantization': numerics.activation_quantization}
-        add_one_norm = self.checkpoint.config.get('model_type') != 'qwen3'
+        add_one_norm = self.checkpoint.config.get('model_type') not in ('qwen3', 'minicpm5_moe')
         normalize = lambda value, weight, name: rms_norm(
             value, weight, c.epsilon, name=name, output_dtype=numerics.normalized, add_one=add_one_norm)
 
@@ -285,7 +323,10 @@ class Qwen35DenseImporter:
                                              + key)
                 # Qwen stores [query, gate] rows interleaved per head. Split the
                 # projected activations, leaving the original packed weights intact.
-                if c.gated_attention:
+                if c.gated_attention and c.separate_attention_gate:
+                    query = F.tensors.reshape(p('q'), (leading, c.num_attention_heads, c.head_dim))
+                    gate = F.tensors.reshape(p('gate'), (leading, c.num_attention_heads, c.head_dim))
+                elif c.gated_attention:
                     qg = F.tensors.reshape(p('q'), (leading, c.num_attention_heads, 2, c.head_dim))
                     query, gate = (F.tensors.reshape(F.tensors.slice(qg, starts=(i, ), ends=(i + 1, ), axes=(2, )),
                                                      (leading, c.num_attention_heads, c.head_dim)) for i in (0, 1))
@@ -294,8 +335,9 @@ class Qwen35DenseImporter:
                     gate = None
                 key, val = (F.tensors.reshape(p(part), (leading, c.num_key_value_heads, c.head_dim))
                             for part in ('k', 'v'))
-                query = normalize(query, weights['self_attn.q_norm.weight'], name + '_q_norm')
-                key = normalize(key, weights['self_attn.k_norm.weight'], name + '_k_norm')
+                if c.qk_norm:
+                    query = normalize(query, weights['self_attn.q_norm.weight'], name + '_q_norm')
+                    key = normalize(key, weights['self_attn.k_norm.weight'], name + '_k_norm')
                 query, key = (F.nn.rope(x, cosine, sine, rotary_dim=c.rotary_dim, name=name + '_' + part + '_rope')
                               for part, x in (('q', query), ('k', key)))
                 packed_q, packed_k, packed_v = (F.tensors.pack(x, 8, axis=-1) for x in (query, key, val))
@@ -318,7 +360,7 @@ class Qwen35DenseImporter:
                                       'self_attn.o_proj.weight', name=name + '_attention_output')
                 return output, state
 
-            def decoder(self, kind, infos, state_type, rotary_type, index):
+            def decoder(self, kind, infos, state_type, rotary_type, index, *, is_moe=False):
                 name = 'decode_' + ('linear' if kind == 'linear_attention' else 'attention') + '_' + str(index)
                 params = []
 
@@ -345,7 +387,7 @@ class Qwen35DenseImporter:
                                       name=name + '_attention_residual')
                 normalized = normalize(residual, weights['post_attention_layernorm.weight'], name + '_post_norm')
                 gate_key, up_key = 'mlp.gate_proj.weight', 'mlp.up_proj.weight'
-                if c.num_experts:
+                if is_moe:
                     gate_key, up_key = 'mlp.shared_expert.gate_proj.weight', 'mlp.shared_expert.up_proj.weight'
                     scale = F.builtin.splat_const(tensor_type(
                         'float32', ((c.shared_expert_intermediate_size + 127) // 128, (c.hidden_size + 127) // 128)), 1.0)
@@ -359,12 +401,18 @@ class Qwen35DenseImporter:
                     mlp = F.nn.routed_experts(
                         normalized, weights['mlp.gate.weight'], weights['mlp.experts.gate_proj'],
                         weights['mlp.experts.up_proj'], weights['mlp.experts.down_proj'], shared,
-                        weights['mlp.shared_expert_gate.weight'], top_k=c.num_experts_per_tok,
+                        weights['mlp.shared_expert_gate.weight'] if c.shared_expert_gated else None,
+                        weights['mlp.gate.e_score_correction_bias'] if c.router_bias else None,
+                        top_k=c.num_experts_per_tok,
                         intermediate_size=c.moe_intermediate_size,
                         gate_encoding=infos['mlp.experts.gate_proj'].quant_type,
                         up_encoding=infos['mlp.experts.up_proj'].quant_type,
                         down_encoding=infos['mlp.experts.down_proj'].quant_type,
-                        activation_quantization=numerics.moe_quantization, name=name + "_routed_experts")
+                        activation_quantization=numerics.moe_quantization,
+                        normalize=c.norm_topk_prob,
+                        scoring=c.router_scoring,
+                        scaling=c.routed_scaling_factor,
+                        name=name + "_routed_experts")
                 elif infos[gate_key].quant_type is not None and infos[up_key].quant_type is not None:
                     scale = F.builtin.splat_const(
                         tensor_type('float32', ((c.intermediate_size + 127) // 128, (c.hidden_size + 127) // 128)), 1.0)
@@ -377,7 +425,7 @@ class Qwen35DenseImporter:
                     gate = self.project(normalized, weights, infos, gate_key, name=name + '_mlp_gate')
                     up = self.project(normalized, weights, infos, up_key, name=name + '_mlp_up')
                     mlp = F.math.mul(F.math.mul(gate, F.math.sigmoid(gate)), up)
-                if not c.num_experts:
+                if not is_moe:
                     mlp = self.project(mlp, weights, infos, 'mlp.down_proj.weight', name=name + '_mlp_down')
                 output = F.math.add(residual, cast(mlp, numerics.hidden, name + '_mlp_hidden'), name=name + '_output')
                 self.function(name, params, (output, updated),
@@ -438,14 +486,15 @@ class Qwen35DenseImporter:
                 indices, decoders = Counter(), {}
                 for layer in importer.layers:
                     kind = c.layer_types[layer]
-                    shapes = c.weight_shapes(kind)
+                    is_moe = c.is_moe_layer(layer)
+                    shapes = c.weight_shapes(kind, is_moe=is_moe)
                     prefix = f'{importer.model_prefix}layers.{layer}.'
                     infos = {key: importer.info(prefix + key, shape) for key, shape in shapes.items()}
-                    signature = (kind,
+                    signature = (kind, is_moe,
                                  tuple((key, str(info.storage_type), info.quant_type) for key, info in infos.items()))
                     state = gdn if kind == 'linear_attention' else paged
                     if signature not in decoders:
-                        decoders[signature] = self.decoder(kind, infos, state.type, cosine.type, len(decoders))
+                        decoders[signature] = self.decoder(kind, infos, state.type, cosine.type, len(decoders), is_moe=is_moe)
                     name, keys = decoders[signature]
                     local_layer = indices[kind]
                     indices[kind] += 1

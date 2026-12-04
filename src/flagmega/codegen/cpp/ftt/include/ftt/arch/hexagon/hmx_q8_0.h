@@ -530,6 +530,18 @@ inline void hmx_consume(hmx_pipeline &pipe) {
     const int64_t steps = c.panels * c.row_tiles;
     int64_t pending = -1;  // the step whose accumulator copy waits for conversion
     int64_t help_cursor = 0;  // hmx_help: the next published tile to look at
+    auto convert = [&](int64_t step) {  // publish: the copy is complete once this thread can read it
+        FTT_ROWS_TICK(_out_t);
+        const unsigned slot = unsigned(step % pipe.ring_slots);
+        const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(c.vtcm + pipe.ring_offset + slot * hmx_tile_bytes);
+        (void)probe;
+        const int64_t panel = step / c.row_tiles, rt = step % c.row_tiles;
+        if (rt + 1 == c.row_tiles)  // HMX has now finished reading this weight slot
+            __atomic_store_n(&pipe.consumed[unsigned(panel % pool_workers)], unsigned(panel / pool_workers) + 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&pipe.ring_step[slot], unsigned(step + 1), __ATOMIC_RELEASE);
+        __atomic_store_n(&pipe.published, unsigned(step + 1), __ATOMIC_RELEASE);
+        FTT_ROWS_ADD(6, _out_t);
+    };
     auto issue = [&](int64_t step) {
         const int64_t panel = step / c.row_tiles, rt = step % c.row_tiles;
         const unsigned worker = unsigned(panel % pool_workers), index = unsigned(panel / pool_workers);
@@ -537,8 +549,10 @@ inline void hmx_consume(hmx_pipeline &pipe) {
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
             const unsigned long long _wait_t = HAP_perf_get_qtimer_count();
 #endif
-            while (__atomic_load_n(&pipe.produced[worker], __ATOMIC_ACQUIRE) < index + 1)
+            while (__atomic_load_n(&pipe.produced[worker], __ATOMIC_ACQUIRE) < index + 1) {
+                if (pending >= 0) { convert(pending); pending = -1; }
                 if (!hmx_help(pipe, help_cursor)) __asm__ __volatile__("pause(#16)" ::: "memory");
+            }
 #if defined(FTT_HEXAGON_ROWS_PROFILE)
             g_rows_profile[3][0] += HAP_perf_get_qtimer_count() - _wait_t;
             g_rows_profile[3][1] += 1;
@@ -553,7 +567,6 @@ inline void hmx_consume(hmx_pipeline &pipe) {
         }
     };
     auto read = [&](int64_t step) {
-        const int64_t panel = step / c.row_tiles, rt = step % c.row_tiles;
         const unsigned slot = unsigned(step % pipe.ring_slots);
         for (;;) {
             const unsigned v = __atomic_load_n(&pipe.ring_step[slot], __ATOMIC_ACQUIRE);
@@ -567,17 +580,6 @@ inline void hmx_consume(hmx_pipeline &pipe) {
             if (!hmx_help(pipe, help_cursor)) __asm__ __volatile__("pause(#16)" ::: "memory");
         }
         if (hexkl_micro_hmx_acc_read_f16(c.vtcm, 0, pipe.ring_offset + slot * hmx_tile_bytes)) __builtin_trap();
-        if (rt + 1 == c.row_tiles)  // every HMX read of this slot is done
-            __atomic_store_n(&pipe.consumed[unsigned(panel % pool_workers)], unsigned(panel / pool_workers) + 1, __ATOMIC_RELEASE);
-    };
-    auto convert = [&](int64_t step) {  // publish: the copy is complete once this thread can read it
-        FTT_ROWS_TICK(_out_t);
-        const unsigned slot = unsigned(step % pipe.ring_slots);
-        const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(c.vtcm + pipe.ring_offset + slot * hmx_tile_bytes);
-        (void)probe;
-        __atomic_store_n(&pipe.ring_step[slot], unsigned(step + 1), __ATOMIC_RELEASE);
-        __atomic_store_n(&pipe.published, unsigned(step + 1), __ATOMIC_RELEASE);
-        FTT_ROWS_ADD(6, _out_t);
     };
     for (int64_t step = 0; step < steps; ++step) {
         issue(step);
@@ -1029,10 +1031,16 @@ inline void hmx2_consume(hmx2_call &h) {
     const uint64_t chunk_bytes = uint64_t(h.chunk) * hmx_tile_bytes;
     uint32_t weights[hmx2_max_row_tiles > 16 ? hmx2_max_row_tiles : 16];
     int64_t pending = -1;  // the ring tile read last, published after the next products are issued
+    int64_t pending_rel_g0 = 0, pending_rel_g1 = 0;  // weight chunks released once pending's probe completes
     auto publish = [&](int64_t t) {
         const unsigned slot = unsigned(t % h.ring_tiles);
         const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(c.vtcm + h.ring_offset + slot * hmx_tile_bytes);
         (void)probe;
+        if (pending_rel_g0 < pending_rel_g1) {
+            for (int64_t k = pending_rel_g0; k < pending_rel_g1; ++k)
+                __atomic_store_n(&h.producers[k % hmx2_producers].consumed, unsigned(k / hmx2_producers) + 1, __ATOMIC_RELEASE);
+            pending_rel_g0 = pending_rel_g1 = 0;
+        }
         __atomic_store_n(&h.busy[slot], 1, __ATOMIC_RELAXED);
         __atomic_store_n(&h.ready, unsigned(t + 1), __ATOMIC_RELEASE);
     };
@@ -1048,8 +1056,8 @@ inline void hmx2_consume(hmx2_call &h) {
                     const unsigned long long _wait_t = HAP_perf_get_qtimer_count();
 #endif
                     while (__atomic_load_n(&h.producers[w].produced, __ATOMIC_ACQUIRE) <= index) {
+                        if (pending >= 0) { publish(pending); pending = -1; }
                         if (!c.base_b) {
-                            if (pending >= 0) { publish(pending); pending = -1; }
                             if (!hmx2_help(h, 0)) hmx2_spin();
                         } else {
                             hmx2_spin();
@@ -1076,9 +1084,10 @@ inline void hmx2_consume(hmx2_call &h) {
                 }
             }
             if (hexkl_micro_hmx_acc_read_f16(c.vtcm, 0, h.ring_offset + slot * hmx_tile_bytes)) __builtin_trap();
-            if (rt + 1 == c.row_tiles)  // every HMX read of this panel's buffers is done
-                for (int64_t k = g - h.chunks; k < g; ++k)
-                    __atomic_store_n(&h.producers[k % hmx2_producers].consumed, unsigned(k / hmx2_producers) + 1, __ATOMIC_RELEASE);
+            if (rt + 1 == c.row_tiles) {  // release after pending tile's HVX probe guarantees HMX finished reading weights
+                pending_rel_g0 = g - h.chunks;
+                pending_rel_g1 = g;
+            }
             pending = t;
         }
     }

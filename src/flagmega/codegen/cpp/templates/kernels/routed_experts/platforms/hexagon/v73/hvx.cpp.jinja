@@ -16,12 +16,24 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_up = {{ call.pointers.up_weight | cppexpr }};
     auto *const ftt_down = {{ call.pointers.down_weight | cppexpr }};
     auto *const ftt_shared = {{ call.pointers.shared | cppexpr }};
+{% if call.has_shared_gate %}
     auto *const ftt_shared_gate = {{ call.pointers.shared_gate_weight | cppexpr }};
+    static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_shared_gate)>>, float>,
+                  "routed_experts: FP32 shared gate");
+{% else %}
+    const float *const ftt_shared_gate = nullptr;
+{% endif %}
+{% if call.has_router_bias %}
+    auto *const ftt_router_bias = {{ call.pointers.router_bias | cppexpr }};
+    static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_router_bias)>>, float>,
+                  "routed_experts: FP32 router bias");
+{% else %}
+    const float *const ftt_router_bias = nullptr;
+{% endif %}
     auto *const ftt_result = {{ call.result | cppexpr }};
     static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_router)>>, float>
-                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_shared_gate)>>, float>
                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>,
-                  "routed_experts: FP32 router, shared gate and result");
+                  "routed_experts: FP32 router and result");
 {% if call.tokens > 1 %}
     // Several rows (prefill): routed together, each selected expert's panels streamed once per call.
     if (ftt::hexagon::moe_rows_reserve({{ call.tokens }}LL, {{ call.hidden }}LL, {{ call.intermediate }}LL,
@@ -79,7 +91,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             {{ call.tokens }}LL, reinterpret_cast<const float *>(ftt_router), reinterpret_cast<const unsigned char *>(ftt_gate),
             reinterpret_cast<const unsigned char *>(ftt_up), reinterpret_cast<const unsigned char *>(ftt_down),
             reinterpret_cast<const float *>(ftt_shared_gate), ftt_out_rows, {{ call.hidden }}LL, {{ call.experts }}LL,
-            {{ call.intermediate }}LL, {{ call.top_k }}, {{ "true" if call.normalize else "false" }});
+            {{ call.intermediate }}LL, {{ call.top_k }}, {{ "true" if call.normalize else "false" }},
+            {{ "true" if call.scoring == "sigmoid" else "false" }},
+            reinterpret_cast<const float *>(ftt_router_bias), {{ "%.9g" | format(call.scaling) }}f);
         return;
     }
 {% endif %}
@@ -107,7 +121,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             reinterpret_cast<const unsigned char *>(ftt_up), reinterpret_cast<const unsigned char *>(ftt_down), ftt_s_ptr,
             reinterpret_cast<const float *>(ftt_shared_gate), ftt_result + ({{ call.result_row | cppexpr }}),
             {{ call.hidden }}LL, {{ call.experts }}LL, {{ call.intermediate }}LL, {{ call.top_k }},
-            {{ "true" if call.normalize else "false" }});
+            {{ "true" if call.normalize else "false" }},
+            {{ "true" if call.scoring == "sigmoid" else "false" }},
+            reinterpret_cast<const float *>(ftt_router_bias), {{ "%.9g" | format(call.scaling) }}f);
     }
 }
 {% endif %}

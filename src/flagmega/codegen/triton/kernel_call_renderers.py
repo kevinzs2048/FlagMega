@@ -7803,8 +7803,12 @@ def _dsa_paged_attention_call(raw) -> dict[str, object]:
 
 def _routed_experts_call(raw) -> dict[str, object]:
     """Pointers, row offsets and the static geometry of nn.routed_experts (dense local buffers only)."""
-    names = ("value", "router_weight", "gate_weight", "up_weight", "down_weight", "shared", "shared_gate_weight")
-    bindings = {name: _buffer(raw, "inputs", name) for name in names}
+    req_names = ("value", "router_weight", "gate_weight", "up_weight", "down_weight", "shared")
+    opt_names = ("shared_gate_weight", "router_bias")
+    bindings = {name: _buffer(raw, "inputs", name) for name in req_names}
+    for name in opt_names:
+        if _parameter(raw, "inputs", name).get("buffers"):
+            bindings[name] = _buffer(raw, "inputs", name)
     result = _buffer(raw, "outputs", "result")
     for name, binding in (*bindings.items(), ("result", result)):
         abi = binding["abi"]
@@ -7817,6 +7821,8 @@ def _routed_experts_call(raw) -> dict[str, object]:
     attrs = raw["semantic_attrs"]
     return {
         "pointers": {name: _pointer(binding) for name, binding in bindings.items()},
+        "has_shared_gate": "shared_gate_weight" in bindings,
+        "has_router_bias": "router_bias" in bindings,
         "result": _pointer(result),
         "tokens": tokens,
         "hidden": hidden,
@@ -7825,6 +7831,8 @@ def _routed_experts_call(raw) -> dict[str, object]:
         "intermediate": int(attrs["intermediate_size"]),
         "encodings": {name: attrs[name + "_encoding"] for name in ("gate", "up", "down")},
         "normalize": bool(attrs["normalize"]),
+        "scoring": str(attrs.get("scoring", "softmax")),
+        "scaling": float(attrs.get("scaling", 1.0)),
         "int8": attrs.get("activation_quantization") == "int8_block32",
         "value_row": emit_local_scalar_offset(value_abi, ("ftt_token", "0")),
         "shared_row": emit_local_scalar_offset(bindings["shared"]["abi"], ("ftt_token", "0")),

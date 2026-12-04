@@ -271,8 +271,44 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
     const int64_t kvlen = position + tokens;
     alignas(128) int32_t lanes_b[32];
     for (int i = 0; i < 32; ++i) lanes_b[i] = i;
-    const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b), vscale = hvx_f32(scale),
+    const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b),
                      minus = hvx_f32(-1e30f), floor_arg = hvx_f32(-87.0f);
+    // Per-head adaptive power-of-2 Q pre-scaling prevents FP16 HMX Q*K^T overflow on no-QK-norm models
+    // (e.g., MiniCPM5-15B deep layers where |K| reaches ~840) without degrading normal heads.
+    float head_q_pre[256];
+    float head_post_scale[256];
+    bool any_downscaled = false;
+    {
+        const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
+        parallel_for(q_heads, [&](int64_t h_begin, int64_t h_end) {
+            for (int64_t h = h_begin; h < h_end; ++h) {
+                HVX_Vector vmx = Q6_V_vzero();
+                for (int64_t t = 0; t < tokens; ++t) {
+                    const float *qp = query_at(t * q_heads + h);
+                    for (unsigned d = 0; d < DT; ++d) {
+                        const HVX_Vector v = Q6_V_vand_VV(*reinterpret_cast<const HVX_UVector *>(qp + d * 32), abs_mask);
+                        vmx = Q6_Vsf_vmax_VsfVsf(vmx, v);
+                    }
+                }
+                for (int sh = 64; sh >= 4; sh >>= 1) vmx = Q6_Vsf_vmax_VsfVsf(vmx, Q6_V_vror_VR(vmx, sh));
+                const float qm = lane0(vmx);
+                float qp = scale;
+                float ps = 1.0f;
+                while (qm * qp > 0.25f && ps < 16384.0f) {
+                    qp *= 0.5f;
+                    ps *= 2.0f;
+                }
+                if (h < 256) {
+                    head_q_pre[h] = qp;
+                    head_post_scale[h] = ps;
+                }
+            }
+        });
+        for (int64_t h = 0; h < q_heads && h < 256; ++h)
+            if (head_post_scale[h] != 1.0f) any_downscaled = true;
+    }
+    const bool use_f16_sm = SoftmaxF16 && !any_downscaled;
+    const HVX_Vector vscale = hvx_f32(1.0f);
     auto visible = [&](int64_t g_idx) {  // keys the group's last token sees, exclusive
         const int64_t tg = g_idx % groups;
         const int64_t hi = position + tg * group + group;
@@ -300,7 +336,11 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                             const unsigned R0 = r * 32 + 2 * p, R1 = R0 + 1;
                             auto row = [&](unsigned R) -> HVX_Vector {  // rows past the chunk: zero (not written back)
                                 if (t0 + (R >> hpk_shift) >= tokens) return Q6_V_vzero();
-                                return *reinterpret_cast<const HVX_UVector *>(query_at((t0 + (R >> hpk_shift)) * q_heads + (vh << hpk_shift) + (R & hpk_mask)) + d * 32);
+                                const int64_t h_idx = (vh << hpk_shift) + (R & hpk_mask);
+                                const HVX_Vector vqp = hvx_f32(h_idx < 256 ? head_q_pre[h_idx] : scale);
+                                return Q6_Vsf_vmpy_VsfVsf(
+                                    *reinterpret_cast<const HVX_UVector *>(query_at((t0 + (R >> hpk_shift)) * q_heads + h_idx) + d * 32),
+                                    vqp);
                             };
                             tile[p] = Q6_Vhf_vcvt_VsfVsf(row(R0), row(R1));
                         }
@@ -345,6 +385,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
             };
             auto s_b_range = [&](int64_t b, int64_t gi_begin, int64_t gi_end) {
                 uint8_t *kd = kslot(b);
+                uint32_t last_off = ~0u;
                 for (int64_t gi = gi_begin; gi < gi_end; ++gi) {
                     const unsigned nk = nk_b(b, g0 + gi);
                     uint8_t *G = group_at(gi);
@@ -352,13 +393,19 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                         for (unsigned j = 0; j < nk; ++j) {
                             hexkl_micro_hmx_acc_clear_f16();
                             mm(G + q_part + r * DT * TILE, kd + j * DT * TILE, DT);
-                            if (hexkl_micro_hmx_acc_read_f16(base, cfg, uint32_t(G + s_part + (r * NKT + j) * TILE - base)))
+                            last_off = uint32_t(G + s_part + (r * NKT + j) * TILE - base);
+                            if (hexkl_micro_hmx_acc_read_f16(base, cfg, last_off))
                                 __builtin_trap();
                         }
+                }
+                if (last_off != ~0u) {
+                    const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(base + last_off);
+                    (void)probe;
                 }
             };
             auto pv_b_range = [&](int64_t b, int64_t gi_begin, int64_t gi_end) {
                 uint8_t *vd = kslot(b) + NKT * DT * TILE;
+                uint32_t last_off = ~0u;
                 for (int64_t gi = gi_begin; gi < gi_end; ++gi) {
                     const unsigned nk = nk_b(b, g0 + gi);
                     if (!nk) continue;
@@ -367,9 +414,14 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                         for (unsigned n = 0; n < DT; ++n) {
                             hexkl_micro_hmx_acc_clear_f16();
                             mm(G + s_part + r * NKT * TILE, vd + n * NKT * TILE, nk);
-                            if (hexkl_micro_hmx_acc_read_f16(base, cfg, uint32_t(G + pv_part + (r * DT + n) * TILE - base)))
+                            last_off = uint32_t(G + pv_part + (r * DT + n) * TILE - base);
+                            if (hexkl_micro_hmx_acc_read_f16(base, cfg, last_off))
                                 __builtin_trap();
                         }
+                }
+                if (last_off != ~0u) {
+                    const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(base + last_off);
+                    (void)probe;
                 }
             };
             auto s_b_locked = [&](int64_t b) { s_b_range(b, 0, count); };
@@ -379,9 +431,9 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
             // row maximum in FP16, P = exp2(s - m) by the FP16 polynomial straight into the tiles; the row
             // sums and the corrections in FP32. Both rows of a pair share one key limit (rows 4 t + h).
             auto sm_b = [&](int64_t sb, int64_t begin, int64_t end) {  // online softmax of block sb
-                if constexpr (SoftmaxF16) {
+                if (use_f16_sm) {
                     const HVX_Vector scale2 = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(
-                        Q6_Vhf_vcvt_VsfVsf(hvx_f32(scale * 1.44269504088896341f), hvx_f32(scale * 1.44269504088896341f)), Q6_V_vzero()));
+                        Q6_Vhf_vcvt_VsfVsf(hvx_f32(1.44269504088896341f), hvx_f32(1.44269504088896341f)), Q6_V_vzero()));
                     const HVX_Vector minus_hf = Q6_Vh_vsplat_R(0xFBFF);  // -65504
                     alignas(128) int16_t lane_keys_b[64];
                     for (int k = 0; k < 64; ++k) lane_keys_b[k] = int16_t(k / 2);
@@ -462,12 +514,14 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                         }
                         for (unsigned par = 0; par < 2; ++par) {
                             const unsigned R = r * 32 + 2 * q + par;
+                            const int64_t h_idx = (vh_of(g0 + gi) << hpk_shift) + (R & hpk_mask);
+                            const HVX_Vector hscale = hvx_f32(h_idx < 256 ? head_post_scale[h_idx] : 1.0f);
                             int64_t lim = position + t0 + (R >> hpk_shift);  // last visible key
                             if (lim > kvlen - 1) lim = kvlen - 1;
                             HVX_Vector mx = minus;
                             for (unsigned j = 0; j < nk; ++j) {
                                 const int rel = int(lim - (sb * BC + 32 * j));  // lanes above rel are masked
-                                HVX_Vector v = Q6_Vsf_vmpy_VsfVsf(x[par][j], vscale);
+                                HVX_Vector v = Q6_Vsf_vmpy_VsfVsf(x[par][j], hscale);
                                 v = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(rel)), minus, v);
                                 x[par][j] = v;
                                 mx = Q6_Vsf_vmax_VsfVsf(mx, v);
@@ -677,12 +731,14 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                         }
                         for (unsigned par = 0; par < 2; ++par) {
                             const unsigned R = r * 32 + 2 * q + par;
+                            const int64_t h_idx = (vh_of(g0 + gi) << hpk_shift) + (R & hpk_mask);
+                            const HVX_Vector hscale = hvx_f32(h_idx < 256 ? head_post_scale[h_idx] : 1.0f);
                             int64_t lim = position + t0 + (R >> hpk_shift);  // last visible key
                             if (lim > kvlen - 1) lim = kvlen - 1;
                             HVX_Vector mx = minus;
                             for (unsigned j = 0; j < nk; ++j) {
                                 const int rel = int(lim - (kb + 32 * j));  // lanes above rel are masked
-                                HVX_Vector v = Q6_Vsf_vmpy_VsfVsf(x[par][j], vscale);
+                                HVX_Vector v = Q6_Vsf_vmpy_VsfVsf(x[par][j], hscale);
                                 v = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(rel)), minus, v);
                                 x[par][j] = v;
                                 mx = Q6_Vsf_vmax_VsfVsf(mx, v);
@@ -757,7 +813,7 @@ inline bool attention_prefill_hmx(QueryAt query_at, MaxAt max_at, SumAt sum_at, 
                         if (t0 + (R >> hpk_shift) >= tokens) continue;
                         const int64_t state = (t0 + (R >> hpk_shift)) * q_heads + (vh << hpk_shift) + (R & hpk_mask);
                         // the FP16 form keeps the maximum in base 2: back to natural units
-                        *max_at(state) = SoftmaxF16 ? lane0(mv[R]) * 0.693147180559945f : lane0(mv[R]);
+                        *max_at(state) = use_f16_sm ? lane0(mv[R]) * 0.693147180559945f : lane0(mv[R]);
                         *sum_at(state) = lane0(lv[R]);
                         float *acc = acc_at(state);
                         for (unsigned n = 0; n < DT; ++n)

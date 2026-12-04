@@ -690,7 +690,7 @@ class GGUFCheckpoint:
         values = np.asarray(tensor.data)
         if str(tensor.tensor_type.name) == "BF16":
             values = (values.astype(np.uint32) << 16).view(np.float32)
-        if key in self._aliases and self._config["model_type"] != "qwen3":
+        if key in self._aliases and self._config["model_type"] not in ("qwen3", "minicpm5_moe"):
             # GGML stores the actual decay coefficient and RMS multiplier;
             # HF's semantic graph expects A_log and a zero-centred norm weight.
             # These tiny F32 parameters are unrelated to quantized matrices.
@@ -755,10 +755,12 @@ class GGUFCheckpoint:
         arch = str(self._metadata("general.architecture", ""))
         if arch == "qwen3":
             return self._build_qwen3_config()
+        if arch == "minicpm5_moe":
+            return self._build_minicpm5_moe_config()
         if arch == "dflash":
             return self._build_dflash_config()
         if arch not in {"qwen35", "qwen3next", "qwen35moe"}:
-            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen35moe, qwen3next or dflash.")
+            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen35moe, qwen3next, minicpm5_moe or dflash.")
         moe = arch == "qwen35moe"
         hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
         intermediate = _gguf_positive_int(
@@ -899,6 +901,72 @@ class GGUFCheckpoint:
             },
         }
 
+    def _build_minicpm5_moe_config(self) -> dict[str, Any]:
+        arch = "minicpm5_moe"
+
+        def positive(name, default=None):
+            return _gguf_positive_int(self._metadata(f"{arch}.{name}", default), name)
+
+        hidden = positive("embedding_length")
+        heads = positive("attention.head_count")
+        kv_heads = positive("attention.head_count_kv", heads)
+        head_dim = positive("attention.key_length", hidden // heads)
+        if heads % kv_heads:
+            raise ImporterError("GGUF MiniCPM5 MoE attention heads must be divisible by KV heads.")
+        if positive("attention.value_length", head_dim) != head_dim:
+            raise ImporterError("GGUF MiniCPM5 MoE key and value head dimensions must match.")
+        embedding = self._raw.get("token_embd.weight")
+        if embedding is None or len(embedding.shape) != 2 or int(embedding.shape[0]) != hidden:
+            raise ImporterError("GGUF MiniCPM5 MoE token embedding must be a matrix with embedding_length columns.")
+        layers = positive("block_count")
+        dense_lead = int(self._metadata(f"{arch}.leading_dense_block_count", 0) or 0)
+        moe_inter = positive("expert_feed_forward_length")
+        shared_count = int(self._metadata(f"{arch}.expert_shared_count", 0) or 0)
+        shared_inter = moe_inter * shared_count if shared_count > 0 else 0
+        gating_func = int(self._metadata(f"{arch}.expert_gating_func", 2) or 2)
+        router_scoring = "sigmoid" if gating_func == 2 else "softmax"
+        rotary_dim = positive("rope.dimension_count", head_dim)
+        return {
+            "model_type": "minicpm5_moe",
+            "architectures": ["MiniCPM5MoEForCausalLM"],
+            "vocab_size": _gguf_positive_int(embedding.shape[1], "vocab_size"),
+            "num_hidden_layers": layers,
+            "hidden_size": hidden,
+            "intermediate_size": positive("feed_forward_length"),
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+            "partial_rotary_factor": float(rotary_dim) / float(head_dim),
+            "rms_norm_eps": float(self._metadata(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)),
+            "rope_theta": float(self._metadata(f"{arch}.rope.freq_base", 5000000.0)),
+            "max_position_embeddings": positive("context_length"),
+            "layer_types": ["full_attention"] * layers,
+            "gated_attention": True,
+            "separate_attention_gate": True,
+            "qk_norm": False,
+            "leading_dense_block_count": dense_lead,
+            "num_experts": positive("expert_count"),
+            "num_experts_per_tok": positive("expert_used_count"),
+            "moe_intermediate_size": moe_inter,
+            "shared_expert_intermediate_size": shared_inter,
+            "shared_expert_gated": False,
+            "router_scoring": router_scoring,
+            "router_bias": "blk." + str(dense_lead) + ".exp_probs_b.bias" in self._raw,
+            "norm_topk_prob": bool(self._metadata(f"{arch}.expert_weights_norm", True)),
+            "routed_scaling_factor": float(self._metadata(f"{arch}.expert_weights_scale", 1.0)),
+            "pad_token_id": None,
+            "tie_word_embeddings": "output.weight" not in self._raw,
+            "hidden_act": "silu",
+            "attention_bias": False,
+            "mlp_bias": False,
+            "quantization_config": {"quant_method": "gguf", "activation_scheme": "native"},
+            "gguf": {
+                "path": self.path.name,
+                "architecture": arch,
+                "padding_token_id": self._metadata("tokenizer.ggml.padding_token_id"),
+            },
+        }
+
     def _build_dflash_config(self) -> dict[str, Any]:
         # DFlash borrows embeddings/head from a separately bound target model;
         # unlike Qwen, it need not contain token_embd or any recurrent tensors.
@@ -929,9 +997,10 @@ class GGUFCheckpoint:
 
     def _build_aliases(self) -> dict[str, str]:
         aliases: dict[str, str] = {}
-        if self._metadata("general.architecture") == "dflash":
+        arch = str(self._metadata("general.architecture", ""))
+        if arch == "dflash":
             return aliases  # DFlash norms are GGML multipliers, not Qwen zero-centred HF weights.
-        prefix = "model." if self._metadata("general.architecture") == "qwen3" else self._QWEN_PREFIX
+        prefix = "model." if arch in ("qwen3", "minicpm5_moe") else self._QWEN_PREFIX
         for raw in self._raw:
             if raw == "output.weight":
                 aliases["lm_head.weight"] = raw
@@ -957,7 +1026,7 @@ class GGUFCheckpoint:
             names = {
                 "attn_norm.weight": "input_layernorm.weight",
                 "attn_qkv.weight": "linear_attn.in_proj_qkv.weight",
-                "attn_gate.weight": "linear_attn.in_proj_z.weight",
+                "attn_gate.weight": "self_attn.gate_proj.weight" if arch == "minicpm5_moe" else "linear_attn.in_proj_z.weight",
                 "attn_q.weight": "self_attn.q_proj.weight",
                 "attn_k.weight": "self_attn.k_proj.weight",
                 "attn_v.weight": "self_attn.v_proj.weight",
@@ -978,6 +1047,7 @@ class GGUFCheckpoint:
                 "ffn_down.weight": "mlp.down_proj.weight",
                 # qwen35moe: router, stacked routed experts, shared expert and its gate.
                 "ffn_gate_inp.weight": "mlp.gate.weight",
+                "exp_probs_b.bias": "mlp.gate.e_score_correction_bias",
                 "ffn_gate_exps.weight": "mlp.experts.gate_proj",
                 "ffn_up_exps.weight": "mlp.experts.up_proj",
                 "ffn_down_exps.weight": "mlp.experts.down_proj",

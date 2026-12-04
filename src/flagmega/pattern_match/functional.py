@@ -1048,6 +1048,7 @@ class _nn:
         down_weight: PatternInput = None,
         shared: PatternInput = None,
         shared_gate_weight: PatternInput = None,
+        router_bias: PatternInput = None,
         *,
         target_name: str | None = None,
         call_name: str | None = None,
@@ -1055,7 +1056,7 @@ class _nn:
     ) -> CallPattern:
         return _call_pattern(
             RoutedExperts,
-            (value, router_weight, gate_weight, up_weight, down_weight, shared, shared_gate_weight),
+            (value, router_weight, gate_weight, up_weight, down_weight, shared, shared_gate_weight, router_bias),
             target_name=target_name,
             call_name=call_name,
             condition=condition,

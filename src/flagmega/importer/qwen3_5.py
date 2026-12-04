@@ -378,8 +378,8 @@ class Qwen35Layer0Importer:
     def _parse_config(config: Mapping[str, Any], *, allow_pure_attention: bool = False) -> Qwen35LayerConfig:
         model_type = str(config.get("model_type", ""))
         architectures = tuple(str(value) for value in config.get("architectures", ()))
-        allowed_types = ("qwen3_5", "qwen3_5_moe", "qwen3") if allow_pure_attention else ("qwen3_5", "qwen3_5_moe")
-        allowed_archs = ({"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration", "Qwen3ForCausalLM"}
+        allowed_types = ("qwen3_5", "qwen3_5_moe", "qwen3", "minicpm5_moe") if allow_pure_attention else ("qwen3_5", "qwen3_5_moe")
+        allowed_archs = ({"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration", "Qwen3ForCausalLM", "MiniCPM5MoEForCausalLM"}
                          if allow_pure_attention else
                          {"Qwen3_5ForConditionalGeneration", "Qwen3_5MoeForConditionalGeneration"})
         if model_type not in allowed_types and not (allowed_archs & set(architectures)):
@@ -393,7 +393,7 @@ class Qwen35Layer0Importer:
         else:
             raise ImporterError("Qwen text_config must be an object when present.")
         layer_types = text_config.get("layer_types")
-        if layer_types is None and allow_pure_attention and model_type == "qwen3":
+        if layer_types is None and allow_pure_attention and model_type in ("qwen3", "minicpm5_moe"):
             layer_types = ["full_attention"] * _positive_int(text_config, "num_hidden_layers")
         allowed_l0 = {"linear", "linear_attention", "full_attention"} if allow_pure_attention else {"linear", "linear_attention"}
         if not isinstance(layer_types, list) or not layer_types or layer_types[0] not in allowed_l0:

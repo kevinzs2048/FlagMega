@@ -64,6 +64,7 @@ template <int HeadDim, unsigned CH, class KeyRow> struct job {
     unsigned kv_heads, group;
     float scale;
     bool prescaled;
+    const float *head_scale;
     uint8_t *base, *work;
     uint32_t cfg;
     const layout<CH> *l;
@@ -268,11 +269,14 @@ template <int HeadDim, unsigned CH, class KeyRow> inline void phase_b(void *opaq
                 continue;
             }
             const unsigned h = 2 * pr + r, slot = kv * j.group + h;
+            const float hs = j.head_scale ? j.head_scale[slot] : j.scale;
+            const bool need_scale = j.head_scale ? (hs != 1.0f) : (!j.prescaled);
+            const HVX_Vector hscale = hvx_f32(hs);
             HVX_Vector x[NG], mx = lowest;
             if (valid == int64_t(CH)) {
                 for (unsigned g = 0; g < NG; ++g) {
                     HVX_Vector v = *reinterpret_cast<const HVX_Vector *>(rows + h * CH + g * 32);
-                    if (!j.prescaled) v = Q6_Vsf_vmpy_VsfVsf(v, vscale);
+                    if (need_scale) v = Q6_Vsf_vmpy_VsfVsf(v, hscale);
                     x[g] = v;
                     mx = Q6_Vsf_vmax_VsfVsf(mx, v);
                 }
@@ -305,7 +309,7 @@ template <int HeadDim, unsigned CH, class KeyRow> inline void phase_b(void *opaq
             } else {
                 for (unsigned g = 0; g < ng; ++g) {
                     HVX_Vector v = *reinterpret_cast<const HVX_Vector *>(rows + h * CH + g * 32);
-                    if (!j.prescaled) v = Q6_Vsf_vmpy_VsfVsf(v, vscale);
+                    if (need_scale) v = Q6_Vsf_vmpy_VsfVsf(v, hscale);
                     const int64_t left = valid - 32 * int64_t(g);
                     if (left < 32) v = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(Q6_V_vsplat_R(int(left)), lanes), v, lowest);
                     x[g] = v;
@@ -364,18 +368,44 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
 #endif
     // Q^T weight tiles (element (p, c, r) = query head c of the KV head, dimension 32 d + 2 p + r; columns past the
     // group zero), the P tiles' rows past the group zero, and the running state.
+    // Per-head adaptive power-of-2 Q pre-scaling prevents FP16 HMX Q*K^T overflow on no-QK-norm models
+    // (e.g., MiniCPM5-15B deep layers where |K| reaches ~840) without degrading precision of normal heads.
+    const unsigned total_q = unsigned(q_heads);
+    float q_pre_arr[256];
+    float head_post_arr[256];
+    const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
+    for (unsigned h = 0; h < total_q && h < 256; ++h) {
+        const float *q = query_row(h);
+        HVX_Vector vmx = Q6_V_vzero();
+        for (unsigned d = 0; d < HeadDim; d += 32) {
+            const HVX_Vector v = Q6_V_vand_VV(*reinterpret_cast<const HVX_UVector *>(q + d), abs_mask);
+            vmx = Q6_Vsf_vmax_VsfVsf(vmx, v);
+        }
+        for (int s = 64; s >= 4; s >>= 1) vmx = Q6_Vsf_vmax_VsfVsf(vmx, Q6_V_vror_VR(vmx, s));
+        const float q_max = attention_prefill::lane0(vmx);
+        float qp = scale;
+        float ps = 1.0f;
+        while (q_max * qp > 0.25f && ps < 16384.0f) {
+            qp *= 0.5f;
+            ps *= 2.0f;
+        }
+        q_pre_arr[h] = qp;
+        head_post_arr[h] = ps;
+    }
+    const bool prescaled = true;
+    const float eff_scale = 1.0f;
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    // v79/v81 fast path: HVX-vectorized Q^T packing via vdeal + transpose32 (keeps vscale in FP32 in phase_b
-    // so numerical semantics match upstream v73 identically with zero FP16 subnormal risk!).
-    const bool prescaled = false;
+    // v79/v81 fast path: HVX-vectorized Q^T packing via vdeal + transpose32 with per-head overflow-safe pre-scaling.
     const HVX_Vector vz = Q6_V_vzero();
     for (unsigned kv = 0; kv < kv_heads; ++kv)
         for (unsigned m = 0; m < DT / 2; ++m) {
             HVX_Vector r[32];
             for (unsigned c = 0; c < group; ++c) {
-                const float *q = query_row(kv * group + c) + 64 * m;
-                const HVX_Vector q0 = *reinterpret_cast<const HVX_UVector *>(q);
-                const HVX_Vector q1 = *reinterpret_cast<const HVX_UVector *>(q + 32);
+                const unsigned h_idx = kv * group + c;
+                const HVX_Vector vqpre = hvx_f32(h_idx < 256 ? q_pre_arr[h_idx] : scale);
+                const float *q = query_row(h_idx) + 64 * m;
+                const HVX_Vector q0 = Q6_Vsf_vmpy_VsfVsf(*reinterpret_cast<const HVX_UVector *>(q), vqpre);
+                const HVX_Vector q1 = Q6_Vsf_vmpy_VsfVsf(*reinterpret_cast<const HVX_UVector *>(q + 32), vqpre);
                 r[c] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(q0, q1));
             }
             for (unsigned c = group; c < 32; ++c) r[c] = vz;
@@ -385,14 +415,15 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
             for (unsigned p = 0; p < 16; ++p) { t0[p] = r[p]; t1[p] = r[16 + p]; }
         }
 #else
-    const bool prescaled = false;
     for (unsigned kv = 0; kv < kv_heads; ++kv)
         for (unsigned d = 0; d < DT; ++d) {
             _Float16 *tile = reinterpret_cast<_Float16 *>(work + L.qt + (kv * DT + d) * ad::TILE);
             for (unsigned c = 0; c < 32; ++c) {
-                const float *q = c < group ? query_row(kv * group + c) + 32 * d : nullptr;
+                const unsigned h_idx = kv * group + c;
+                const float qp = h_idx < 256 ? q_pre_arr[h_idx] : scale;
+                const float *q = c < group ? query_row(h_idx) + 32 * d : nullptr;
                 for (unsigned p = 0; p < 16; ++p)
-                    for (unsigned r = 0; r < 2; ++r) tile[(p * 32 + c) * 2 + r] = q ? _Float16(q[2 * p + r]) : _Float16(0.0f);
+                    for (unsigned r = 0; r < 2; ++r) tile[(p * 32 + c) * 2 + r] = q ? _Float16(q[2 * p + r] * qp) : _Float16(0.0f);
             }
         }
 #endif
@@ -404,7 +435,8 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
         reinterpret_cast<HVX_Vector *>(work + L.mstate)[kv_heads * group + i] = Q6_V_vzero();
     }
     const int64_t chunks = (length + CH - 1) / CH;
-    ad::job<HeadDim, CH, KeyRow> j{key_row, value_offset, length, unsigned(kv_heads), group, scale, prescaled, base, work, cfg, &L, -1, chunks, 0u};
+    ad::job<HeadDim, CH, KeyRow> j{key_row, value_offset, length, unsigned(kv_heads), group, eff_scale, prescaled,
+                                   total_q <= 256 ? head_post_arr : nullptr, base, work, cfg, &L, -1, chunks, 0u};
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     // Stage chunk 0 using workers 1..parts-1 (same part partition as phase_a_v81 so g_pending prefetch indices match!)
     auto stage0 = [&](unsigned part, unsigned parts) {

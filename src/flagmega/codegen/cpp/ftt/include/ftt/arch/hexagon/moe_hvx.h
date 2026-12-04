@@ -484,14 +484,16 @@ struct moe_scratch {
 };
 inline moe_scratch g_moe;
 
-inline void moe_select(const float *logits, int64_t E, int K, bool normalize, int *ids, float *weights);
+inline void moe_select(const float *logits, int64_t E, int K, bool normalize, int *ids, float *weights,
+                       bool scoring_sigmoid = false, const float *router_bias = nullptr, float routed_scale = 1.0f);
 
 // One token row. x, shared and out: hidden floats; router: [E][H] FP32; *_stack: native K-quant stacks.
 template <kq_encoding Fg, kq_encoding Fu, kq_encoding Fd, bool I8 = false>
 inline void routed_experts_token(const float *x_in, const float *router, const unsigned char *gate_stack,
                                  const unsigned char *up_stack, const unsigned char *down_stack, const float *shared,
                                  const float *shared_gate, float *out, int64_t H, int64_t E, int64_t F, int K,
-                                 bool normalize) {
+                                 bool normalize, bool scoring_sigmoid = false, const float *router_bias = nullptr,
+                                 float routed_scale = 1.0f) {
     static_assert(Fg == Fu, "gate and up share one gathered product");
 #if defined(FTT_MOE_ABLATE_SKIP)  // measurement builds only: the layer without its routed experts
     for (int64_t i = 0; i < H; ++i) out[i] = shared[i];
@@ -524,7 +526,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
     const float *const x_sums_use = reuse_x_i16 ? g_norm_i16_act.sums : s.x_sums;
     unsigned char *const vtcm = q8_0_vtcm();
     if (!vtcm) __builtin_trap();
-    float shared_weight = 0.0f;
+    float shared_weight = shared_gate ? 0.0f : 1.0f;
     struct step1_job {
         moe_router_job rj;
         int64_t h;
@@ -555,7 +557,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
     }, &s1j);
     int ids[moe_max_top_k];
     float weights[moe_max_top_k];
-    moe_select(s.logits, E, K, normalize, ids, weights);
+    moe_select(s.logits, E, K, normalize, ids, weights, scoring_sigmoid, router_bias, routed_scale);
 
     // Barrier 2 (FUSED Gate + Up + SiLU*up + Quantize(act) per expert -> eliminates Barrier 3 & L2 traffic!)
     const int64_t gu_panel_bytes = (H / kq_unit_k<Fg>()) * int64_t(kq_format<Fg>::unit_bytes);
@@ -904,6 +906,7 @@ inline bool moe_rows_router_vtcm_fp32(const float *router, int64_t T, int64_t H,
                     dst[i + 1] = v1;
                     if (hf_dst) hf_dst[i >> 1] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(v0, v1));
                 }
+                s.shared_weight[t] = 1.0f;
             }
         }
         for (; e_cur < e1; ++e_cur, ++pushed) {
@@ -1243,7 +1246,40 @@ template <kq_encoding Fg, kq_encoding Fd, bool I8> inline void moe_rows_part(voi
 
 // Selection of one row's experts from its logits: routed_experts_token's softmax, top-k and renormalization.
 // Uses bit-exact register-only HVX top-K for E == 256 (and general E % 32 == 0, E <= 512) -> 5-10x faster, 0-bit diff!
-inline void moe_select(const float *logits, int64_t E, int K, bool normalize, int *ids, float *weights) {
+inline void moe_select(const float *logits, int64_t E, int K, bool normalize, int *ids, float *weights,
+                       bool scoring_sigmoid, const float *router_bias, float routed_scale) {
+    if (scoring_sigmoid) {
+        float probs[moe_max_experts];
+        float vals[moe_max_top_k];
+        int cnt = 0;
+        for (int64_t e = 0; e < E; ++e) {
+            const float p = 1.0f / (1.0f + hexagon_libm_expf(-logits[e]));
+            probs[e] = p;
+            const float v = router_bias ? (p + router_bias[e]) : p;
+            if (cnt == K && !(v > vals[K - 1])) continue;
+            int pos = cnt < K ? cnt++ : K - 1;
+            while (pos > 0 && v > vals[pos - 1]) {
+                vals[pos] = vals[pos - 1];
+                ids[pos] = ids[pos - 1];
+                --pos;
+            }
+            vals[pos] = v;
+            ids[pos] = int(e);
+        }
+        float wsum = 0.0f;
+        for (int k = 0; k < K; ++k) {
+            weights[k] = probs[ids[k]];
+            wsum += weights[k];
+        }
+        if (normalize) {
+            const float denom = wsum > 6.103515625e-5f ? wsum : 6.103515625e-5f;
+            const float scale = routed_scale / denom;
+            for (int k = 0; k < K; ++k) weights[k] *= scale;
+        } else if (routed_scale != 1.0f) {
+            for (int k = 0; k < K; ++k) weights[k] *= routed_scale;
+        }
+        return;
+    }
     if (normalize) {
         if ((E & 31) == 0 && E > 0 && E <= 512) {
             alignas(128) static constexpr int32_t k_lanes[32] = {
@@ -2503,7 +2539,8 @@ template <kq_encoding Fg, kq_encoding Fu, kq_encoding Fd, bool I8 = false>
 inline void routed_experts_rows(int64_t T, const float *router, const unsigned char *gate_stack,
                                 const unsigned char *up_stack, const unsigned char *down_stack,
                                 const float *shared_gate, float *const *out_rows, int64_t H, int64_t E, int64_t F,
-                                int K, bool normalize) {
+                                int K, bool normalize, bool scoring_sigmoid = false,
+                                const float *router_bias = nullptr, float routed_scale = 1.0f) {
     static_assert(Fg == Fu, "gate and up share one panel list");
     moe_rows_scratch &s = g_moe_rows;
     struct reset_zero_copy_guard {
@@ -2546,7 +2583,14 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         moe_rows_router_job rj{router, T, H, E, vtcm};
         parallel_parts(moe_rows_router_part, &rj);
     }
-    struct rows_job { int64_t t, h, e; int k; bool normalize; const float *shared_gate; bool skip_quant; bool skip_shared_gate; } qj{T, H, E, K, normalize, shared_gate, hmx_vtcm != nullptr, router_vtcm_ok};
+    struct rows_job {
+        int64_t t, h, e;
+        int k;
+        bool normalize, scoring_sigmoid;
+        const float *shared_gate, *router_bias;
+        float routed_scale;
+        bool skip_quant, skip_shared_gate;
+    } qj{T, H, E, K, normalize, scoring_sigmoid, shared_gate, router_bias, routed_scale, hmx_vtcm != nullptr, router_vtcm_ok};
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {
         const auto &j = *static_cast<const rows_job *>(opaque);
         moe_rows_scratch &s = g_moe_rows;
@@ -2555,15 +2599,20 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
             if (!j.skip_quant)
                 moe_quantize_for<Fg, I8>(x_base + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32), s.x_sums + t * (j.h / 32));
             if (!j.skip_shared_gate) {
-                const HVX_UVector *xv = reinterpret_cast<const HVX_UVector *>(x_base + t * j.h);
-                HVX_Vector g = Q6_V_vzero();
-                for (int64_t i = 0; i < j.h / 32; ++i)
-                    g = Q6_Vsf_vadd_VsfVsf(g, Q6_Vsf_vmpy_VsfVsf(reinterpret_cast<const HVX_UVector *>(j.shared_gate)[i], xv[i]));
-                s.shared_weight[t] = 1.0f / (1.0f + expf(-hvx_sum_sf(g)));
+                if (j.shared_gate) {
+                    const HVX_UVector *xv = reinterpret_cast<const HVX_UVector *>(x_base + t * j.h);
+                    HVX_Vector g = Q6_V_vzero();
+                    for (int64_t i = 0; i < j.h / 32; ++i)
+                        g = Q6_Vsf_vadd_VsfVsf(g, Q6_Vsf_vmpy_VsfVsf(reinterpret_cast<const HVX_UVector *>(j.shared_gate)[i], xv[i]));
+                    s.shared_weight[t] = 1.0f / (1.0f + expf(-hvx_sum_sf(g)));
+                } else {
+                    s.shared_weight[t] = 1.0f;
+                }
             }
             int ids[moe_max_top_k];
             float weights[moe_max_top_k];
-            moe_select(s.logits + t * j.e, j.e, j.k, j.normalize, ids, weights);
+            moe_select(s.logits + t * j.e, j.e, j.k, j.normalize, ids, weights,
+                       j.scoring_sigmoid, j.router_bias, j.routed_scale);
             for (int k = 0; k < j.k; ++k) {
                 s.slot_expert[t * j.k + k] = ids[k];
                 s.slot_weight[t * j.k + k] = weights[k];
