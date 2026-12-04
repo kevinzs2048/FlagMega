@@ -63,6 +63,11 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
     // If CB=256 would disable the SiLU LUT while RoundBeforeActivation is true, let caller fall back to CB=128.
     if (CB > 128 && RoundBeforeActivation && !FTT_CONV_SILU_TABLE_OFF && !silu_table)
         return false;
+    // If this VTCM footprint reaches into an active act_handoff region at the top of VTCM
+    // (e.g. Qwen3.5-4B PF512 where input_norm hands off 2.5 MB at 5.50 MB..8.00 MB for in_proj_z),
+    // drop the handoff before overwriting it so downstream projections pack cleanly from memory.
+    const uint64_t vtcm_end = silu_table ? (silu_at + silu_table_bytes + pool_parts * silu_gather_bytes) : silu_at;
+    if (g_act_handoff.valid && vtcm_end > g_act_handoff.offset) act_handoff_drop();
     unsigned char *vtcm = hmx_acquire();
     if (!vtcm) return false;
     alignas(128) static float s_bf16_silu[65536];
@@ -190,6 +195,10 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
                     for (int h = 0; h + 1 < History; ++h) past[h][v] = past[h + 1][v];
                     past[History - 1][v] = current[v];
                 }
+            }
+            if (job.silu_at && tokens_i > 0) {
+                const HVX_Vector _grel = *reinterpret_cast<const volatile HVX_Vector *>(xio + (tokens_i - 1) * CB);
+                (void)_grel;
             }
             if (!gdn_spec_verify_active()) {
                 for (int v = 0; v < V; ++v)

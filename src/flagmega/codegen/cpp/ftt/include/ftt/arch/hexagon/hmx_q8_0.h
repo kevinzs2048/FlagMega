@@ -830,6 +830,35 @@ __attribute__((noinline)) inline void hmx2_store(hmx2_call &h, unsigned t, unsig
         const bool do_stats = h.epilogue_stats;
         HVX_Vector *__restrict psq = g_hmx2_part_sq[part];
         if (aligned_ep) {
+#if !defined(FTT_HMX2_PLAIN_STORE)
+            const bool ep_nt = (h.epilogue_dst != h.epilogue_res)
+                               && (uint64_t(c.rows) * uint64_t(c.panels) * 128u > 2u * 1024u * 1024u);
+            if (ep_nt) {
+                const HVX_VectorPred q_all = hvx_pred_all_true();
+                for (int v = 0; v < full_v; ++v) {
+                    const HVX_VectorPair pair = Q6_Wsf_vcvt_Vhf(tile[v]);
+                    const int64_t r0 = r_base + 2 * v;
+                    const float *__restrict rp0 = r_row0 + r0 * c.out_stride;
+                    float *__restrict dp0 = d_row0 + r0 * c.out_stride;
+                    const HVX_Vector s0 = Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(pair), *reinterpret_cast<const HVX_Vector *>(rp0));
+                    const HVX_Vector s1 = Q6_Vsf_vadd_VsfVsf(Q6_V_hi_W(pair), *reinterpret_cast<const HVX_Vector *>(rp0 + c.out_stride));
+                    hvx_store_nt_aligned(dp0, s0, q_all);
+                    hvx_store_nt_aligned(dp0 + c.out_stride, s1, q_all);
+                    if (do_stats) {
+                        psq[r0] = Q6_Vqf32_vadd_Vqf32Vqf32(psq[r0], Q6_Vqf32_vmpy_VsfVsf(s0, s0));
+                        psq[r0 + 1] = Q6_Vqf32_vadd_Vqf32Vqf32(psq[r0 + 1], Q6_Vqf32_vmpy_VsfVsf(s1, s1));
+                    }
+                }
+                if (rem > 0 && rem < 32 && (rem & 1)) {
+                    const HVX_VectorPair pair = Q6_Wsf_vcvt_Vhf(tile[full_v]);
+                    const int64_t r0 = r_base + 2 * full_v;
+                    const HVX_Vector s0 = Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(pair), *reinterpret_cast<const HVX_Vector *>(r_row0 + r0 * c.out_stride));
+                    hvx_store_nt_aligned(d_row0 + r0 * c.out_stride, s0, q_all);
+                    if (do_stats) psq[r0] = Q6_Vqf32_vadd_Vqf32Vqf32(psq[r0], Q6_Vqf32_vmpy_VsfVsf(s0, s0));
+                }
+                return;
+            }
+#endif
             for (int v = 0; v < full_v; ++v) {
                 const HVX_VectorPair pair = Q6_Wsf_vcvt_Vhf(tile[v]);
                 const int64_t r0 = r_base + 2 * v;
@@ -1144,7 +1173,42 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     const uint64_t ring_offset = config + activation_bytes;
     const uint64_t fixed = (ring_offset + uint64_t(ring_tiles) * hmx_tile_bytes + 2047) & ~uint64_t(2047);
     const uint64_t chunk_bytes = uint64_t(chunk) * hmx_tile_bytes;
-    if (fixed + hmx2_producers * chunk_bytes * ((chunks + hmx2_producers - 1) / hmx2_producers) > hmx_vtcm_bytes) return false;
+    const uint64_t min_need_bufs = uint64_t((chunks + hmx2_producers - 1 + hmx2_producers - 1) / hmx2_producers);
+    if (fixed + hmx2_producers * chunk_bytes * (min_need_bufs < 2 ? 2 : min_need_bufs) > hmx_vtcm_bytes) {
+        if constexpr (M > 256) {
+            if (!panel_out) {
+                constexpr int64_t M0 = M / 2;
+                constexpr int64_t M1 = M - M0;
+                float stats0[M0];
+                if (use_ep) {
+                    ep = {true, false, ep_stats, out, ep_res, ep_dst, M0, rows};
+                }
+                if (!hmx2_rows_run<K, M0, Format>(source_at, base, base_b, rows, out, out_stride, nullptr))
+                    return false;
+                if (use_ep && ep_stats) {
+                    for (int64_t r = 0; r < M0; ++r) stats0[r] = g_row_stats[r];
+                }
+                if (use_ep) {
+                    ep = {true, false, ep_stats, out + M0 * out_stride, ep_res + M0 * out_stride, ep_dst + M0 * out_stride, M1, rows};
+                }
+                auto src1 = [&](int64_t m) { return source_at(M0 + m); };
+                if (!hmx2_rows_run<K, M1, Format>(src1, base, base_b, rows, out + M0 * out_stride, out_stride, nullptr))
+                    return false;
+                if (use_ep) {
+                    if (ep_stats) {
+                        for (int64_t r = M1 - 1; r >= 0; --r) g_row_stats[M0 + r] = g_row_stats[r];
+                        for (int64_t r = 0; r < M0; ++r) g_row_stats[r] = stats0[r];
+                        g_row_stats_board = {ep_dst, M, rows};
+                    }
+                    ep.dst = ep_dst;
+                    ep.consumed = true;
+                }
+                ho.valid = false;
+                return true;
+            }
+        }
+        return false;
+    }
 #ifndef FTT_HMX2_UDMA_ROWS
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
 // On v79/v81, UDMA streams DDR weights at ~129 GB/s vs ~31 GB/s via L2 cache: keep UDMA active up to M=512.

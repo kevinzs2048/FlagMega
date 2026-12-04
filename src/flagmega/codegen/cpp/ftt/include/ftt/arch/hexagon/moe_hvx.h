@@ -1981,16 +1981,36 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
         const uint32_t udma_unit = uint32_t(batch_units * dfmt::unit_bytes);
         const int64_t down_row = kq_row_bytes<Fd>(F);
 
-        const unsigned buffers = (panel_batch == 4) ? 3u : ((panel_batch == 2) ? 4u : 6u);
-        const unsigned u_inflight = (panel_batch == 4) ? 4u : 6u;
+        unsigned buffers = (panel_batch == 4) ? 3u : ((panel_batch == 2) ? 4u : 6u);
+        unsigned u_inflight = (panel_batch == 4) ? 4u : 6u;
+        unsigned dn_q_sz = moe_hmx_dn_q_sz;
         constexpr unsigned n_dn_owners = pool_parts;  // All 8 threads (incl. part 0) own disjoint panel groups -> perfect 8-way balance!
-        const uint32_t q_bytes = n_dn_owners * moe_hmx_dn_q_sz * hmx_tile_bytes;  // 1024 KB
-        const uint32_t wt_bytes = n_prods * buffers * chunk_bytes;            // 2.625 MB (pb=4) / 1.79 MB (pb=2)
-        const uint32_t udma_bytes = (n_prods * u_inflight * udma_unit + 2047u) & ~2047u;  // 1008 KB / 776 KB
         const uint32_t out_bytes = uint32_t((uint64_t(T) * uint64_t(H) * 4u + 2047u) & ~uint64_t(2047u));
-        const uint32_t base_fixed = config + q_bytes + wt_bytes + udma_bytes + 4096u;
+        const uint64_t min_act_bytes = uint64_t(32) * uint64_t(k_tiles) * hmx_tile_bytes;
+        auto calc_fixed = [&](unsigned b, unsigned u, unsigned qsz) -> uint32_t {
+            const uint32_t qb = n_dn_owners * qsz * hmx_tile_bytes;
+            const uint32_t wb = n_prods * b * chunk_bytes;
+            const uint32_t ub = (n_prods * u * udma_unit + 2047u) & ~2047u;
+            return config + qb + wb + ub + 4096u;
+        };
+        uint32_t base_fixed = calc_fixed(buffers, u_inflight, dn_q_sz);
+        // For T=512 (out_bytes=4 MB), shrink ring/buffers to 2-deep so out_rows STILL fits 100% inside 8 MB VTCM!
+        if (uint64_t(base_fixed) + uint64_t(out_bytes) + min_act_bytes > hmx_vtcm_bytes) {
+            const unsigned c_b = 2u, c_u = 2u, c_q = 32u;
+            const uint32_t compact_fixed = calc_fixed(c_b, c_u, c_q);
+            if (c_q >= unsigned(panel_batch) * 8u
+                && uint64_t(compact_fixed) + uint64_t(out_bytes) + min_act_bytes <= hmx_vtcm_bytes) {
+                buffers = c_b;
+                u_inflight = c_u;
+                dn_q_sz = c_q;
+                base_fixed = compact_fixed;
+            }
+        }
+        const uint32_t q_bytes = n_dn_owners * dn_q_sz * hmx_tile_bytes;
+        const uint32_t wt_bytes = n_prods * buffers * chunk_bytes;
+        const uint32_t udma_bytes = (n_prods * u_inflight * udma_unit + 2047u) & ~2047u;
         // Keep the entire FP32 out_rows buffer inside VTCM if room remains for >= 32 activation row-tiles!
-        const bool out_in_vtcm = (uint64_t(base_fixed) + uint64_t(out_bytes) + uint64_t(32) * uint64_t(k_tiles) * hmx_tile_bytes <= hmx_vtcm_bytes);
+        const bool out_in_vtcm = (uint64_t(base_fixed) + uint64_t(out_bytes) + min_act_bytes <= hmx_vtcm_bytes);
         const uint32_t fixed_non_act = base_fixed + (out_in_vtcm ? out_bytes : 0u);
         if (fixed_non_act + uint32_t(k_tiles * hmx_tile_bytes) > hmx_vtcm_bytes) {
             release_vtcm();
@@ -2191,7 +2211,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 return k_is_pow2 ? int64_t(uint32_t(sl_idx) >> k_shift) : int64_t(sl_idx / K);
             };
             auto f32_bits = [](float v) -> int32_t { int32_t b; memcpy(&b, &v, 4); return b; };
-            const unsigned q_cap = moe_hmx_dn_q_sz / unsigned(panel_batch);
+            const unsigned q_cap = dn_q_sz / unsigned(panel_batch);
             auto acc_pair_vtcm = [](HVX_Vector *__restrict o, HVX_Vector x0, HVX_Vector x1, float w_val, int32_t w_bits) __attribute__((always_inline)) {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                 (void)w_val;
@@ -2233,7 +2253,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 const unsigned sl = tail % q_cap;
                 const moe_hmx_dn_item it = q.items[sl];
                 const auto *__restrict tile0 = reinterpret_cast<const HVX_Vector *>(
-                    vtcm + q_off + (w * moe_hmx_dn_q_sz + sl * unsigned(panel_batch)) * hmx_tile_bytes);
+                    vtcm + q_off + (w * dn_q_sz + sl * unsigned(panel_batch)) * hmx_tile_bytes);
                 const int32_t *__restrict slots_e = s.expert_slots + s.expert_start[it.expert];
                 const int32_t nr = s.expert_start[it.expert + 1] - s.expert_start[it.expert];
                 const int64_t col_off = int64_t(it.panel) * 32;
@@ -2445,7 +2465,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                                 }
                                 const unsigned sl = head % q_cap;
                                 const uint32_t x_off = act_off + uint32_t((ae.rt0 + rt) * k_tiles) * hmx_tile_bytes;
-                                const uint32_t dst_base = q_off + (ow * moe_hmx_dn_q_sz + sl * unsigned(panel_batch)) * hmx_tile_bytes;
+                                const uint32_t dst_base = q_off + (ow * dn_q_sz + sl * unsigned(panel_batch)) * hmx_tile_bytes;
                                 uint32_t last_dst = dst_base;
                                 for (int64_t pb = 0; pb < panel_batch; ++pb) {
                                     const uint32_t pb_off = uint32_t(pb) * panel_vtcm_bytes;
