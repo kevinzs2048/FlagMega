@@ -1127,7 +1127,15 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
                         && out_stride == rows && (!ep.row_stats || (M <= 512 && rows / q8_0_panel_rows <= 256));
     const float *const ep_res = use_ep ? ep.residual : nullptr;
     float *const ep_dst = use_ep ? ep.dst : nullptr;
+    // Row square sums in the epilogue are accumulated per pool part, and tiles go to parts by a CAS race
+    // (hmx2_help), so the fp32 summation order changed from launch to launch: prefill was not run-to-run
+    // deterministic. By default the norm computes its own sums (one thread per row, fixed order) instead;
+    // measured cost on v73 (Qwen3.5-4B, 256 rows) is within noise. FTT_HMX2_FUSED_ROW_STATS restores fusion.
+#if defined(FTT_HMX2_FUSED_ROW_STATS)
     const bool ep_stats = use_ep && ep.row_stats;
+#else
+    const bool ep_stats = false;
+#endif
     ep.armed = false;
     ep.consumed = false;
     bool external = false;
