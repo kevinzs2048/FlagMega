@@ -1,5 +1,11 @@
 #include <ftt/arch/hexagon/attention_hvx.h>
 #include <ftt/arch/hexagon/attention_prefill_hmx.h>
+#include <ftt/arch/hexagon/attention_prefill_hmx_v73.h>
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ < 79) && !defined(FTT_ATTN_PREFILL_PRESCALE)
+#define FTT_ATTN_PREFILL_HMX ftt::hexagon::attention_prefill_hmx_v73
+#else
+#define FTT_ATTN_PREFILL_HMX ftt::hexagon::attention_prefill_hmx
+#endif
 #include <ftt/arch/hexagon/attention_decode_hmx.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {# One local head: its pointers and context range (both paths). #}
@@ -122,7 +128,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         const ftt::dim_t ftt_position = static_cast<ftt::dim_t>(({{ call.slot_mapping | cppexpr }})[0]);
         using ftt_geometry = ftt::hexagon::attention_geometry<{{ call.head_dim }}, {{ call.block_size }}, {{ call.num_kv_heads }},
             {{ call.num_layers }}, {{ call.num_blocks }}, {{ call.num_blocks * call.block_size }}>;
-        if (!ftt::hexagon::attention_prefill_hmx<{{ call.head_dim }}{{ ", true" if ftt_online_fp16 else "" }}>(ftt_q_at, ftt_max_at, ftt_sum_at, ftt_acc_at,
+        if (!FTT_ATTN_PREFILL_HMX<{{ call.head_dim }}{{ ", true" if ftt_online_fp16 else "" }}>(ftt_q_at, ftt_max_at, ftt_sum_at, ftt_acc_at,
                 [&](ftt::dim_t kv_head, ftt::dim_t token) {
                     return ftt_geometry::key(ftt_cache, reinterpret_cast<const int *>(ftt_table), attention_layer_id, kv_head, token); },
                 ftt_geometry::value_offset, ftt_position, {{ ftt_rows }}LL, {{ call.num_query_heads }}LL,
