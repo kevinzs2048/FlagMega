@@ -70,7 +70,66 @@ template <int HeadDim, unsigned CH, class KeyRow> struct job {
     const layout<CH> *l;
     int64_t chunk, chunks;
     unsigned s_ready;
+    alignas(64) unsigned stage0_done;
+    alignas(64) unsigned s_done;
+    alignas(64) unsigned tr_done;
+    alignas(64) unsigned p_done;
+    alignas(64) unsigned o_done;
 };
+
+// Zero-stack pruned 32x32 transpose for small GQA groups (group <= 2: Qwen3-1.7B; group <= 4: Qwen3.5-4B):
+// drops unused upper head columns at each vshuff stage (31/36 shuffles vs 80, peak 16 regs, ZERO stack spills!).
+inline void transpose_s_tile(const HVX_Vector *t, float *rows, unsigned group, unsigned ch_stride, unsigned g) {
+    if (group <= 2) {
+        HVX_Vector s0[16];
+        for (unsigned p = 0; p < 8; ++p) {
+            const HVX_VectorPair lo = Q6_Wsf_vcvt_Vhf(t[p]);
+            const HVX_VectorPair hi = Q6_Wsf_vcvt_Vhf(t[p + 8]);
+            s0[2 * p]     = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_lo_W(hi), Q6_V_lo_W(lo), -4));
+            s0[2 * p + 1] = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(hi), Q6_V_hi_W(lo), -4));
+        }
+        HVX_Vector s1[8];
+        for (unsigned i = 0; i < 8; ++i) s1[i] = Q6_V_lo_W(Q6_W_vshuff_VVR(s0[i + 8], s0[i], -4));
+        HVX_Vector s2[4];
+        for (unsigned i = 0; i < 4; ++i) s2[i] = Q6_V_lo_W(Q6_W_vshuff_VVR(s1[i + 4], s1[i], -4));
+        HVX_Vector s3[2];
+        for (unsigned i = 0; i < 2; ++i) s3[i] = Q6_V_lo_W(Q6_W_vshuff_VVR(s2[i + 2], s2[i], -4));
+        const HVX_VectorPair out = Q6_W_vshuff_VVR(s3[1], s3[0], -4);
+        *reinterpret_cast<HVX_Vector *>(rows + 0 * ch_stride + g * 32) = Q6_V_lo_W(out);
+        if (group > 1) *reinterpret_cast<HVX_Vector *>(rows + 1 * ch_stride + g * 32) = Q6_V_hi_W(out);
+        return;
+    }
+    if (group <= 4) {
+        HVX_Vector s0[16];
+        for (unsigned p = 0; p < 8; ++p) {
+            const HVX_VectorPair lo = Q6_Wsf_vcvt_Vhf(t[p]);
+            const HVX_VectorPair hi = Q6_Wsf_vcvt_Vhf(t[p + 8]);
+            s0[2 * p]     = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_lo_W(hi), Q6_V_lo_W(lo), -4));
+            s0[2 * p + 1] = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_hi_W(hi), Q6_V_hi_W(lo), -4));
+        }
+        HVX_Vector s1[8];
+        for (unsigned i = 0; i < 8; ++i) s1[i] = Q6_V_lo_W(Q6_W_vshuff_VVR(s0[i + 8], s0[i], -4));
+        HVX_Vector s2[4];
+        for (unsigned i = 0; i < 4; ++i) s2[i] = Q6_V_lo_W(Q6_W_vshuff_VVR(s1[i + 4], s1[i], -4));
+        const HVX_VectorPair w0 = Q6_W_vshuff_VVR(s2[2], s2[0], -4);
+        const HVX_VectorPair w1 = Q6_W_vshuff_VVR(s2[3], s2[1], -4);
+        const HVX_VectorPair o01 = Q6_W_vshuff_VVR(Q6_V_lo_W(w1), Q6_V_lo_W(w0), -4);
+        const HVX_VectorPair o23 = Q6_W_vshuff_VVR(Q6_V_hi_W(w1), Q6_V_hi_W(w0), -4);
+        *reinterpret_cast<HVX_Vector *>(rows + 0 * ch_stride + g * 32) = Q6_V_lo_W(o01);
+        *reinterpret_cast<HVX_Vector *>(rows + 1 * ch_stride + g * 32) = Q6_V_hi_W(o01);
+        *reinterpret_cast<HVX_Vector *>(rows + 2 * ch_stride + g * 32) = Q6_V_lo_W(o23);
+        if (group > 3) *reinterpret_cast<HVX_Vector *>(rows + 3 * ch_stride + g * 32) = Q6_V_hi_W(o23);
+        return;
+    }
+    HVX_Vector r[32];
+    for (unsigned p = 0; p < 16; ++p) {
+        const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(t[p]);
+        r[2 * p] = Q6_V_lo_W(w);
+        r[2 * p + 1] = Q6_V_hi_W(w);
+    }
+    gdn_chunk::transpose32(r);
+    for (unsigned h = 0; h < group; ++h) *reinterpret_cast<HVX_Vector *>(rows + h * ch_stride + g * 32) = r[h];
+}
 
 // Per pool part: UDMA transfers of the next chunk's first items issued at the end of the previous staging, so they
 // run while the HMX products and the softmax do (chunk1: their chunk + 1, 0 none). Trivial and zero-initialized: the
@@ -195,15 +254,8 @@ template <int HeadDim, unsigned CH, class KeyRow> inline void phase_a_v81(void *
     for (unsigned it = items * part / parts; it < items * (part + 1) / parts; ++it) {
         const unsigned kv = it / ng, g = it % ng;
         const HVX_Vector *t = reinterpret_cast<const HVX_Vector *>(j.work + L.sbuf + (kv * NG + g) * TILE);
-        HVX_Vector r[32];
-        for (unsigned p = 0; p < 16; ++p) {
-            const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(t[p]);
-            r[2 * p] = Q6_V_lo_W(w);
-            r[2 * p + 1] = Q6_V_hi_W(w);
-        }
-        gdn_chunk::transpose32(r);  // r[h] = query head h over the group's 32 keys
         float *rows = reinterpret_cast<float *>(j.work + L.rows) + kv * j.group * CH;
-        for (unsigned h = 0; h < j.group; ++h) *reinterpret_cast<HVX_Vector *>(rows + h * CH + g * 32) = r[h];
+        transpose_s_tile(t, rows, j.group, CH, g);
     }
 }
 
@@ -436,60 +488,116 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
     }
     const int64_t chunks = (length + CH - 1) / CH;
     ad::job<HeadDim, CH, KeyRow> j{key_row, value_offset, length, unsigned(kv_heads), group, eff_scale, prescaled,
-                                   total_q <= 256 ? head_post_arr : nullptr, base, work, cfg, &L, -1, chunks, 0u};
+                                   total_q <= 256 ? head_post_arr : nullptr, base, work, cfg, &L, -1, chunks, 0u,
+                                   0u, 0u, 0u, 0u, 0u};
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    // Stage chunk 0 using workers 1..parts-1 (same part partition as phase_a_v81 so g_pending prefetch indices match!)
-    auto stage0 = [&](unsigned part, unsigned parts) {
-        if (parts == 1) ad::stage_chunk<HeadDim, CH>(j, 0, chunks > 1 ? 1 : -1, 0, 1);
-        else if (part > 0) ad::stage_chunk<HeadDim, CH>(j, 0, chunks > 1 ? 1 : -1, part - 1, parts - 1);
-    };
-    parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(stage0) *>(o))(p, ps); }, &stage0);
+    // Persistent single parallel_parts + single hmx_lock across ALL chunks + final O update:
+    // eliminates (2 * chunks + 2) pool futex barriers per layer (~950 barriers/token at 8K on Qwen3-1.7B)!
+    if (pool_parts >= 2) {
+        auto persistent_v81 = [&](unsigned part, unsigned parts) {
+            const unsigned nw = parts - 1;
+            if (part == 0) {
+                if (!hmx_lock()) __builtin_trap();
+                if (hexkl_micro_hmx_setup_acc_read_f16(base, cfg)) __builtin_trap();
+                while (__atomic_load_n(&j.stage0_done, __ATOMIC_ACQUIRE) < nw) hmx2_spin();
+                for (int64_t c = 0; c < chunks; ++c) {
+                    const unsigned slot = unsigned(c % 2);
+                    const int64_t valid = length - c * CH < int64_t(CH) ? length - c * CH : CH;
+                    const unsigned ng = unsigned((valid + 31) / 32);
+                    uint32_t last_s_off = 0;
+                    for (unsigned kv = 0; kv < kv_heads; ++kv)
+                        for (unsigned g = 0; g < ng; ++g) {
+                            hexkl_micro_hmx_acc_clear_f16();
+                            gdn_chunk::mm(work + L.kbuf + slot * L.kslot + (kv * NG + g) * DT * ad::TILE,
+                                          work + L.qt + kv * DT * ad::TILE, DT);
+                            last_s_off = uint32_t(work + L.sbuf + (kv * NG + g) * ad::TILE - base);
+                            if (hexkl_micro_hmx_acc_read_f16(base, cfg, last_s_off)) __builtin_trap();
+                        }
+                    { const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(base + last_s_off); (void)probe; }
+                    __atomic_store_n(&j.s_done, unsigned(c + 1), __ATOMIC_RELEASE);
+                    while (__atomic_load_n(&j.p_done, __ATOMIC_ACQUIRE) < unsigned(c + 1) * nw) hmx2_spin();
+                    uint32_t last_o_off = 0;
+                    for (unsigned kv = 0; kv < kv_heads; ++kv)
+                        for (unsigned n = 0; n < DT; ++n) {
+                            hexkl_micro_hmx_acc_clear_f16();
+                            gdn_chunk::mm(work + L.pbuf + kv * NG * ad::TILE,
+                                          work + L.vbuf + slot * L.vslot + (kv * DT + n) * NG * ad::TILE, ng);
+                            last_o_off = uint32_t(work + L.obuf + (kv * DT + n) * ad::TILE - base);
+                            if (hexkl_micro_hmx_acc_read_f16(base, cfg, last_o_off)) __builtin_trap();
+                        }
+                    { const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(base + last_o_off); (void)probe; }
+                    __atomic_store_n(&j.o_done, unsigned(c + 1), __ATOMIC_RELEASE);
+                }
+                hmx_unlock();
+                return;
+            }
+            const unsigned w = part - 1;
+            ad::stage_chunk<HeadDim, CH>(j, 0, chunks > 1 ? 1 : -1, w, nw);
+            __atomic_fetch_add(&j.stage0_done, 1u, __ATOMIC_ACQ_REL);
+            for (int64_t c = 0; c < chunks; ++c) {
+                if (c + 1 < chunks) {
+                    if (c > 0) {
+                        while (__atomic_load_n(&j.o_done, __ATOMIC_ACQUIRE) < unsigned(c)) hmx2_spin();
+                    }
+                    ad::stage_chunk<HeadDim, CH>(j, c + 1, c + 2 < chunks ? c + 2 : -1, w, nw);
+                }
+                while (__atomic_load_n(&j.s_done, __ATOMIC_ACQUIRE) < unsigned(c + 1)) hmx2_spin();
+                const int64_t valid = length - c * CH < int64_t(CH) ? length - c * CH : CH;
+                const unsigned ng = unsigned((valid + 31) / 32);
+                const unsigned tr_items = unsigned(kv_heads) * ng;
+                for (unsigned it = tr_items * w / nw; it < tr_items * (w + 1) / nw; ++it) {
+                    const unsigned kv = it / ng, g = it % ng;
+                    const HVX_Vector *t = reinterpret_cast<const HVX_Vector *>(work + L.sbuf + (kv * NG + g) * ad::TILE);
+                    float *rows = reinterpret_cast<float *>(work + L.rows) + kv * group * CH;
+                    ad::transpose_s_tile(t, rows, group, CH, g);
+                }
+                __atomic_fetch_add(&j.tr_done, 1u, __ATOMIC_ACQ_REL);
+                while (__atomic_load_n(&j.tr_done, __ATOMIC_ACQUIRE) < unsigned(c + 1) * nw) hmx2_spin();
+                if (c > 0) {
+                    while (__atomic_load_n(&j.o_done, __ATOMIC_ACQUIRE) < unsigned(c)) hmx2_spin();
+                }
+                ad::job<HeadDim, CH, KeyRow> jb = j;
+                jb.chunk = c;
+                ad::phase_b<HeadDim, CH, KeyRow>(&jb, w, nw);
+                __atomic_fetch_add(&j.p_done, 1u, __ATOMIC_ACQ_REL);
+            }
+            while (__atomic_load_n(&j.o_done, __ATOMIC_ACQUIRE) < unsigned(chunks)) hmx2_spin();
+            ad::job<HeadDim, CH, KeyRow> jb_last = j;
+            jb_last.chunk = chunks;
+            ad::phase_b<HeadDim, CH, KeyRow>(&jb_last, w, nw);
+        };
+        parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(persistent_v81) *>(o))(p, ps); }, &persistent_v81);
+    } else {
+        ad::stage_chunk<HeadDim, CH>(j, 0, chunks > 1 ? 1 : -1, 0, 1);
+        if (!hmx_lock()) __builtin_trap();
+        if (hexkl_micro_hmx_setup_acc_read_f16(base, cfg)) __builtin_trap();
+        for (int64_t c = 0; c < chunks; ++c) {
+            const unsigned slot = unsigned(c % 2);
+            const int64_t valid = length - c * CH < int64_t(CH) ? length - c * CH : CH;
+            const unsigned ng = unsigned((valid + 31) / 32);
+            j.chunk = c;
+            j.s_ready = 0u;
+            ad::phase_a_v81<HeadDim, CH, KeyRow>(&j, 0, 1);
+            ad::phase_b<HeadDim, CH, KeyRow>(&j, 0, 1);
+            uint32_t last_o_off = 0;
+            for (unsigned kv = 0; kv < kv_heads; ++kv)
+                for (unsigned n = 0; n < DT; ++n) {
+                    hexkl_micro_hmx_acc_clear_f16();
+                    gdn_chunk::mm(work + L.pbuf + kv * NG * ad::TILE, work + L.vbuf + slot * L.vslot + (kv * DT + n) * NG * ad::TILE, ng);
+                    last_o_off = uint32_t(work + L.obuf + (kv * DT + n) * ad::TILE - base);
+                    if (hexkl_micro_hmx_acc_read_f16(base, cfg, last_o_off)) __builtin_trap();
+                }
+            { const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(base + last_o_off); (void)probe; }
+        }
+        hmx_unlock();
+        j.chunk = chunks;
+        ad::phase_b<HeadDim, CH, KeyRow>(&j, 0, 1);
+    }
 #else
     parallel_parts(ad::phase_a<HeadDim, CH, KeyRow>, &j);  // stage chunk 0
-#endif
 #if defined(FTT_ATTN_DEC_PROFILE)
     g_attn_dec_prof.setup_us += HAP_perf_get_time_us() - _tp0;
 #endif
-#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    // On Hexagon v79/v81 (8 HVX contexts + dedicated HMX):
-    //   1. Hold hmx_lock() ONCE across the entire chunk loop.
-    //   2. Overlap part 0 HMX S^T(c) with parts 1..7 stage_chunk(c+1) in phase_a_v81 -> hides hmxS completely!
-    if (!hmx_lock()) __builtin_trap();
-    if (hexkl_micro_hmx_setup_acc_read_f16(base, cfg)) __builtin_trap();
-    for (int64_t c = 0; c < chunks; ++c) {
-        const unsigned slot = unsigned(c % 2);
-        const int64_t valid = length - c * CH < int64_t(CH) ? length - c * CH : CH;
-        const unsigned ng = unsigned((valid + 31) / 32);
-#if defined(FTT_ATTN_DEC_PROFILE)
-        uint64_t _ts1 = HAP_perf_get_time_us();
-#endif
-        j.chunk = c;
-        j.s_ready = 0u;
-        parallel_parts(ad::phase_a_v81<HeadDim, CH, KeyRow>, &j);  // OVERLAPPED: part 0 HMX S^T(c) || parts 1..7 stage c+1, then transpose!
-#if defined(FTT_ATTN_DEC_PROFILE)
-        uint64_t _ts2 = HAP_perf_get_time_us();
-        g_attn_dec_prof.phase_a_us += _ts2 - _ts1;
-#endif
-        parallel_parts(ad::phase_b<HeadDim, CH, KeyRow>, &j);  // O update of c - 1, P of c
-#if defined(FTT_ATTN_DEC_PROFILE)
-        uint64_t _ts3 = HAP_perf_get_time_us();
-        g_attn_dec_prof.phase_b_us += _ts3 - _ts2;
-#endif
-        uint32_t last_o_off = 0;
-        for (unsigned kv = 0; kv < kv_heads; ++kv)
-            for (unsigned n = 0; n < DT; ++n) {
-                hexkl_micro_hmx_acc_clear_f16();
-                gdn_chunk::mm(work + L.pbuf + kv * NG * ad::TILE, work + L.vbuf + slot * L.vslot + (kv * DT + n) * NG * ad::TILE, ng);
-                last_o_off = uint32_t(work + L.obuf + (kv * DT + n) * ad::TILE - base);
-                if (hexkl_micro_hmx_acc_read_f16(base, cfg, last_o_off)) __builtin_trap();
-            }
-        { const HVX_Vector probe = *reinterpret_cast<const volatile HVX_Vector *>(base + last_o_off); (void)probe; }
-#if defined(FTT_ATTN_DEC_PROFILE)
-        g_attn_dec_prof.hmx_o_us += HAP_perf_get_time_us() - _ts3;
-#endif
-    }
-    hmx_unlock();
-#else
     auto with_hmx = [&](auto &&body) {
         if (!hmx_lock()) __builtin_trap();
         if (hexkl_micro_hmx_setup_acc_read_f16(base, cfg)) __builtin_trap();
@@ -540,12 +648,12 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
         g_attn_dec_prof.hmx_o_us += HAP_perf_get_time_us() - _ts3;
 #endif
     }
+    j.chunk = chunks;
+    parallel_parts(ad::phase_b<HeadDim, CH, KeyRow>, &j);  // the last O update
 #endif
 #if defined(FTT_ATTN_DEC_PROFILE)
     uint64_t _tf0 = HAP_perf_get_time_us();
 #endif
-    j.chunk = chunks;
-    parallel_parts(ad::phase_b<HeadDim, CH, KeyRow>, &j);  // the last O update
     for (unsigned kv = 0; kv < kv_heads; ++kv)
         for (unsigned h = 0; h < group; ++h) {
             const unsigned slot = kv * group + h;

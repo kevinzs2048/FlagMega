@@ -702,6 +702,7 @@ struct hmx2_call {
     bool epilogue_stats;        // also accumulate per-row square sums into g_hmx2_epilogue_sq
     float *stage;  // GLU: [2][row tiles][32 x 32] SiLU(gate)
     alignas(64) unsigned packed;
+    alignas(64) unsigned stats_done;
     hmx2_producer producers[hmx2_producers];
     alignas(64) unsigned ready;
     alignas(64) unsigned claim;
@@ -820,11 +821,6 @@ __attribute__((noinline)) inline void hmx2_store(hmx2_call &h, unsigned t, unsig
         // avoids 100% of false sharing and eliminates 64x redundant horizontal reductions!
         const float *__restrict const r_row0 = h.epilogue_res + panel * 32;
         float *__restrict const d_row0 = h.epilogue_dst + panel * 32;
-        const int64_t nrows = rem >= 32 ? 32 : (rem > 0 ? rem : 0);
-        if (nrows > 0 && c.out_stride * 4 <= 0xffff) {
-            Q6_l2fetch_AP(const_cast<float *>(r_row0 + r_base * c.out_stride),
-                          (uint64_t(c.out_stride * 4) << 32) | (128ull << 16) | uint64_t(nrows));
-        }
         const bool aligned_ep = !((reinterpret_cast<uintptr_t>(r_row0) | reinterpret_cast<uintptr_t>(d_row0)
                                    | (c.out_stride * 4)) & 127);
         const bool do_stats = h.epilogue_stats;
@@ -969,26 +965,46 @@ inline void hmx2_drain(hmx2_call &h, unsigned part) {
 }
 
 // Activation tiles [begin, end) of row_tiles x k_tiles (part `part` of pool_parts contiguous ranges).
+// Packs 4 K-tiles per row-pair pass when contiguous (512B sequential bursts per row -> 4x fewer DRAM page opens!).
 inline void hmx2_pack(hmx2_call &h, unsigned part) {
     const hmx_call &c = *h.c;
     const int64_t n = c.row_tiles * c.k_tiles, begin = n * part / pool_parts, end = n * (part + 1) / pool_parts;
-    for (int64_t t = begin; t < end; ++t) {
-        if (((t - begin) & 7) == 0 && t + 8 < end) {  // the row pieces of the next eight tiles into L2
-            const int64_t ahead = t + 8, rt = ahead / c.k_tiles, kt = ahead % c.k_tiles;
-            const int64_t r0 = rt * 32, rows = c.rows - r0 < 32 ? c.rows - r0 : 32;
-            const int64_t width = (c.k_tiles - kt < 8 ? c.k_tiles - kt : 8) * 128;
-            if (rows > 1) {
-                const auto *first = reinterpret_cast<const char *>(c.row_source[r0]);
-                const int64_t stride = reinterpret_cast<const char *>(c.row_source[r0 + 1]) - first;
-                bool even = stride > 0;
-                for (int64_t r = 2; even && r < rows; ++r)
-                    even = reinterpret_cast<const char *>(c.row_source[r0 + r]) - first == r * stride;
-                if (even)
-                    Q6_l2fetch_AP(const_cast<float *>(c.row_source[r0] + kt * 32),
-                                  (uint64_t(stride) << 32) | (uint64_t(width) << 16) | uint64_t(rows));
+    int64_t t = begin;
+    while (t < end) {
+        const int64_t rt = t / c.k_tiles, kt = t % c.k_tiles;
+        const int64_t r0 = rt * 32, rows = c.rows - r0 < 32 ? c.rows - r0 : 32;
+        if (((t - begin) & 7) == 0 && t + 8 < end) {  // prefetch next eight tiles into L2
+            const int64_t ahead = t + 8, art = ahead / c.k_tiles, akt = ahead % c.k_tiles;
+            const int64_t ar0 = art * 32, arows = c.rows - ar0 < 32 ? c.rows - ar0 : 32;
+            const int64_t awidth = (c.k_tiles - akt < 8 ? c.k_tiles - akt : 8) * 128;
+            if (arows > 1) {
+                const auto *first = reinterpret_cast<const char *>(c.row_source[ar0]);
+                const int64_t stride = reinterpret_cast<const char *>(c.row_source[ar0 + 1]) - first;
+                if (stride > 0 && stride <= 0xffff && awidth <= 0xffff
+                    && reinterpret_cast<const char *>(c.row_source[ar0 + arows - 1]) - first == (arows - 1) * stride)
+                    Q6_l2fetch_AP(const_cast<float *>(c.row_source[ar0] + akt * 32),
+                                  (uint64_t(stride) << 32) | (uint64_t(awidth) << 16) | uint64_t(arows));
             }
         }
-        hmx_pack_tile(c, t / c.k_tiles, t % c.k_tiles, c.vtcm + c.activation_offset + t * hmx_tile_bytes);
+        if (rows == 32 && kt + 4 <= c.k_tiles && t + 4 <= end) {
+            auto *t0 = reinterpret_cast<HVX_Vector *>(c.vtcm + c.activation_offset + (t + 0) * hmx_tile_bytes);
+            auto *t1 = reinterpret_cast<HVX_Vector *>(c.vtcm + c.activation_offset + (t + 1) * hmx_tile_bytes);
+            auto *t2 = reinterpret_cast<HVX_Vector *>(c.vtcm + c.activation_offset + (t + 2) * hmx_tile_bytes);
+            auto *t3 = reinterpret_cast<HVX_Vector *>(c.vtcm + c.activation_offset + (t + 3) * hmx_tile_bytes);
+            const int64_t base_k = kt * 32;
+            for (int p = 0; p < 16; ++p) {
+                const float *__restrict sa = c.row_source[r0 + 2 * p] + base_k;
+                const float *__restrict sb = c.row_source[r0 + 2 * p + 1] + base_k;
+                t0[p] = Q6_Vhf_vcvt_VsfVsf(*reinterpret_cast<const HVX_UVector *>(sa + 0),  *reinterpret_cast<const HVX_UVector *>(sb + 0));
+                t1[p] = Q6_Vhf_vcvt_VsfVsf(*reinterpret_cast<const HVX_UVector *>(sa + 32), *reinterpret_cast<const HVX_UVector *>(sb + 32));
+                t2[p] = Q6_Vhf_vcvt_VsfVsf(*reinterpret_cast<const HVX_UVector *>(sa + 64), *reinterpret_cast<const HVX_UVector *>(sb + 64));
+                t3[p] = Q6_Vhf_vcvt_VsfVsf(*reinterpret_cast<const HVX_UVector *>(sa + 96), *reinterpret_cast<const HVX_UVector *>(sb + 96));
+            }
+            t += 4;
+            continue;
+        }
+        hmx_pack_tile(c, rt, kt, c.vtcm + c.activation_offset + t * hmx_tile_bytes);
+        ++t;
     }
     __atomic_fetch_add(&h.packed, 1u, __ATOMIC_ACQ_REL);
 }
@@ -1076,6 +1092,16 @@ inline void hmx2_consume(hmx2_call &h) {
     int64_t g = 0;
     for (int64_t p = 0; p < c.panels; ++p) {
         for (int64_t rt = 0; rt < c.row_tiles; ++rt) {
+            // Overlap epilogue residual prefetch with HMX compute (up to 255 rows per 2D l2fetch!) so
+            // hmx2_store hits L2 instead of stalling on 32 cold DDR page opens per tile.
+            if (h.epilogue_dst && (rt & 7) == 0 && c.out_stride * 4 <= 0xffff) {
+                const int64_t r_pf = rt * 32;
+                int64_t n_pf = c.rows - r_pf;
+                if (n_pf > 255) n_pf = 255;
+                if (n_pf > 0)
+                    Q6_l2fetch_AP(const_cast<float *>(h.epilogue_res + p * 32 + r_pf * c.out_stride),
+                                  (uint64_t(c.out_stride * 4) << 32) | (128ull << 16) | uint64_t(n_pf));
+            }
             hexkl_micro_hmx_acc_clear_f16();
             const uint32_t x = c.activation_offset + uint32_t(rt * c.k_tiles) * hmx_tile_bytes;
             for (int64_t j = 0; j < h.chunks; ++j) {
@@ -1304,7 +1330,7 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
         h.udma_offset[w] = uint32_t(vtcm_avail - udma_bytes + w * u_inflight * udma_unit);
     h.stage = g_hmx2_stage;
     FTT_ROWS_MARK(1);
-    parallel_parts([](void *opaque, unsigned part, unsigned) {
+    parallel_parts([](void *opaque, unsigned part, unsigned parts) {
         auto &h = *static_cast<hmx2_call *>(opaque);
         if (h.epilogue_stats) {
             HVX_Vector *__restrict psq = g_hmx2_part_sq[part];
@@ -1313,16 +1339,22 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
         }
         if (part == 0) hmx2_consume(h);
         else hmx2_produce(h, part - 1);
+        if (h.epilogue_stats) {
+            __atomic_fetch_add(&h.stats_done, 1u, __ATOMIC_ACQ_REL);
+            while (__atomic_load_n(&h.stats_done, __ATOMIC_ACQUIRE) < parts) hmx2_spin();
+            const int64_t m = h.c->rows;
+            const int64_t r0 = m * part / parts, r1 = m * (part + 1) / parts;
+            for (int64_t r = r0; r < r1; ++r) {
+                HVX_Vector acc = g_hmx2_part_sq[0][r];
+                for (unsigned p = 1; p < parts; ++p)
+                    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, g_hmx2_part_sq[p][r]);
+                g_row_stats[r] = hmx_hsum_sf(Q6_Vsf_equals_Vqf32(acc));
+            }
+        }
     }, &h);
     FTT_ROWS_MARK(2);
     if (use_ep) {
         if (ep_stats) {
-            for (int64_t r = 0; r < M; ++r) {
-                HVX_Vector acc = g_hmx2_part_sq[0][r];
-                for (unsigned p = 1; p < pool_parts; ++p)
-                    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, g_hmx2_part_sq[p][r]);
-                g_row_stats[r] = hmx_hsum_sf(Q6_Vsf_equals_Vqf32(acc));
-            }
             g_row_stats_board = {ep_dst, M, rows};
         }
         ep.dst = ep_dst;

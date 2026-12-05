@@ -49,16 +49,41 @@ inline HVX_Vector pack(HVX_Vector row0, HVX_Vector row1) { return Q6_Vhf_vcvt_Vs
 inline HVX_Vector ld(const float *p) { return *reinterpret_cast<const HVX_UVector *>(p); }
 inline void st(float *p, HVX_Vector v) { *reinterpret_cast<HVX_UVector *>(p) = v; }
 
-// r[0..31]: 32 rows of 32 words -> r[i] = column i.
+// Zero-stack-spill 5-stage register-resident transpose of 32 x 32 FP32 words: r[i] = column i.
+// Processes 8 rows at a time in 8 HVX registers (-4, -8, -16), then combines 4 vectors at a time (-32, -64).
 inline void transpose32(HVX_Vector *r) {
-    for (int stage = 0; stage < 5; ++stage) {
-        HVX_Vector n[32];
-        for (int i = 0; i < 16; ++i) {
-            const HVX_VectorPair w = Q6_W_vshuff_VVR(r[i + 16], r[i], -4);
-            n[2 * i] = Q6_V_lo_W(w);
-            n[2 * i + 1] = Q6_V_hi_W(w);
-        }
-        for (int i = 0; i < 32; ++i) r[i] = n[i];
+    HVX_Vector t[32];
+    for (unsigned g = 0; g < 4; ++g) {
+        const unsigned b = 8 * g;
+        HVX_Vector r0 = r[b + 0], r1 = r[b + 1], r2 = r[b + 2], r3 = r[b + 3];
+        HVX_Vector r4 = r[b + 4], r5 = r[b + 5], r6 = r[b + 6], r7 = r[b + 7];
+        const HVX_VectorPair p01 = Q6_W_vshuff_VVR(r1, r0, -4);
+        const HVX_VectorPair p23 = Q6_W_vshuff_VVR(r3, r2, -4);
+        const HVX_VectorPair p45 = Q6_W_vshuff_VVR(r5, r4, -4);
+        const HVX_VectorPair p67 = Q6_W_vshuff_VVR(r7, r6, -4);
+        const HVX_VectorPair q0 = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -8);
+        const HVX_VectorPair q1 = Q6_W_vshuff_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -8);
+        const HVX_VectorPair q2 = Q6_W_vshuff_VVR(Q6_V_lo_W(p67), Q6_V_lo_W(p45), -8);
+        const HVX_VectorPair q3 = Q6_W_vshuff_VVR(Q6_V_hi_W(p67), Q6_V_hi_W(p45), -8);
+        const HVX_VectorPair u0 = Q6_W_vshuff_VVR(Q6_V_lo_W(q2), Q6_V_lo_W(q0), -16);
+        const HVX_VectorPair u1 = Q6_W_vshuff_VVR(Q6_V_hi_W(q2), Q6_V_hi_W(q0), -16);
+        const HVX_VectorPair u2 = Q6_W_vshuff_VVR(Q6_V_lo_W(q3), Q6_V_lo_W(q1), -16);
+        const HVX_VectorPair u3 = Q6_W_vshuff_VVR(Q6_V_hi_W(q3), Q6_V_hi_W(q1), -16);
+        t[0 * 4 + g] = Q6_V_lo_W(u0); t[1 * 4 + g] = Q6_V_hi_W(u0);
+        t[2 * 4 + g] = Q6_V_lo_W(u1); t[3 * 4 + g] = Q6_V_hi_W(u1);
+        t[4 * 4 + g] = Q6_V_lo_W(u2); t[5 * 4 + g] = Q6_V_hi_W(u2);
+        t[6 * 4 + g] = Q6_V_lo_W(u3); t[7 * 4 + g] = Q6_V_hi_W(u3);
+    }
+    for (unsigned cg = 0; cg < 8; ++cg) {
+        const unsigned p0 = 4 * cg;
+        const HVX_VectorPair pab = Q6_W_vshuff_VVR(t[p0 + 1], t[p0 + 0], -32);
+        const HVX_VectorPair pcd = Q6_W_vshuff_VVR(t[p0 + 3], t[p0 + 2], -32);
+        const HVX_VectorPair out0 = Q6_W_vshuff_VVR(Q6_V_lo_W(pcd), Q6_V_lo_W(pab), -64);
+        const HVX_VectorPair out1 = Q6_W_vshuff_VVR(Q6_V_hi_W(pcd), Q6_V_hi_W(pab), -64);
+        r[p0 + 0] = Q6_V_lo_W(out0);
+        r[p0 + 1] = Q6_V_hi_W(out0);
+        r[p0 + 2] = Q6_V_lo_W(out1);
+        r[p0 + 3] = Q6_V_hi_W(out1);
     }
 }
 
@@ -94,17 +119,53 @@ constexpr uint32_t STATES = MAX_HEADS * HD * HD * 4;
 constexpr uint32_t WORK_TILES = 58;
 inline uint32_t area_bytes(uint32_t config) { return TILE + config + STATES + WORK_TILES * TILE; }
 
-// FlagMega state (value rows) <-> VTCM state (key rows), one head.
+// FlagMega state (value rows) <-> VTCM state (key rows), one head — zero-stack direct-to-VTCM transpose!
 inline void load_state(const float *flagmega, HVX_Vector *S) {
     constexpr uint64_t fetch_cfg = (uint64_t(HD * 4) << 32) | (uint64_t(HD * 4) << 16) | 32u;
     Q6_l2fetch_AP(const_cast<float *>(flagmega), fetch_cfg);
     for (unsigned n = 0; n < NV; ++n) {  // value block (contiguous 32 rows -> prefetch next value block!)
         if (n + 1 < NV) Q6_l2fetch_AP(const_cast<float *>(flagmega + 32 * (n + 1) * HD), fetch_cfg);
-        for (unsigned d = 0; d < NV; ++d) {  // key block
-            HVX_Vector r[32];
-            for (unsigned c = 0; c < 32; ++c) r[c] = ld(flagmega + (32 * n + c) * HD + 32 * d);
-            transpose32(r);  // r[i] = key 32d + i over values 32n..
-            for (unsigned i = 0; i < 32; ++i) S[(32 * d + i) * NV + n] = r[i];
+        for (unsigned d = 0; d < NV; ++d) {  // key block: stage 1..3 straight into S[(32*d+i)*NV + n]
+            for (unsigned g = 0; g < 4; ++g) {
+                const float *row0 = flagmega + (32 * n + 8 * g) * HD + 32 * d;
+                const HVX_Vector r0 = ld(row0 + 0 * HD), r1 = ld(row0 + 1 * HD);
+                const HVX_Vector r2 = ld(row0 + 2 * HD), r3 = ld(row0 + 3 * HD);
+                const HVX_Vector r4 = ld(row0 + 4 * HD), r5 = ld(row0 + 5 * HD);
+                const HVX_Vector r6 = ld(row0 + 6 * HD), r7 = ld(row0 + 7 * HD);
+                const HVX_VectorPair p01 = Q6_W_vshuff_VVR(r1, r0, -4);
+                const HVX_VectorPair p23 = Q6_W_vshuff_VVR(r3, r2, -4);
+                const HVX_VectorPair p45 = Q6_W_vshuff_VVR(r5, r4, -4);
+                const HVX_VectorPair p67 = Q6_W_vshuff_VVR(r7, r6, -4);
+                const HVX_VectorPair q0 = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -8);
+                const HVX_VectorPair q1 = Q6_W_vshuff_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -8);
+                const HVX_VectorPair q2 = Q6_W_vshuff_VVR(Q6_V_lo_W(p67), Q6_V_lo_W(p45), -8);
+                const HVX_VectorPair q3 = Q6_W_vshuff_VVR(Q6_V_hi_W(p67), Q6_V_hi_W(p45), -8);
+                const HVX_VectorPair u0 = Q6_W_vshuff_VVR(Q6_V_lo_W(q2), Q6_V_lo_W(q0), -16);
+                const HVX_VectorPair u1 = Q6_W_vshuff_VVR(Q6_V_hi_W(q2), Q6_V_hi_W(q0), -16);
+                const HVX_VectorPair u2 = Q6_W_vshuff_VVR(Q6_V_lo_W(q3), Q6_V_lo_W(q1), -16);
+                const HVX_VectorPair u3 = Q6_W_vshuff_VVR(Q6_V_hi_W(q3), Q6_V_hi_W(q1), -16);
+                S[(32 * d + 0 * 4 + g) * NV + n] = Q6_V_lo_W(u0);
+                S[(32 * d + 1 * 4 + g) * NV + n] = Q6_V_hi_W(u0);
+                S[(32 * d + 2 * 4 + g) * NV + n] = Q6_V_lo_W(u1);
+                S[(32 * d + 3 * 4 + g) * NV + n] = Q6_V_hi_W(u1);
+                S[(32 * d + 4 * 4 + g) * NV + n] = Q6_V_lo_W(u2);
+                S[(32 * d + 5 * 4 + g) * NV + n] = Q6_V_hi_W(u2);
+                S[(32 * d + 6 * 4 + g) * NV + n] = Q6_V_lo_W(u3);
+                S[(32 * d + 7 * 4 + g) * NV + n] = Q6_V_hi_W(u3);
+            }
+            for (unsigned cg = 0; cg < 8; ++cg) {
+                const unsigned p0 = 32 * d + 4 * cg;
+                const HVX_Vector a = S[(p0 + 0) * NV + n], b = S[(p0 + 1) * NV + n];
+                const HVX_Vector c = S[(p0 + 2) * NV + n], e = S[(p0 + 3) * NV + n];
+                const HVX_VectorPair pab = Q6_W_vshuff_VVR(b, a, -32);
+                const HVX_VectorPair pcd = Q6_W_vshuff_VVR(e, c, -32);
+                const HVX_VectorPair out0 = Q6_W_vshuff_VVR(Q6_V_lo_W(pcd), Q6_V_lo_W(pab), -64);
+                const HVX_VectorPair out1 = Q6_W_vshuff_VVR(Q6_V_hi_W(pcd), Q6_V_hi_W(pab), -64);
+                S[(p0 + 0) * NV + n] = Q6_V_lo_W(out0);
+                S[(p0 + 1) * NV + n] = Q6_V_hi_W(out0);
+                S[(p0 + 2) * NV + n] = Q6_V_lo_W(out1);
+                S[(p0 + 3) * NV + n] = Q6_V_hi_W(out1);
+            }
         }
     }
 }

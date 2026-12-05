@@ -116,12 +116,18 @@ inline bool norm_apply_pair_handoff(const Src *source0, const Scale *scale, cons
         const int64_t rt = row0 / 32, p = (row0 % 32) / 2, k_tiles = N / 32;
         HVX_Vector *__restrict const tile_base = reinterpret_cast<HVX_Vector *>(ho_vtcm + ho_offset + rt * k_tiles * 2048) + p;
         const int kt_n = int(k_tiles);
-        // Hexagon v81 4 MB L2 Store Law: keep <= 2 MB outputs (N <= 2048 @ pp256) L2-hot via plain aligned stores
-        // for immediate consumers (MoE router, in_proj_z, k/v_proj); use NT only for > 2 MB (e.g. N > 2048)!
+        // Hexagon v81 4 MB L2 Store Law: keep <= 2 MB outputs (e.g. N=2048 @ pp256) L2-hot via plain aligned stores
+        // for immediate consumers; use NT stores when FP32 output > 2 MB (e.g. N=2048 @ pp512 = 4 MB, or N > 2048)!
         const bool aligned_io = !((reinterpret_cast<uintptr_t>(src0) | reinterpret_cast<uintptr_t>(sc)
                                    | reinterpret_cast<uintptr_t>(bi) | reinterpret_cast<uintptr_t>(res0)
                                    | (N * 4)) & 127);
-        const bool nt_ok = NtStore && (N > 2048) && !((reinterpret_cast<uintptr_t>(res0) | (N * 4)) & 127);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        constexpr uint64_t ho_vtcm_sz = 8ull * 1024ull * 1024ull;
+#else
+        constexpr uint64_t ho_vtcm_sz = 4ull * 1024ull * 1024ull;
+#endif
+        const bool large_out = (N > 2048) || (ho_offset < ho_vtcm_sz && (ho_vtcm_sz - ho_offset) * 2ull > 2ull * 1024ull * 1024ull);
+        const bool nt_ok = NtStore && large_out && !((reinterpret_cast<uintptr_t>(res0) | (N * 4)) & 127);
         const HVX_VectorPred q_all = hvx_pred_all_true();
         if (zero_mean) {
             if (nt_ok) {

@@ -70,7 +70,22 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ftt::hexagon::parallel_for((ftt_ho_rows / 2) * ftt_ho_heads, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
                         const bool ftt_aligned_ok = !((reinterpret_cast<uintptr_t>(ftt_result + ftt_result_base)
                             | reinterpret_cast<uintptr_t>(ftt_partial_accumulator + ftt_acc_base) | (ftt_dim * 4)) & 127);
+                        const bool ftt_nt_ok = ftt_aligned_ok && ((ftt_ho_rows * ftt_ho_width * 4LL) > 2LL * 1024LL * 1024LL);
+                        const HVX_VectorPred ftt_q_all = ftt::hexagon::hvx_pred_all_true();
+                        const uint64_t ftt_row_b = uint64_t(ftt_dim) * 4ull;
+                        const uint64_t ftt_tok_b = uint64_t(ftt_ho_width) * 4ull;
+                        auto ftt_ho_fetch = [&](ftt::dim_t u_idx) {
+                            if (u_idx >= ftt_end) return;
+                            const ftt::dim_t tp_f = u_idx / ftt_ho_heads, h_f = u_idx % ftt_ho_heads;
+                            const ftt::dim_t r0_f = (2 * tp_f) * ftt_ho_heads + h_f;
+                            if (ftt_tok_b <= 0xffff && ftt_row_b <= 0xffff) {
+                                Q6_l2fetch_AP(const_cast<float *>(ftt_partial_accumulator + ftt_acc_base + r0_f * ftt_dim),
+                                              (ftt_tok_b << 32) | (ftt_row_b << 16) | 2u);
+                            }
+                        };
+                        for (ftt::dim_t k = 0; k < 4; ++k) ftt_ho_fetch(ftt_begin + k);
                         for (ftt::dim_t u = ftt_begin; u < ftt_end; ++u) {
+                            ftt_ho_fetch(u + 4);
                             const ftt::dim_t tp = u / ftt_ho_heads, h = u % ftt_ho_heads;
                             const ftt::dim_t t0 = 2 * tp, t1 = t0 + 1;
                             const ftt::dim_t r0 = t0 * ftt_ho_heads + h, r1 = t1 * ftt_ho_heads + h;
@@ -90,7 +105,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                                     : *reinterpret_cast<const HVX_UVector *>(s1 + k * 32);
                                 const HVX_Vector o0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a0, inv0));
                                 const HVX_Vector o1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(a1, inv1));
-                                if (ftt_aligned_ok) {
+                                if (ftt_nt_ok) {
+                                    ftt::hexagon::hvx_store_nt_aligned(d0 + k * 32, o0, ftt_q_all);
+                                    ftt::hexagon::hvx_store_nt_aligned(d1 + k * 32, o1, ftt_q_all);
+                                } else if (ftt_aligned_ok) {
                                     reinterpret_cast<HVX_Vector *>(d0)[k] = o0;
                                     reinterpret_cast<HVX_Vector *>(d1)[k] = o1;
                                 } else {

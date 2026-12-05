@@ -1,4 +1,5 @@
 #include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/math_hvx.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "qkv_rope_with_cache" and call.variant == "decode" %}
@@ -65,6 +66,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             constexpr ftt::dim_t ftt_dim = {{ head.head_dim }}LL, ftt_rot = {{ ftt_rot }}LL;
             static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
             static bool ftt_has_bias;
+            static bool ftt_linear;
+            static ftt::dim_t ftt_in0, ftt_in_step, ftt_dst0, ftt_dst_step, ftt_sq0, ftt_sq_step, ftt_cos0, ftt_cos_rep, ftt_cos_step;
             static ftt::dim_t ftt_in[{{ head.outer_capacity }}], ftt_cos[{{ head.outer_capacity }}], ftt_dst[{{ head.outer_capacity }}];
             static ftt::dim_t ftt_sq[{{ head.outer_capacity }}]{% if head.use_mean %}, ftt_sm[{{ head.outer_capacity }}]{% endif %};
 {% if not loop.first %}
@@ -132,9 +135,43 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     }
                 }
                 ftt_dense = ok ? 1 : -1;
+                ftt_linear = false;
+                if (ok && {{ head.outer_capacity }}LL >= 1) {
+                    ftt_in0 = ftt_in[0];
+                    ftt_in_step = ({{ head.outer_capacity }}LL > 1) ? (ftt_in[1] - ftt_in[0]) : ftt_dim;
+                    ftt_sq0 = ftt_sq[0];
+                    ftt_sq_step = ({{ head.outer_capacity }}LL > 1) ? (ftt_sq[1] - ftt_sq[0]) : 1;
+                    ftt_dst0 = ftt_dst[0];
+                    ftt_dst_step = ({{ head.outer_capacity }}LL > 1) ? (ftt_dst[1] - ftt_dst[0]) : ftt_dim;
+                    ftt_cos0 = ftt_cos[0];
+                    ftt_cos_rep = {{ head.outer_capacity }}LL;
+                    ftt_cos_step = 0;
+                    for (ftt::dim_t r = 1; r < {{ head.outer_capacity }}LL; ++r) {
+                        if (ftt_cos[r] != ftt_cos0) {
+                            ftt_cos_rep = r;
+                            ftt_cos_step = ftt_cos[r] - ftt_cos0;
+                            break;
+                        }
+                    }
+                    bool lin = {% if head.use_mean %}false{% else %}true{% endif %};
+                    for (ftt::dim_t r = 0; lin && r < {{ head.outer_capacity }}LL; ++r) {
+                        lin = (ftt_in[r] == ftt_in0 + r * ftt_in_step)
+                            && (ftt_sq[r] == ftt_sq0 + r * ftt_sq_step)
+{% if loop.first %}
+                            && (ftt_dst[r] == ftt_dst0 + r * ftt_dst_step)
+{% endif %}
+                            && (ftt_cos[r] == ftt_cos0 + (r / ftt_cos_rep) * ftt_cos_step);
+                    }
+                    ftt_linear = lin;
+                }
             }
             if (ftt_dense > 0) {
                 const bool has_bias = ftt_has_bias;
+                const bool linear = ftt_linear;
+                const ftt::dim_t in0 = ftt_in0, in_step = ftt_in_step;
+                const ftt::dim_t sq0 = ftt_sq0, sq_step = ftt_sq_step;
+                const ftt::dim_t dst0 = ftt_dst0, dst_step = ftt_dst_step;
+                const ftt::dim_t cos0 = ftt_cos0, cos_rep = ftt_cos_rep, cos_step = ftt_cos_step;
                 ftt::hexagon::parallel_for({{ head.outer_capacity }}LL, [&](ftt::dim_t ftt_outer_begin, ftt::dim_t ftt_outer_end) {
                     // Hoist small per-head scale/bias vectors out of the row loop (loaded once per thread!).
                     HVX_Vector scale_v[ftt_dim / 32], bias_v[ftt_dim / 32];
@@ -143,26 +180,48 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                         if (has_bias) bias_v[i] = *reinterpret_cast<const HVX_UVector *>(reinterpret_cast<const float *>(ftt_{{ prefix }}_bias) + 32 * i);
                     }
                     const HVX_Vector sign_mask = Q6_V_vsplat_R(static_cast<int>(0x80000000u));
-                    // Prefetch head rows into L2 four rows ahead.
+{% if loop.first %}
+                    const bool ftt_q_nt = linear && (dst_step == ftt_dim)
+                        && (({{ head.outer_capacity }}LL * ftt_dim * 4LL) > 2LL * 1024LL * 1024LL)
+                        && !((reinterpret_cast<uintptr_t>(reinterpret_cast<const float *>(ftt_{{ prefix }}_output) + dst0) | (ftt_dim * 4)) & 127);
+                    const HVX_VectorPred ftt_q_all = ftt::hexagon::hvx_pred_all_true();
+{% endif %}
+                    // Batch L2 prefetch 8 contiguous rows (4 KB) at once when linear (8x fewer l2fetch ops!).
+                    const bool batch_fetch = linear && (in_step == ftt_dim);
+                    auto ftt_fetch_batch = [&](ftt::dim_t first) {
+                        if (first >= ftt_outer_end) return;
+                        const uint64_t bytes = uint64_t((ftt_outer_end - first < 8 ? ftt_outer_end - first : 8) * ftt_dim * 4);
+                        if (bytes <= 0xffff)
+                            Q6_l2fetch_AP(const_cast<float *>(reinterpret_cast<const float *>(ftt_{{ prefix }}_input) + in0 + first * ftt_dim),
+                                          (bytes << 32) | (bytes << 16) | 1u);
+                    };
                     auto ftt_fetch = [&](ftt::dim_t row) {
                         if (row < ftt_outer_end)
                             Q6_l2fetch_AP(const_cast<float *>(reinterpret_cast<const float *>(ftt_{{ prefix }}_input) + ftt_in[row]),
                                           (uint64_t(ftt_dim * 4) << 32) | (uint64_t(ftt_dim * 4) << 16) | 1u);
                     };
-                    for (ftt::dim_t k = 0; k < 4; ++k) ftt_fetch(ftt_outer_begin + k);
+                    if (batch_fetch) ftt_fetch_batch(ftt_outer_begin);
+                    else for (ftt::dim_t k = 0; k < 4; ++k) ftt_fetch(ftt_outer_begin + k);
                     for (ftt::dim_t {{ prefix }}_outer_index = ftt_outer_begin; {{ prefix }}_outer_index < ftt_outer_end; ++{{ prefix }}_outer_index) {
                         const ftt::dim_t row = {{ prefix }}_outer_index;
-                        ftt_fetch(row + 4);
+                        if (batch_fetch) {
+                            if (((row - ftt_outer_begin) & 7) == 0) ftt_fetch_batch(row + 8);
+                        } else {
+                            ftt_fetch(row + 4);
+                        }
+                        const ftt::dim_t sq_idx = linear ? (sq0 + row * sq_step) : ftt_sq[row];
+                        const ftt::dim_t in_idx = linear ? (in0 + row * in_step) : ftt_in[row];
+                        const ftt::dim_t cos_idx = linear ? (cos0 + (row / cos_rep) * cos_step) : ftt_cos[row];
 {% if head.use_mean %}
                         const float mean = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sm[row]]) / {{ head.normalization_size }}.0f;
-                        const float variance = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sq[row]]) / {{ head.normalization_size }}.0f - mean * mean;
+                        const float variance = ftt::to_float(ftt_{{ prefix }}_stats[sq_idx]) / {{ head.normalization_size }}.0f - mean * mean;
                         const HVX_Vector vmean = ftt::hexagon::hvx_f32(mean);
 {% else %}
-                        const float variance = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sq[row]]) / {{ head.normalization_size }}.0f;
+                        const float variance = ftt::to_float(ftt_{{ prefix }}_stats[sq_idx]) / {{ head.normalization_size }}.0f;
 {% endif %}
                         const float inv_f = ftt::rsqrt(ftt::max(variance, 0.0f) + {{ head.epsilon }}f);
                         const HVX_Vector inv = ftt::hexagon::hvx_f32(inv_f);
-                        const float *const x = reinterpret_cast<const float *>(ftt_{{ prefix }}_input) + ftt_in[row];
+                        const float *const x = reinterpret_cast<const float *>(ftt_{{ prefix }}_input) + in_idx;
                         HVX_Vector n[ftt_dim / 32];
                         for (ftt::dim_t i = 0; i < ftt_dim / 32; ++i) {
                             const HVX_Vector v = *reinterpret_cast<const HVX_UVector *>(x + 32 * i);
@@ -174,10 +233,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                             const HVX_Vector scaled = Q6_Vqf32_vmpy_VsfVsf(unit, scale_v[i]);
                             n[i] = Q6_Vsf_equals_Vqf32(has_bias ? Q6_Vqf32_vadd_Vqf32Vsf(scaled, bias_v[i]) : scaled);
                         }
-                        const float *const cs = reinterpret_cast<const float *>(ftt_{{ prefix }}_cosine) + ftt_cos[row];
-                        const float *const sn = reinterpret_cast<const float *>(ftt_{{ prefix }}_sine) + ftt_cos[row];
+                        const float *const cs = reinterpret_cast<const float *>(ftt_{{ prefix }}_cosine) + cos_idx;
+                        const float *const sn = reinterpret_cast<const float *>(ftt_{{ prefix }}_sine) + cos_idx;
 {% if loop.first %}
-                        float *const out = reinterpret_cast<float *>(ftt_{{ prefix }}_output) + ftt_dst[row];
+                        float *const out = reinterpret_cast<float *>(ftt_{{ prefix }}_output) + (linear ? (dst0 + row * dst_step) : ftt_dst[row]);
                         for (ftt::dim_t i = 0; i < ftt_dim / 32; ++i) {
                             HVX_Vector r = n[i];
                             if (i < ftt_rot / 32) {
@@ -187,7 +246,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                                     Q6_Vqf32_vmpy_VsfVsf(n[i], *reinterpret_cast<const HVX_UVector *>(cs + 32 * i)),
                                     Q6_Vqf32_vmpy_VsfVsf(rotated, *reinterpret_cast<const HVX_UVector *>(sn + 32 * i))));
                             }
-                            *reinterpret_cast<HVX_UVector *>(out + 32 * i) = r;
+                            if (ftt_q_nt) ftt::hexagon::hvx_store_nt_aligned(out + 32 * i, r, ftt_q_all);
+                            else *reinterpret_cast<HVX_UVector *>(out + 32 * i) = r;
                         }
 {% else %}
                         if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_kv_cache)>>, _Float16>) {
