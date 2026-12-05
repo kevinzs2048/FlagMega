@@ -640,9 +640,26 @@ inline bool attention_prefill_hmx_impl(QueryAt query_at, MaxAt max_at, SumAt sum
                     const int64_t t0 = tg_of(g0 + gi) * group;
                     const int64_t vh = vh_of(g0 + gi);
                     uint8_t *G = group_at(gi);
-                    // Row-pair outer, d inner: reads contiguous HeadDim*4 bytes per row with 1 burst instead of DT strided passes!
+                    // Row-pair outer, d inner: reads contiguous HeadDim*4 bytes per row with L2 prefetch!
                     uint8_t *const q_base_ptr = G + q_part + r * DT * TILE;
+                    const uint64_t q_row_b = uint64_t(HeadDim) * 4ull;
+                    auto fetch_qp = [&](unsigned pp) {
+                        if (pp >= 16u) return;
+                        const unsigned R0f = r * 32 + 2 * pp, R1f = R0f + 1;
+                        if ((t0 + (R0f >> hpk_shift)) < tokens) {
+                            const int64_t h0f = (vh << hpk_shift) + (R0f & hpk_mask);
+                            Q6_l2fetch_AP(const_cast<float *>(query_at((t0 + (R0f >> hpk_shift)) * q_heads + h0f)),
+                                          (q_row_b << 32) | (q_row_b << 16) | 1u);
+                        }
+                        if ((t0 + (R1f >> hpk_shift)) < tokens) {
+                            const int64_t h1f = (vh << hpk_shift) + (R1f & hpk_mask);
+                            Q6_l2fetch_AP(const_cast<float *>(query_at((t0 + (R1f >> hpk_shift)) * q_heads + h1f)),
+                                          (q_row_b << 32) | (q_row_b << 16) | 1u);
+                        }
+                    };
+                    fetch_qp(0); fetch_qp(1);
                     for (unsigned p = 0; p < 16; ++p) {
+                        fetch_qp(p + 2);
                         const unsigned R0 = r * 32 + 2 * p, R1 = R0 + 1;
                         const bool ok0 = (t0 + (R0 >> hpk_shift)) < tokens;
                         const bool ok1 = (t0 + (R1 >> hpk_shift)) < tokens;
@@ -822,6 +839,8 @@ inline bool attention_prefill_hmx_impl(QueryAt query_at, MaxAt max_at, SumAt sum
                         if (lim_tile_min > kvlen - 1) lim_tile_min = kvlen - 1;
                         if (nk == NKT && lim_tile_min >= sb_end_key) {
                             // 97%+ of 4K/8K tiles: ALL 16 row-pairs fully unmasked, ZERO branches, ZERO stack spills, ZERO scalar!
+                            // Reduce sum in qf16 (5 ops instead of 10 FP32 ops + Wsf_vcvt + vshuff) and convert ONCE after loop!
+                            HVX_Vector sum_new_hf = zero_v;
                             if constexpr (NKT == 8) {
                                 if (!any_downscaled) {
                                     for (unsigned q = 0; q < 16; ++q) {
@@ -846,15 +865,10 @@ inline bool attention_prefill_hmx_impl(QueryAt query_at, MaxAt max_at, SumAt sum
                                         hvx_exp2_f16_x4(v4, v5, v6, v7, p_shift);
                                         s_row[4 * 16] = v4; s_row[5 * 16] = v5; s_row[6 * 16] = v6; s_row[7 * 16] = v7;
                                         const HVX_Vector sum47 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vadd_VhfVhf(v4, v5), Q6_Vqf16_vadd_VhfVhf(v6, v7));
-                                        const HVX_VectorPair sw = Q6_Wsf_vcvt_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vqf16(sum03, sum47)));
-                                        HVX_Vector rs0 = Q6_V_lo_W(sw), rs1 = Q6_V_hi_W(sw);
-                                        for (int k = 64; k >= 4; k >>= 1) {
-                                            rs0 = Q6_Vsf_vadd_VsfVsf(rs0, Q6_V_vror_VR(rs0, k));
-                                            rs1 = Q6_Vsf_vadd_VsfVsf(rs1, Q6_V_vror_VR(rs1, k));
-                                        }
-                                        const HVX_Vector sum_pair = Q6_V_lo_W(Q6_W_vshuff_VVR(rs1, rs0, -4));
-                                        const HVX_VectorPred p_sf = Q6_Q_and_QQn(Q6_Q_vsetq2_R(8 * (q + 1)), Q6_Q_vsetq_R(8 * q));
-                                        sum_sf = Q6_V_vmux_QVV(p_sf, sum_pair, sum_sf);
+                                        HVX_Vector sum_qf = Q6_Vqf16_vadd_Vqf16Vqf16(sum03, sum47);
+                                        for (int s = 64; s >= 4; s >>= 1)
+                                            sum_qf = Q6_Vqf16_vadd_Vqf16Vqf16(sum_qf, Q6_V_vror_VR(sum_qf, s));
+                                        sum_new_hf = Q6_V_vmux_QVV(p_w, Q6_Vhf_equals_Vqf16(sum_qf), sum_new_hf);
                                     }
                                 } else {
                                     for (unsigned q = 0; q < 16; ++q) {
@@ -884,15 +898,10 @@ inline bool attention_prefill_hmx_impl(QueryAt query_at, MaxAt max_at, SumAt sum
                                         hvx_exp2_f16_x4(v4, v5, v6, v7, p_shift);
                                         s_row[4 * 16] = v4; s_row[5 * 16] = v5; s_row[6 * 16] = v6; s_row[7 * 16] = v7;
                                         const HVX_Vector sum47 = Q6_Vqf16_vadd_Vqf16Vqf16(Q6_Vqf16_vadd_VhfVhf(v4, v5), Q6_Vqf16_vadd_VhfVhf(v6, v7));
-                                        const HVX_VectorPair sw = Q6_Wsf_vcvt_Vhf(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vqf16(sum03, sum47)));
-                                        HVX_Vector rs0 = Q6_V_lo_W(sw), rs1 = Q6_V_hi_W(sw);
-                                        for (int k = 64; k >= 4; k >>= 1) {
-                                            rs0 = Q6_Vsf_vadd_VsfVsf(rs0, Q6_V_vror_VR(rs0, k));
-                                            rs1 = Q6_Vsf_vadd_VsfVsf(rs1, Q6_V_vror_VR(rs1, k));
-                                        }
-                                        const HVX_Vector sum_pair = Q6_V_lo_W(Q6_W_vshuff_VVR(rs1, rs0, -4));
-                                        const HVX_VectorPred p_sf = Q6_Q_and_QQn(Q6_Q_vsetq2_R(8 * (q + 1)), Q6_Q_vsetq_R(8 * q));
-                                        sum_sf = Q6_V_vmux_QVV(p_sf, sum_pair, sum_sf);
+                                        HVX_Vector sum_qf = Q6_Vqf16_vadd_Vqf16Vqf16(sum03, sum47);
+                                        for (int s = 64; s >= 4; s >>= 1)
+                                            sum_qf = Q6_Vqf16_vadd_Vqf16Vqf16(sum_qf, Q6_V_vror_VR(sum_qf, s));
+                                        sum_new_hf = Q6_V_vmux_QVV(p_w, Q6_Vhf_equals_Vqf16(sum_qf), sum_new_hf);
                                     }
                                 }
                             } else {
@@ -957,17 +966,12 @@ inline bool attention_prefill_hmx_impl(QueryAt query_at, MaxAt max_at, SumAt sum
                                             sum_qf = Q6_Vqf16_vadd_Vqf16Vhf(sum_qf, p);
                                         }
                                     }
-                                    const HVX_VectorPair sw = Q6_Wsf_vcvt_Vhf(Q6_Vhf_equals_Vqf16(sum_qf));
-                                    HVX_Vector rs0 = Q6_V_lo_W(sw), rs1 = Q6_V_hi_W(sw);
-                                    for (int k = 64; k >= 4; k >>= 1) {
-                                        rs0 = Q6_Vsf_vadd_VsfVsf(rs0, Q6_V_vror_VR(rs0, k));
-                                        rs1 = Q6_Vsf_vadd_VsfVsf(rs1, Q6_V_vror_VR(rs1, k));
-                                    }
-                                    const HVX_Vector sum_pair = Q6_V_lo_W(Q6_W_vshuff_VVR(rs1, rs0, -4));
-                                    const HVX_VectorPred p_sf = Q6_Q_and_QQn(Q6_Q_vsetq2_R(8 * (q + 1)), Q6_Q_vsetq_R(8 * q));
-                                    sum_sf = Q6_V_vmux_QVV(p_sf, sum_pair, sum_sf);
+                                    for (int s = 64; s >= 4; s >>= 1)
+                                        sum_qf = Q6_Vqf16_vadd_Vqf16Vqf16(sum_qf, Q6_V_vror_VR(sum_qf, s));
+                                    sum_new_hf = Q6_V_vmux_QVV(p_w, Q6_Vhf_equals_Vqf16(sum_qf), sum_new_hf);
                                 }
                             }
+                            sum_sf = Q6_V_lo_W(Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(sum_new_hf)));
                         } else {
                             for (unsigned q = 0; q < 16; ++q) {
                                 HVX_Vector *__restrict s_row = s_tile + q;

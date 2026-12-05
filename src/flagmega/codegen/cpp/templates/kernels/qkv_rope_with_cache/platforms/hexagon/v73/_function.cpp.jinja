@@ -202,6 +202,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     };
                     if (batch_fetch) ftt_fetch_batch(ftt_outer_begin);
                     else for (ftt::dim_t k = 0; k < 4; ++k) ftt_fetch(ftt_outer_begin + k);
+                    ftt::dim_t cos_cur = linear ? (cos0 + (ftt_outer_begin / cos_rep) * cos_step) : 0;
+                    ftt::dim_t cos_rem = linear ? (cos_rep - (ftt_outer_begin % cos_rep)) : 0;
                     for (ftt::dim_t {{ prefix }}_outer_index = ftt_outer_begin; {{ prefix }}_outer_index < ftt_outer_end; ++{{ prefix }}_outer_index) {
                         const ftt::dim_t row = {{ prefix }}_outer_index;
                         if (batch_fetch) {
@@ -211,7 +213,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                         }
                         const ftt::dim_t sq_idx = linear ? (sq0 + row * sq_step) : ftt_sq[row];
                         const ftt::dim_t in_idx = linear ? (in0 + row * in_step) : ftt_in[row];
-                        const ftt::dim_t cos_idx = linear ? (cos0 + (row / cos_rep) * cos_step) : ftt_cos[row];
+                        const ftt::dim_t cos_idx = linear ? cos_cur : ftt_cos[row];
+                        if (linear && --cos_rem == 0) { cos_rem = cos_rep; cos_cur += cos_step; }
 {% if head.use_mean %}
                         const float mean = ftt::to_float(ftt_{{ prefix }}_stats[ftt_sm[row]]) / {{ head.normalization_size }}.0f;
                         const float variance = ftt::to_float(ftt_{{ prefix }}_stats[sq_idx]) / {{ head.normalization_size }}.0f - mean * mean;
