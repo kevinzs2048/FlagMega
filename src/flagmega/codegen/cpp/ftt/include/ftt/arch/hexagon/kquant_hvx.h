@@ -55,9 +55,13 @@ template <> struct kq_format<kq_encoding::q5_k> {
 template <> struct kq_format<kq_encoding::q6_k> {
     static constexpr int64_t block_bytes = 210, unit_blocks = 2, unit_tiles = 16, unit_bytes = 13440, header = 0;
 };
+template <> struct kq_format<kq_encoding::q8_0> {
+    static constexpr int64_t block_bytes = 272, unit_blocks = 1, unit_tiles = 8, unit_bytes = 8704, header = 0;
+};
 static_assert(kq_format<kq_encoding::q4_k>::unit_bytes == 32 * 144, "Q4_K unit");
 static_assert(kq_format<kq_encoding::q5_k>::unit_bytes == 32 * 176, "Q5_K unit");
 static_assert(kq_format<kq_encoding::q6_k>::unit_bytes == 64 * 210, "Q6_K unit");
+static_assert(kq_format<kq_encoding::q8_0>::unit_bytes == 4 * q8_0_pair_bytes, "Q8_0 unit");
 
 template <kq_encoding F> constexpr int kq_format_id() { return 1 + static_cast<int>(F); }
 template <kq_encoding F> constexpr int64_t kq_row_bytes(int64_t k) { return k / 256 * kq_format<F>::block_bytes; }
@@ -88,7 +92,18 @@ inline void kq_repack_unit(const unsigned char *rows, int64_t row_bytes, int64_t
     memset(target, 0, fmt::unit_bytes);
     for (int c = 0; c < 32; ++c) {
         const unsigned char *row = rows + c * row_bytes;
-        if constexpr (F == kq_encoding::q6_k) {
+        if constexpr (F == kq_encoding::q8_0) {
+            for (int pair = 0; pair < 4; ++pair) {
+                unsigned char *tiles = target + pair * q8_0_pair_bytes;
+                for (unsigned j = 0; j < 2; ++j) {
+                    const int64_t block = unit * 8 + 2 * pair + j;
+                    const unsigned char *source = row + block * 34;
+                    for (unsigned k = 0; k < 32; ++k)
+                        tiles[j * q8_0_tile_bytes + (k / 2) * 64 + 2 * c + (k % 2)] = source[2 + k];
+                    memcpy(tiles + 2 * q8_0_tile_bytes + (2 * c + j) * 2, source, 2);
+                }
+            }
+        } else if constexpr (F == kq_encoding::q6_k) {
             for (int b = 0; b < 2; ++b) {
                 const unsigned char *block = row + (2 * unit + b) * fmt::block_bytes;
                 unsigned char *out = target + b * 6656;
@@ -389,14 +404,18 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot(const kq_matvec_job
 #endif
     using fmt = kq_format<F>;
     const int64_t block0 = index * fmt::unit_tiles;  // the unit's first 32-column block
-    if constexpr (F == kq_encoding::q6_k) {
-        const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(unit + 13312));
+    if constexpr (F == kq_encoding::q8_0) {
+        const q8_0_matvec_job qj{nullptr, 0, 0, job.words, job.scales, nullptr, nullptr};
+#pragma unroll
+        for (int p = 0; p < 4; ++p)
+            acc = q8_0_pair<Aligned>(qj, unit + p * q8_0_pair_bytes, index * 4 + p, acc);
+        return acc;
+    } else if constexpr (F == kq_encoding::q6_k) {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
         const HVX_Vector mask15 = Q6_Vb_vsplat_R(15), bits48 = Q6_Vb_vsplat_R(48), bias32 = Q6_Vb_vsplat_R(32);
 #pragma unroll
         for (int b = 0; b < 2; ++b) {
             const unsigned char *block = unit + b * 6656;
-            const HVX_Vector db = b ? Q6_V_hi_W(d) : Q6_V_lo_W(d);
             HVX_Vector block_qf = Q6_V_vzero();
 #pragma unroll
             for (int q = 0; q < 4; ++q) {  // pair t = q: sub-blocks 4q .. 4q + 3 (tiles 2q, 2q + 1)
@@ -454,10 +473,15 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot(const kq_matvec_job
                     block_qf = Q6_Vqf32_vadd_Vqf32Vqf32(block_qf, Q6_Vqf32_vmpy_VsfVsf(sum1, sc1));
                 }
             }
+            // Load & convert d right before use (avoids spilling Q6_Wsf_vcvt_Vhf across the
+            // unrolled q-loop and works around a hexagon-clang++ 21.0.04 double sf=qf32 bug).
+            const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(unit + 13312));
+            const HVX_Vector db = b ? Q6_V_hi_W(d) : Q6_V_lo_W(d);
             acc = Q6_Vsf_vadd_VsfVsf(acc, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(block_qf), db)));
         }
         return acc;
 #else
+        const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(unit + 13312));
 #pragma unroll
         for (int b = 0; b < 2; ++b) {
             const unsigned char *block = unit + b * 6656;
@@ -503,7 +527,9 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot(const kq_matvec_job
 #endif
     } else {
         const unsigned char *header = unit + fmt::header;
+#if !(defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
         const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(header));  // lo: d[c], hi: dmin[c]
+#endif
         const HVX_Vector a = kq_vload<Aligned>(header + 128), b = kq_vload<Aligned>(header + 256),
                          c = kq_vload<Aligned>(header + 384);
         const HVX_Vector six = Q6_Vb_vsplat_R(63), four = Q6_Vb_vsplat_R(15), top = Q6_Vb_vsplat_R(48);
@@ -558,6 +584,7 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot(const kq_matvec_job
             }
         }
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(header));  // lo: d[c], hi: dmin[c]
         const HVX_Vector unit_qf = Q6_Vqf32_vsub_Vqf32Vqf32(
             Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(dm), Q6_Vsf_equals_Vqf32(pos_qf)),
             Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(dm), Q6_Vsf_equals_Vqf32(neg_qf)));
@@ -1307,7 +1334,24 @@ inline void kq_dequantize_units(const unsigned char *__restrict units, int64_t c
     for (int64_t u = 0; u < count; ++u) {
         const unsigned char *unit = units + u * fmt::unit_bytes;
         HVX_Vector *const tiles = dst + u * fmt::unit_tiles * 16;
-        if constexpr (F == kq_encoding::q6_k) {
+        if constexpr (F == kq_encoding::q8_0) {
+            for (int pair = 0; pair < 4; ++pair) {
+                const auto *vectors = reinterpret_cast<const HVX_UVector *>(unit + pair * q8_0_pair_bytes);
+                const HVX_Vector scales = vectors[16];
+                const HVX_Vector s0 = Q6_Vh_vshuffe_VhVh(scales, scales);
+                const HVX_Vector s1 = Q6_Vh_vshuffo_VhVh(scales, scales);
+                for (int j = 0; j < 2; ++j) {
+                    const HVX_UVector *src = vectors + j * 8;
+                    HVX_Vector *out = tiles + (2 * pair + j) * 16;
+                    const HVX_Vector sc = j ? s1 : s0;
+                    for (int i = 0; i < 8; ++i) {
+                        const HVX_VectorPair h = Q6_Wh_vunpack_Vb(src[i]);
+                        out[2 * i + 0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(h)), sc));
+                        out[2 * i + 1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(h)), sc));
+                    }
+                }
+            }
+        } else if constexpr (F == kq_encoding::q6_k) {
             const HVX_Vector dv = kq_load(unit + 13312);
             for (int b = 0; b < 2; ++b) {
                 const unsigned char *block = unit + b * 6656;

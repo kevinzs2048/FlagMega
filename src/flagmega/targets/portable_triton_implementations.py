@@ -433,6 +433,20 @@ def portable_triton_implementation_model(
             facts={"portable_triton": True},
         ),
         _implementation(
+            "tir.dense_matmul.gemv_tn32",
+            "dense_matmul",
+            "gemv",
+            {"block_k": 128, "tile_n": 32},
+            contract={
+                "supports_local_row_loop": True,
+                "input_kind": "logical",
+                "epilogue": "none",
+                "vectorization_kind": "output_axis",
+                "distribution_kind": "canonical",
+            },
+            facts={"portable_triton": True},
+        ),
+        _implementation(
             "tir.dense_matmul.tensor_descriptor_gemv",
             "dense_matmul",
             "tensor_descriptor_gemv",
@@ -2178,6 +2192,7 @@ def portable_triton_implementation_model(
             "tir.dense_matmul.packed_k_major_gemv_tn32_bk128",
             "tir.dense_matmul.packed_k_major_gemv_tn16_bk128",
             "tir.dense_matmul.packed_k_major_gemv",
+            "tir.dense_matmul.gemv_tn32",
             "tir.dense_matmul.gemv",
             "tir.dense_matmul.tensor_descriptor_gemv",
             "tir.dense_matmul.tensor_descriptor_smem_pipeline_gemv",

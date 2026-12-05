@@ -20,6 +20,12 @@
         const float ftt_value = lhs_value / rhs_value;
 {% elif call.variant == "sigmoid" %}
         const float ftt_value = ftt::sigmoid(lhs_value);
+{% elif call.variant == "ple_gate" %}
+        const float ftt_mag = sqrtf(fmaxf(fabsf(lhs_value), 1e-6f));
+        const float ftt_signed = lhs_value > 0.0f ? ftt_mag : (lhs_value < 0.0f ? -ftt_mag : 0.0f);
+        const float ftt_value = ftt::sigmoid(ftt_signed);
+{% elif call.variant == "scale" %}
+        const float ftt_value = lhs_value * float({{ "%.9g" | format(call.scale) }});
 {% elif call.variant == "silu" %}
 {% if call.math_mode | default('fast') == 'accurate' %}
         const float ftt_value = lhs_value / (1.0f + expf(-lhs_value));

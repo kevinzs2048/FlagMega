@@ -22,13 +22,35 @@ sessions and replays that prefix.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
 from .sampling import SamplingConfig, sample_logits
+
+_MEMCPY_POOL: ThreadPoolExecutor | None = None
+
+
+def _fast_memmove(dst_addr: int, src_addr: int, nbytes: int) -> None:
+    """Multi-threaded memcpy for large overflow rdata staging (>= 64 MiB)."""
+    if nbytes < (64 << 20):
+        ctypes.memmove(dst_addr, src_addr, nbytes)
+        return
+    global _MEMCPY_POOL
+    workers = min(8, os.cpu_count() or 4)
+    if _MEMCPY_POOL is None:
+        _MEMCPY_POOL = ThreadPoolExecutor(max_workers=workers)
+    chunk = ((nbytes + workers - 1) // workers + 4095) & ~4095
+    futs = []
+    for off in range(0, nbytes, chunk):
+        sz = min(chunk, nbytes - off)
+        futs.append(_MEMCPY_POOL.submit(ctypes.memmove, dst_addr + off, src_addr + off, sz))
+    for f in futs:
+        f.result()
 
 
 def _state_tensors(ref_type, paged_state=None):
@@ -64,7 +86,8 @@ class HexagonPart:
     """One artifact in one cDSP session: its states, results and pools in dmabuf."""
 
     def __init__(self, index, artifact, library, shared_states=None, program=0, session=None, rdata_buffer=None,
-                 shared_pools=None, rdata_preloaded=False):
+                 shared_pools=None, rdata_preloaded=False, rdata_offset=0, overflow_slot=None, overflow_id=None,
+                 overflow_host=None, overflow_nbytes=0):
         """``shared_states``: another part over the same layers whose state
         buffers, rdata buffer (when this artifact's rdata is a byte prefix of
         its) and session this part uses: ``program`` of that part's
@@ -134,6 +157,12 @@ class HexagonPart:
         self._initial = {} if shared_states is not None else {name: host[name].clone() for name in state_names}
         self.program = program
         self._prefix_rdata = set()  # rdata digests verified as a prefix of this part's
+        self._aliased_input = False
+        self._overflow_slot = shared_states._overflow_slot if shared_states is not None else overflow_slot
+        self._overflow_id = shared_states._overflow_id if shared_states is not None else overflow_id
+        self._overflow_host = shared_states._overflow_host if shared_states is not None else overflow_host
+        self._overflow_nbytes = shared_states._overflow_nbytes if shared_states is not None else int(overflow_nbytes)
+        self._rdata_offset = shared_states._rdata_offset if shared_states is not None else int(rdata_offset)
         self._owns_session = shared_states is None and session is None
         if session is not None and shared_states is not None:
             raise ValueError("A part takes either shared_states or a session, not both.")
@@ -191,15 +220,19 @@ class HexagonPart:
                         view.zero_()
                 self.views[name] = view
                 allocated[name] = buffer
-            self.arguments = [(allocated[name], 0) for name in signature]
+            self.arguments = [
+                (allocated[name], self._rdata_offset if name == "rdata" else 0)
+                for name in signature
+            ]
             # Only the input and the results cross to the host per token; the
             # weights, pools and states stay device-only between launches.
             for (buffer, _), name in zip(self.arguments, signature):
                 pool = pools.get(name)
                 shared = (shared_states is not None and (name in state_names or name == "rdata")) or (
-                    shared_pools is not None and pool is not None and pool["storage"] in shared_pools)
-                # last_row stays host-visible: a padded prefill chunk sets it per call.
-                if name != self.first_name and name not in self.results and name != "last_row" and not shared:
+                    shared_pools is not None and pool is not None and pool["storage"] in shared_pools) or (
+                    self._overflow_slot is not None and name == "rdata")
+                # last_row and ple_rows stay host-visible: per-call host inputs.
+                if name != self.first_name and name not in self.results and name not in ("last_row", "ple_rows") and not shared:
                     self.session.set_host_access(buffer, False)
         except BaseException:
             if self._owns_session:
@@ -210,10 +243,38 @@ class HexagonPart:
     def buffer(self, name):
         return self.arguments[self._signature.index(name)][0]
 
-    def run(self, first, flags=0, valid=None):
+    def _stage_overflow_in(self):
+        slot = getattr(self, "_overflow_slot", None)
+        if slot is None:
+            return
+        if slot["resident"] != self._overflow_id:
+            buf = slot["buffer"]
+            nbytes = self._overflow_nbytes
+            _fast_memmove(buf.address, int(self._overflow_host.ctypes.data), nbytes)
+            if not (os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_DIRECT", "1") == "1" and nbytes >= (64 << 20)):
+                self.session.sync_range(buf, 0, nbytes, to_host=False)
+            slot["resident"] = self._overflow_id
+
+    def _snapshot_overflow_if_needed(self):
+        slot = getattr(self, "_overflow_slot", None)
+        if slot is None:
+            return
+        key = (self._overflow_id, self.program)
+        if key not in slot["warmed_programs"]:
+            buf = slot["buffer"]
+            nbytes = self._overflow_nbytes
+            if not (os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_DIRECT", "1") == "1" and nbytes >= (64 << 20)):
+                self.session.sync_range(buf, 0, nbytes, to_host=True)
+            _fast_memmove(int(self._overflow_host.ctypes.data), buf.address, nbytes)
+            slot["warmed_programs"].add(key)
+
+    def run(self, first, flags=0, valid=None, ple_rows=None):
         """One launch; returns the result views (aliasing the dmabuf memory). ``valid``: of a prefill
         chunk's rows, the leading ones that are prompt tokens (the rest are padding, launch flags 4-13)."""
-        self.views[self.first_name].copy_(first.reshape(self.views[self.first_name].shape))
+        if not getattr(self, "_aliased_input", False):
+            self.views[self.first_name].copy_(first.reshape(self.views[self.first_name].shape))
+        if ple_rows is not None and "ple_rows" in self.views:
+            self.views["ple_rows"].copy_(ple_rows.reshape(self.views["ple_rows"].shape))
         rows = int(self.metadata.get("tokens_per_call", 1))
         if valid is not None and valid != rows:
             if not 0 < valid < rows or valid > 0x3ff:
@@ -221,9 +282,11 @@ class HexagonPart:
             flags = int(flags) | (int(valid) << 4)
         if "last_row" in self.views:
             self.views["last_row"].fill_((rows if valid is None else int(valid)) - 1)
+        self._stage_overflow_in()
         status, dsp_us, host_us = self.session.launch(self.arguments, self.program | (int(flags) << 16))
         if status:
             raise RuntimeError(f"Hexagon entry returned {status}.")
+        self._snapshot_overflow_if_needed()
         self.dsp_us, self.host_us = dsp_us, host_us
         return [self.views[name] for name in self.results]
 
@@ -246,55 +309,70 @@ def _wire_session_chains(chain):
     buffer directly to prev's output hidden buffer and marks it device-only so
     intermediate hidden states never cross CPU cache or FastRPC boundaries."""
     runs = []
+    prev_all = None
     for part in chain:
-        if runs and runs[-1][-1].session is part.session:
-            prev = runs[-1][-1]
-            if len(prev.results) == 1:
-                out_name = prev.results[0]
-                in_name = part.first_name
-                if (prev.views[out_name].shape == part.views[in_name].shape
-                        and prev.views[out_name].dtype == part.views[in_name].dtype):
-                    out_buf = prev.buffer(out_name)
-                    old_in_buf = part.buffer(in_name)
-                    in_idx = part._signature.index(in_name)
-                    part.arguments[in_idx] = (out_buf, 0)
-                    part.views[in_name] = prev.views[out_name]
-                    if old_in_buf is not out_buf:
-                        part.session.free(old_in_buf)
-                    part.session.set_host_access(out_buf, False)
-                    runs[-1].append(part)
-                    # Ping-pong reuse of dead intermediate hidden buffers across sequential parts
-                    # (p2.out reuses p0.out while reading p1.out), saving (N-2) hidden dmabufs.
-                    if (len(runs[-1]) >= 3 and part is not chain[-1] and len(part.results) == 1):
-                        prev2 = runs[-1][-3]
-                        p_out = part.results[0]
-                        p2_out = prev2.results[0]
-                        if (prev2.views[p2_out].shape == part.views[p_out].shape
-                                and prev2.views[p2_out].dtype == part.views[p_out].dtype):
-                            reuse_buf = prev2.buffer(p2_out)
-                            old_out_buf = part.buffer(p_out)
-                            if reuse_buf is not out_buf and old_out_buf is not reuse_buf:
-                                out_idx = part._signature.index(p_out)
-                                part.arguments[out_idx] = (reuse_buf, 0)
-                                part.views[p_out] = prev2.views[p2_out]
-                                part.session.free(old_out_buf)
-                    continue
-        runs.append([part])
+        aliased = False
+        if prev_all is not None and prev_all.session is part.session and len(prev_all.results) == 1:
+            out_name = prev_all.results[0]
+            in_name = part.first_name
+            if (prev_all.views[out_name].shape == part.views[in_name].shape
+                    and prev_all.views[out_name].dtype == part.views[in_name].dtype):
+                out_buf = prev_all.buffer(out_name)
+                old_in_buf = part.buffer(in_name)
+                in_idx = part._signature.index(in_name)
+                part.arguments[in_idx] = (out_buf, 0)
+                part.views[in_name] = prev_all.views[out_name]
+                part._aliased_input = True
+                if old_in_buf is not out_buf:
+                    part.session.free(old_in_buf)
+                part.session.set_host_access(out_buf, False)
+                aliased = True
+        can_chain = (
+            aliased
+            and runs
+            and runs[-1][-1] is prev_all
+            and getattr(part, "_overflow_slot", None) is None
+            and getattr(prev_all, "_overflow_slot", None) is None
+        )
+        if can_chain:
+            runs[-1].append(part)
+            # Ping-pong reuse of dead intermediate hidden buffers across sequential parts
+            # (p2.out reuses p0.out while reading p1.out), saving (N-2) hidden dmabufs.
+            if (len(runs[-1]) >= 3 and part is not chain[-1] and len(part.results) == 1):
+                prev2 = runs[-1][-3]
+                p_out = part.results[0]
+                p2_out = prev2.results[0]
+                out_buf = prev_all.buffer(prev_all.results[0])
+                if (prev2.views[p2_out].shape == part.views[p_out].shape
+                        and prev2.views[p2_out].dtype == part.views[p_out].dtype):
+                    reuse_buf = prev2.buffer(p2_out)
+                    old_out_buf = part.buffer(p_out)
+                    if reuse_buf is not out_buf and old_out_buf is not reuse_buf:
+                        out_idx = part._signature.index(p_out)
+                        part.arguments[out_idx] = (reuse_buf, 0)
+                        part.views[p_out] = prev2.views[p2_out]
+                        part.session.free(old_out_buf)
+        else:
+            runs.append([part])
+        prev_all = part
     return runs
 
 
-def _run_pipeline_chain(runs, first, flags=0, valid=None):
+def _run_pipeline_chain(runs, first, flags=0, valid=None, ple_rows=None):
     """Execute a chain of HexagonPart runs, using session.launch_chain for multi-part runs."""
     value = first
     rest = ()
     for run in runs:
         if len(run) == 1:
-            value, *rest = run[0].run(value, flags, valid=valid)
+            value, *rest = run[0].run(value, flags, valid=valid, ple_rows=ple_rows)
             continue
         p0 = run[0]
-        p0.views[p0.first_name].copy_(value.reshape(p0.views[p0.first_name].shape))
+        if not getattr(p0, "_aliased_input", False):
+            p0.views[p0.first_name].copy_(value.reshape(p0.views[p0.first_name].shape))
         segments = []
         for p in run:
+            if ple_rows is not None and "ple_rows" in p.views:
+                p.views["ple_rows"].copy_(ple_rows.reshape(p.views["ple_rows"].shape))
             rows = int(p.metadata.get("tokens_per_call", 1))
             p_flags = int(flags)
             if valid is not None and valid != rows:
@@ -320,7 +398,8 @@ def _run_pipeline_chain(runs, first, flags=0, valid=None):
 class HexagonPipelineBackend:
     """The serving backend interface (append/sample/rewind/reset/info/close) on cDSP sessions."""
 
-    def __init__(self, parts, *, prefill=(), session_groups=None, sampling=SamplingConfig()):
+    def __init__(self, parts, *, prefill=(), session_groups=None, sampling=SamplingConfig(), ple_checkpoint=None,
+                 host_embedding_checkpoint=None, overflow_parts=()):
         """``parts``: pipelined artifact directories in order, or (artifact, library)
         pairs; ``prefill``: optional prefill chunk artifacts, one per part, or
         several such sets (one chunk size each). ``session_groups``: optional
@@ -401,8 +480,38 @@ class HexagonPipelineBackend:
                     # stays completely unfragmented for the largest part (e.g. 1.55 GB Q6_K/MoE parts).
                     rdata_bufs = {}
                     rdata_preloaded = False
+                    overflow_set = {int(i) for i in (overflow_parts or ())}
+                    group_ov = [idx for idx in g_indices if idx in overflow_set]
+                    ov_slot = None
+                    ov_hosts = {}
+                    ov_nbytes = {}
+                    if group_ov:
+                        import numpy as np
+                        max_ov = 0
+                        for idx in group_ov:
+                            artifact = parsed_parts[idx][0]
+                            manifest = json.loads((artifact / "artifact.json").read_text())
+                            pools = {p["name"]: p for p in manifest["codegen"]["runtime_binding"]["pools"]}
+                            if "rdata" in pools:
+                                nb = int(pools["rdata"]["nbytes"])
+                                ov_nbytes[idx] = nb
+                                max_ov = max(max_ov, nb)
+                                ov_hosts[idx] = np.fromfile(artifact / manifest["rdata"]["image"], dtype=np.uint8)
+                                if ov_hosts[idx].nbytes < nb:
+                                    padded = np.zeros(nb, dtype=np.uint8)
+                                    padded[:ov_hosts[idx].nbytes] = ov_hosts[idx]
+                                    ov_hosts[idx] = padded
+                        if max_ov > 0:
+                            slot_buf = sess.allocate(max_ov)
+                            sess.set_host_access(slot_buf, False)
+                            ov_slot = {"buffer": slot_buf, "resident": None, "warmed_programs": set()}
+                            for idx in group_ov:
+                                if idx in ov_nbytes:
+                                    rdata_bufs[idx] = slot_buf
                     if os.environ.get("FLAGMEGA_HEXAGON_DELAYED_MMAP") != "1":
                         for idx in g_indices:
+                            if idx in overflow_set:
+                                continue
                             artifact = parsed_parts[idx][0]
                             manifest = json.loads((artifact / "artifact.json").read_text())
                             pools = {p["name"]: p for p in manifest["codegen"]["runtime_binding"]["pools"]}
@@ -411,6 +520,8 @@ class HexagonPipelineBackend:
                     else:
                         rdata_preloaded = True
                         for idx in g_indices:
+                            if idx in overflow_set:
+                                continue
                             artifact = parsed_parts[idx][0]
                             manifest = json.loads((artifact / "artifact.json").read_text())
                             pools = {p["name"]: p for p in manifest["codegen"]["runtime_binding"]["pools"]}
@@ -440,10 +551,16 @@ class HexagonPipelineBackend:
                             shared_pools[st] = buf
                     for local_i, idx in enumerate(g_indices):
                         artifact = parsed_parts[idx][0]
+                        is_ov = idx in ov_hosts
                         built_parts[idx] = HexagonPart(
                             idx, artifact, None, program=local_i, session=sess,
                             rdata_buffer=rdata_bufs.get(idx), shared_pools=shared_pools,
-                            rdata_preloaded=rdata_preloaded)
+                            rdata_preloaded=rdata_preloaded or is_ov,
+                            rdata_offset=((idx + 1) << 32) if is_ov else 0,
+                            overflow_slot=ov_slot if is_ov else None,
+                            overflow_id=idx if is_ov else None,
+                            overflow_host=ov_hosts.get(idx),
+                            overflow_nbytes=ov_nbytes.get(idx, 0))
                         group_pos[idx] = (len(g_indices), local_i)
                         group_shared_pools[idx] = shared_pools
                 self.parts = built_parts
@@ -510,7 +627,8 @@ class HexagonPipelineBackend:
         self._decode_runs = _wire_session_chains(self.parts)
         self._prefill_runs = {size: _wire_session_chains(chain) for size, chain in self.prefill_sets.items()}
         # Single-session pipeline owns the DSP: set KEEP_VTCM (bit 1) to avoid ~120 us/tok VTCM acquire+release.
-        self._keep_vtcm_flag = 2 if len(self._decode_runs) == 1 else 0
+        unique_sessions = len({id(p.session) for p in self.parts})
+        self._keep_vtcm_flag = 2 if unique_sessions == 1 else 0
         # A prompt's last piece runs padded in a larger chunk only when every
         # prefill program honors the valid-rows launch flag.
         self.prefill_padding = bool(self.prefill_sets) and all(
@@ -519,8 +637,8 @@ class HexagonPipelineBackend:
         # last chunk gives its next-token logits, so every token runs in chunks.
         self.prefill_logits = bool(self.prefill_sets) and all(
             len(chain[-1].results) >= 2 for chain in self.prefill_sets.values())
-        if self.parts[0].first_name != "input_ids" or any(p.first_name != "hidden" for p in self.parts[1:]):
-            raise ValueError("A Hexagon pipeline starts at input_ids and continues with hidden states.")
+        if self.parts[0].first_name not in ("input_ids", "input_embeds") or any(p.first_name != "hidden" for p in self.parts[1:]):
+            raise ValueError("A Hexagon pipeline starts at input_ids/input_embeds and continues with hidden states.")
         self.vocab_size = int(self.parts[-1].metadata["vocab_size"])
         layers = [index for part in self.parts for index in part.metadata.get("imported_layer_indices", ())]
         if layers != sorted(set(layers)):
@@ -533,6 +651,18 @@ class HexagonPipelineBackend:
         self.generator = torch.Generator().manual_seed(sampling.seed)
         self.length, self.closed, self._has_logits = 0, False, False
         self.logits = self.token = None
+        self._ple_table = None
+        ple_meta = next((p.metadata.get("ple") for p in self.parts if p.metadata.get("ple")), None)
+        if ple_meta is not None and any("ple_rows" in p.views for p in self.parts):
+            from flagmega.importer.ple_gguf import PleGgufHostTable
+            self._ple_table = PleGgufHostTable(ple_meta, path=ple_checkpoint)
+        self._host_embed_table = None
+        if self.parts[0].first_name == "input_embeds":
+            emb_meta = self.parts[0].metadata.get("host_embedding")
+            if emb_meta is None:
+                raise ValueError("input_embeds part requires host_embedding metadata.")
+            from flagmega.importer.ple_gguf import TokenEmbedGgufHostTable
+            self._host_embed_table = TokenEmbedGgufHostTable(emb_meta, path=host_embedding_checkpoint)
         self.load_ms = (time.perf_counter() - started) * 1000
         self.recomputed_tokens = 0
         # The first launch of each library rearranges its weights for the DSP
@@ -572,8 +702,13 @@ class HexagonPipelineBackend:
             raise ValueError("Token ID is outside the artifact vocabulary")
         if self.length >= self.capacity:
             raise ValueError("Context capacity exhausted; reset the conversation")
-        value = torch.tensor([token], dtype=torch.int32)
-        value, rest = _run_pipeline_chain(self._decode_runs, value, self._keep_vtcm_flag)
+        value = (
+            self._host_embed_table.gather_decode(token)
+            if self._host_embed_table is not None
+            else torch.tensor([token], dtype=torch.int32)
+        )
+        ple_rows = self._ple_table.gather_decode(token, self.history) if self._ple_table is not None else None
+        value, rest = _run_pipeline_chain(self._decode_runs, value, self._keep_vtcm_flag, ple_rows=ple_rows)
         self.logits, self.token = value, rest[0]
         self.length += 1
         self.history.append(token)
@@ -606,11 +741,20 @@ class HexagonPipelineBackend:
         size = len(tokens) if size is None else size
         valid = len(tokens)
         # Padding repeats the last token (any vocabulary ID: the padded rows change no state).
-        value = torch.tensor(list(tokens) + [tokens[-1]] * (size - valid), dtype=torch.int32)
+        value = (
+            self._host_embed_table.gather_tokens(tokens, pad_to=size)
+            if self._host_embed_table is not None
+            else torch.tensor(list(tokens) + [tokens[-1]] * (size - valid), dtype=torch.int32)
+        )
+        ple_rows = (
+            self._ple_table.gather_tokens(tokens, self.history, pad_to=size)
+            if self._ple_table is not None
+            else None
+        )
         # Without head: the chunk's next-token logits are not read (a later chunk or token follows).
         value, rest = _run_pipeline_chain(
             self._prefill_runs[size], value, (0 if head else 1) | self._keep_vtcm_flag,
-            valid=valid if valid < size else None)
+            valid=valid if valid < size else None, ple_rows=ple_rows)
         if self.prefill_logits:
             self.logits, self.token = value, rest[0]
 
@@ -660,16 +804,19 @@ class HexagonPipelineBackend:
             if best[1] is not None:
                 _, top, whole, tail = best
                 for _ in range(whole):
+                    self.history = tokens[:done]
                     self._prefill_chunk(tokens[done:done + top], head=done + top >= len(tokens))
                     done += top
                     self.prefill_chunks += 1
                 if tail:
+                    self.history = tokens[:done]
                     self._prefill_chunk(tokens[done:], head=True, size=tail)
                     done = len(tokens)
                     self.prefill_chunks += 1
                 keep = len(tokens) - done  # (a last token is appended below)
         for chunk in sizes:
             while len(tokens) - keep - done >= chunk:
+                self.history = tokens[:done]
                 self._prefill_chunk(tokens[done:done + chunk], head=done + chunk >= len(tokens))
                 done += chunk
                 self.prefill_chunks += 1
@@ -711,6 +858,12 @@ class HexagonPipelineBackend:
 
     def close(self):
         if not self.closed:
+            if getattr(self, "_ple_table", None) is not None:
+                self._ple_table.close()
+                self._ple_table = None
+            if getattr(self, "_host_embed_table", None) is not None:
+                self._host_embed_table.close()
+                self._host_embed_table = None
             for part in [*self.prefill_parts, *self.parts]:  # importers before owners
                 part.close()
             for sess in getattr(self, "_owned_sessions", ()):

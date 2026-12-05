@@ -21,9 +21,9 @@ from flagmega.ir.ops.tensors.pack import normalize_axes
 
 SCALAR_VECTORIZATION = {"kind": "scalar", "axes": (), "lanes": (), "lane_count": 1}
 ELEMENTWISE_OP_NAMES = frozenset({
-    "math.add", "math.mul", "math.div", "math.exp", "math.sigmoid", "math.silu",
+    "math.add", "math.mul", "math.div", "math.exp", "math.sigmoid", "math.ple_gate", "math.scale", "math.silu",
     "math.vectorized_binary", "math.vectorized_unary", "ntt.vectorized_cast", "tensors.cast", 'ftt.vectorized_cast'})
-_TYPED_LANE_OP_NAMES = ELEMENTWISE_OP_NAMES - {"ftt.vectorized_cast", "math.div", "math.exp", "math.sigmoid", 'ntt.vectorized_cast'}
+_TYPED_LANE_OP_NAMES = ELEMENTWISE_OP_NAMES - {"ftt.vectorized_cast", "math.div", "math.exp", "math.sigmoid", "math.ple_gate", "math.scale", 'ntt.vectorized_cast'}
 
 
 def vectorization_contract(node: Node) -> dict[str, object]:

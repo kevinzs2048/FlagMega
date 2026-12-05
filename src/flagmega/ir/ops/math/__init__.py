@@ -9,7 +9,9 @@ from flagmega.ir.ops.math.matmul import MatMul
 from flagmega.ir.ops.math.mul import Mul
 from flagmega.ir.ops.math.packed_block_scaled_matmul import PackedBlockScaledMatMul
 from flagmega.ir.ops.math.packed_dense_matmul import PackedDenseMatMul
+from flagmega.ir.ops.math.ple_gate import PleGate
 from flagmega.ir.ops.math.reduce_sum import ReduceSum
+from flagmega.ir.ops.math.scale import Scale
 from flagmega.ir.ops.math.sigmoid import Sigmoid
 from flagmega.ir.ops.math.silu import Silu
 from flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
@@ -18,7 +20,7 @@ from flagmega.ir.ops.math.vectorized_unary import VectorizedUnary
 
 __all__ = [
     "Div",
-    "Exp", "Sigmoid",
+    "Exp", "PleGate", "Scale", "Sigmoid",
     "ReduceSum",
     "Add",
     "BlockScaledMatMul",

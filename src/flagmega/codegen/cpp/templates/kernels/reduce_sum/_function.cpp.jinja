@@ -1,0 +1,41 @@
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.family == "reduce_sum" and call.variant == reduce_sum_variant %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.source is not none %}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+{% endif %}
+{{ entry.parallel_loop("_fm_row", call.rows) }} {
+        if (!({{ call.outer_active | cppexpr }}) || !({{ call.writer_active | cppexpr }})) {
+            continue;
+        }
+{% if call.identity %}
+        const ftt::dim_t _fm_offsets = 0;
+        (void)_fm_offsets;
+{% if call.source is not none %}
+        const float ftt_acc = ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% else %}
+        const float ftt_acc = ftt::to_float({{ call.scalar_value | cppexpr }});
+{% endif %}
+{% else %}
+        float ftt_acc = 0.0f;
+        for (ftt::dim_t _fm_offsets = 0; _fm_offsets < {{ call.capacity }}LL; ++_fm_offsets) {
+            if (!({{ call.active | cppexpr }})) {
+                continue;
+            }
+{% if call.source is not none %}
+            ftt_acc += ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% else %}
+            ftt_acc += ftt::to_float({{ call.scalar_value | cppexpr }});
+{% endif %}
+        }
+{% endif %}
+        ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_acc);
+    }
+{{ entry.parallel_loop_end() }}
+}
+{% endif %}
+{% endfor %}

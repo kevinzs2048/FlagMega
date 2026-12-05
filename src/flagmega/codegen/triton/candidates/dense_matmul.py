@@ -282,6 +282,11 @@ class DenseMatmulCandidateProvider:
                 return False
             if not _supports_local_rows(implementation, context.module.node_map[node.inputs[0]].type):
                 return False
+            if (
+                vector_contract["kind"] != "scalar"
+                and int(implementation.parameters["tile_n"]) % int(vector_contract["lane_count"]) != 0
+            ):
+                return False
             required_transpose_b = implementation.contract.get("transpose_b")
             if (
                 required_transpose_b is not None

@@ -31,6 +31,7 @@ from flagmega.importer.qwen3 import (
 )
 from flagmega.importer.qwen3_5 import Qwen35Layer0Importer, Qwen35LayerConfig, import_qwen3_8_layer0
 from flagmega.importer.qwen3_5_moe import Qwen35MoeConfig, Qwen35MoeImporter
+from flagmega.importer.qwen4_exp import Qwen4ExpConfig, Qwen4ExpImporter
 
 __all__ = [
     "Checkpoint",
@@ -52,6 +53,8 @@ __all__ = [
     "import_dflash",
     "Qwen35MoeConfig",
     "Qwen35MoeImporter",
+    "Qwen4ExpConfig",
+    "Qwen4ExpImporter",
     "TensorInfo",
     "TensorByteRange",
     "checkpoint_from_path",

@@ -459,7 +459,8 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
             }
             const ftt::hexagon::gdn_output_norm ftt_norm{reinterpret_cast<const float *>(ftt_gdn_z),
                 reinterpret_cast<const float *>(ftt_gdn_norm_weight), reinterpret_cast<float *>(ftt_gdn_result),
-                {{ call.epsilon | cppfloat }}, {{ "true" if call.accurate_norm_silu else "false" }}};
+                {{ call.epsilon | cppfloat }}, {{ "true" if call.accurate_norm_silu else "false" }},
+                {{ "true" if call.output_gate_sigmoid | default(false) else "false" }}};
 {% endif %}
             if (ftt::hexagon::gdn_delta_rule<{{ call.key_dim }}>(ftt_gdn_qkv, ftt_gdn_state, ftt_gdn_scratch, ftt_gates,
                     {{ call.value_heads }}LL, {{ call.key_heads }}LL, {{ call.repeats }}LL, {{ call.value_dim }}LL,
@@ -585,7 +586,9 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
             ftt::hexagon::gdn_norm_gate_rows<{{ call.value_dim }}>(reinterpret_cast<float *>(ftt_gdn_result),
                 reinterpret_cast<const float *>(ftt_gdn_z) + ftt_z_at(0, 0), reinterpret_cast<const float *>(ftt_gdn_norm_weight),
                 ftt_norm_stride, {{ call.tokens }}LL, {{ call.value_heads }}LL, {{ call.epsilon | cppfloat }},
-                {{ "true" if call.accurate_norm_silu else "false" }}{{ ", true" if call.act_handoff_out | default(false) else "" }});
+                {{ "true" if call.accurate_norm_silu else "false" }},
+                {{ "true" if call.act_handoff_out | default(false) else "false" }},
+                {{ "true" if call.output_gate_sigmoid | default(false) else "false" }});
             return;
         }
     }
@@ -607,7 +610,9 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
                     const ftt::dim_t local_values = head * {{ call.value_dim }}LL + v;
                     const ftt::dim_t global_value = local_values;
                     const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
-{% if call.accurate_norm_silu %}
+{% if call.output_gate_sigmoid | default(false) %}
+                    const float activation = 1.0f / (1.0f + expf(-gate));
+{% elif call.accurate_norm_silu %}
                     const float activation = gate / (1.0f + expf(-gate));
 {% else %}
                     const float activation = ftt::silu(gate);
@@ -638,7 +643,9 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
         }
         const float inverse_rms = ftt_rms;
         const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
-{% if call.accurate_norm_silu %}
+{% if call.output_gate_sigmoid | default(false) %}
+        const float activation = 1.0f / (1.0f + expf(-gate));
+{% elif call.accurate_norm_silu %}
         const float activation = gate / (1.0f + expf(-gate));
 {% else %}
         const float activation = ftt::silu(gate);

@@ -58,6 +58,7 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
     # math._block_scaled.NATIVE_ACTIVATION_QUANTIZATIONS); None keeps it.
     projection_activation_quantization = attribute_parameter(default=None)
     value_head_order = attribute_parameter(default="grouped")
+    output_gate = attribute_parameter(default="silu")
     phase_plan = attribute_parameter(default=None)
 
     @classmethod
@@ -115,6 +116,11 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
             raise IRSchemaError("GatedDeltaNetRecurrentCore value_head_order must be grouped or tiled.")
         if head_order != "grouped":
             values["value_head_order"] = head_order
+        output_gate = attrs.get("output_gate", "silu")
+        if output_gate not in ("silu", "sigmoid"):
+            raise IRSchemaError("GatedDeltaNetRecurrentCore output_gate must be silu or sigmoid.")
+        if output_gate != "silu":
+            values["output_gate"] = output_gate
         if attrs.get("phase_plan") is not None:
             from flagmega.rules.ntt.r004_gdn_phase_bindings import validate_phase_plan
             values["phase_plan"] = validate_phase_plan(attrs["phase_plan"])
@@ -320,7 +326,11 @@ def gated_delta_net_recurrent_core(
             core = core.to(z.dtype).float()
         inverse_rms = torch.rsqrt(core.pow(2).mean(dim=-1, keepdim=True) + epsilon)
         normalized = core * inverse_rms * norm_weight.float()
-        gate = torch.nn.functional.silu(z[token].float().reshape(num_value_heads, value_head_dim))
+        gate_input = z[token].float().reshape(num_value_heads, value_head_dim)
+        if attrs.get("output_gate", "silu") == "sigmoid":
+            gate = torch.sigmoid(gate_input)
+        else:
+            gate = torch.nn.functional.silu(gate_input)
         outputs.append((normalized * gate).reshape(1, value_dim).to(dtype=z.dtype))
     state.update_recurrent_layer(recurrent_state, 0)
     return torch.cat(outputs, dim=0), state

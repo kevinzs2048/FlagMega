@@ -595,10 +595,17 @@ class GGUFCheckpoint:
         self._raw = {tensor.name: tensor for tensor in self._reader.tensors}
         if not self._raw:
             raise ImporterError(f"GGUF checkpoint {self.path} contains no tensors.")
+        self._virtual_slices: dict[str, tuple[str, int, int]] = {}
         self._aliases = self._build_aliases()
         self._virtual_scales: dict[str, str] = {}
         for canonical, raw in self._aliases.items():
             if not canonical.endswith(".weight") or canonical.endswith("embed_tokens.weight"):
+                continue
+            raw_tensor = self._raw.get(raw)
+            if raw_tensor is not None and str(raw_tensor.tensor_type.name) in self._QUANTIZED:
+                self._virtual_scales[canonical[:-len("weight")] + "weight_scale_inv"] = canonical
+        for canonical, (raw, _, _) in self._virtual_slices.items():
+            if not canonical.endswith(".weight"):
                 continue
             raw_tensor = self._raw.get(raw)
             if raw_tensor is not None and str(raw_tensor.tensor_type.name) in self._QUANTIZED:
@@ -612,7 +619,7 @@ class GGUFCheckpoint:
 
     @property
     def keys(self) -> tuple[str, ...]:
-        return tuple(sorted((*self._raw.keys(), *self._aliases.keys(), *self._virtual_scales.keys())))
+        return tuple(sorted((*self._raw.keys(), *self._aliases.keys(), *self._virtual_slices.keys(), *self._virtual_scales.keys())))
 
     def tensor_info(self, key: str) -> TensorInfo:
         if key in self._infos:
@@ -626,6 +633,43 @@ class GGUFCheckpoint:
             info = TensorInfo(key, DType.FLOAT32, shape, self.path.name)
             self._infos[key] = info
             return info
+        vslice = self._virtual_slices.get(key)
+        if vslice is not None:
+            raw_key, row_start, row_count = vslice
+            tensor = self._raw.get(raw_key)
+            if tensor is None:
+                raise ImporterError(f"GGUF virtual slice source {raw_key!r} is missing.")
+            raw_type = str(tensor.tensor_type.name)
+            full_shape = tuple(int(value) for value in reversed(tuple(tensor.shape)))
+            if len(full_shape) != 2 or row_start < 0 or row_count <= 0 or row_start + row_count > full_shape[0]:
+                raise ImporterError(f"Invalid GGUF virtual slice {key!r} on {raw_key!r} shape={full_shape}.")
+            shape = (row_count, full_shape[1])
+            if raw_type in self._QUANTIZED:
+                raw_phys = tuple(int(value) for value in tensor.data.shape)
+                row_bytes = int(tensor.n_bytes) // full_shape[0]
+                if row_bytes * full_shape[0] != int(tensor.n_bytes):
+                    raise ImporterError(f"GGUF tensor {raw_key!r} byte length is not divisible by rows.")
+                physical_shape = (row_count, row_bytes) if len(raw_phys) == 2 else (row_count * row_bytes,)
+                dtype = DType.UINT8
+            else:
+                physical_shape = shape
+                dtype = {
+                    "F32": DType.FLOAT32,
+                    "F16": DType.FLOAT16,
+                    "BF16": DType.FLOAT32 if self._metadata("general.architecture", "") == "qwen4exp" else DType.BFLOAT16,
+                }.get(raw_type)
+                if dtype is None:
+                    raise ImporterError(f"GGUF virtual slice {key!r} uses unsupported storage type {raw_type!r}.")
+            info = TensorInfo(
+                key,
+                dtype,
+                shape,
+                self.path.name,
+                quant_type=raw_type if raw_type in self._QUANTIZED else None,
+                physical_shape=physical_shape,
+            )
+            self._infos[key] = info
+            return info
         raw_key = self._aliases.get(key, key)
         tensor = self._raw.get(raw_key)
         if tensor is None:
@@ -636,11 +680,20 @@ class GGUFCheckpoint:
             # GGUF writes this [out_channels, kernel] tensor with reversed
             # dimensions.  The importer contract is HF's [out, 1, kernel].
             shape = (shape[0], 1, shape[1])
+        elif key.endswith("ple.conv1d.weight") and len(shape) == 2:
+            # Dilated causal conv1d (kernel K, dilation D) expanded to dense kernel (K-1)*D + 1.
+            dilation = int(self._metadata("qwen4exp.ple.ngram_size", 3))
+            shape = (shape[0], 1, (shape[1] - 1) * dilation + 1)
         physical_shape = tuple(int(value) for value in tensor.data.shape)
+        arch = str(self._metadata("general.architecture", ""))
         if raw_type in self._QUANTIZED:
             # Logical dimensions describe decoded matrix elements; storage
             # is explicitly packed UINT8, never an FP8 or dense weight tensor.
             dtype = DType.UINT8
+        elif arch == "qwen4exp" and (key.endswith("ple.conv1d.weight") or raw_type == "BF16"):
+            # Expose small unquantized qwen4exp BF16 matrices and expanded F16 PLE conv as FP32.
+            dtype = DType.FLOAT32
+            physical_shape = shape
         else:
             dtype = {
                 "F32": DType.FLOAT32,
@@ -679,7 +732,12 @@ class GGUFCheckpoint:
         if info.quant_type is not None:
             raise ImporterError(f"GGUF tensor {key!r} is packed as {info.quant_type}; "
                                 "use a native quantized FlagMega kernel instead of loading a dequantized tensor.")
-        tensor = self._raw[self._aliases.get(key, key)]
+        vslice = self._virtual_slices.get(key)
+        if vslice is not None:
+            raw_key, row_start, row_count = vslice
+            tensor = self._raw[raw_key]
+        else:
+            tensor = self._raw[self._aliases.get(key, key)]
         try:
             import torch
         except ImportError as error:
@@ -689,16 +747,29 @@ class GGUFCheckpoint:
         import numpy as np
         values = np.asarray(tensor.data)
         if str(tensor.tensor_type.name) == "BF16":
-            values = (values.astype(np.uint32) << 16).view(np.float32)
-        if key in self._aliases and self._config["model_type"] not in ("qwen3", "minicpm5_moe"):
-            # GGML stores the actual decay coefficient and RMS multiplier;
-            # HF's semantic graph expects A_log and a zero-centred norm weight.
-            # These tiny F32 parameters are unrelated to quantized matrices.
+            u16 = values.view(np.uint16) if values.dtype == np.uint8 else values.astype(np.uint16)
+            values = (u16.astype(np.uint32) << 16).view(np.float32)
+        if vslice is not None:
+            values = values[row_start:row_start + row_count]
+        if key.endswith("ple.conv1d.weight") and self._config.get("model_type") == "qwen4_moe":
+            dilation = int(self._metadata("qwen4exp.ple.ngram_size", 3))
+            src = np.asarray(values, dtype=np.float32)
+            out_ch, taps = src.shape
+            expanded = np.zeros((out_ch, 1, (taps - 1) * dilation + 1), dtype=np.float32)
+            for k in range(taps):
+                expanded[:, 0, k * dilation] = src[:, k]
+            values = expanded
+        if key in self._aliases:
+            model_type = self._config["model_type"]
+            # GGML stores the actual decay coefficient (-exp(A_log)) and RMS multiplier;
+            # qwen3_5/qwen3_5_moe zero-centre norm weights, whereas qwen3/minicpm5_moe/qwen4_moe
+            # consume the GGML (1 + w) norm weights directly with add_one=False.
             if key.endswith("linear_attn.A_log"):
                 if not np.all(values < 0):
                     raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
                 values = np.log(-values)
-            elif key.endswith("norm.weight") and not key.endswith("linear_attn.norm.weight"):
+            elif (model_type not in ("qwen3", "minicpm5_moe", "qwen4_moe")
+                  and key.endswith("norm.weight") and not key.endswith("linear_attn.norm.weight")):
                 values = values - 1.0
         # Scalar metadata is the only GGUF payload materialized by the loader;
         # copy the read-only memmap before handing it to PyTorch so callers do
@@ -717,6 +788,18 @@ class GGUFCheckpoint:
         info = self.tensor_info(key)
         if info.quant_type is None:
             return None
+        vslice = self._virtual_slices.get(key)
+        if vslice is not None:
+            raw_key, row_start, row_count = vslice
+            tensor = self._raw[raw_key]
+            total_rows = int(tuple(reversed(tuple(tensor.shape)))[0])
+            row_bytes = int(tensor.n_bytes) // total_rows
+            return TensorByteRange(
+                self.path,
+                int(tensor.data_offset) + row_start * row_bytes,
+                row_count * row_bytes,
+                info.quant_type,
+            )
         tensor = self._raw[self._aliases.get(key, key)]
         return TensorByteRange(self.path, int(tensor.data_offset), int(tensor.n_bytes), info.quant_type)
 
@@ -757,10 +840,12 @@ class GGUFCheckpoint:
             return self._build_qwen3_config()
         if arch == "minicpm5_moe":
             return self._build_minicpm5_moe_config()
+        if arch == "qwen4exp":
+            return self._build_qwen4exp_config()
         if arch == "dflash":
             return self._build_dflash_config()
         if arch not in {"qwen35", "qwen3next", "qwen35moe"}:
-            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen35moe, qwen3next, minicpm5_moe or dflash.")
+            raise ImporterError(f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen35moe, qwen3next, qwen4exp, minicpm5_moe or dflash.")
         moe = arch == "qwen35moe"
         hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
         intermediate = _gguf_positive_int(
@@ -967,6 +1052,130 @@ class GGUFCheckpoint:
             },
         }
 
+    def _build_qwen4exp_config(self) -> dict[str, Any]:
+        arch = "qwen4exp"
+
+        def positive(name, default=None):
+            return _gguf_positive_int(self._metadata(f"{arch}.{name}", default), name)
+
+        hidden = positive("embedding_length")
+        total_layers = positive("block_count")
+        nextn = int(self._metadata(f"{arch}.nextn_predict_layers", 0) or 0)
+        layers = total_layers - nextn
+        if layers <= 0:
+            raise ImporterError("GGUF qwen4exp checkpoint must contain at least one trunk layer.")
+        interval = positive("full_attention_interval", 4)
+        hc_count = positive("hyper_connection.count", 4)
+        hc_low_rank = positive("hyper_connection.low_rank", 256)
+        inner = positive("ssm.inner_size")
+        key_heads = positive("ssm.group_count")
+        value_heads = positive("ssm.time_step_rank")
+        key_head_dim = positive("ssm.state_size")
+        if inner % value_heads or inner // value_heads != key_head_dim:
+            raise ImporterError("GGUF qwen4exp SSM inner_size must equal value_heads * state_size.")
+        heads = positive("attention.head_count")
+        kv_heads = positive("attention.head_count_kv")
+        head_dim = positive("attention.key_length")
+        rotary_dim = positive("rope.dimension_count", 64)
+        moe_inter = positive("expert_feed_forward_length")
+        shared_inter = positive("expert_shared_feed_forward_length", moe_inter)
+        embedding = self._raw.get("token_embd.weight")
+        if embedding is None or len(embedding.shape) != 2 or int(embedding.shape[0]) != hidden:
+            raise ImporterError("GGUF qwen4exp token_embd.weight shape mismatch.")
+        vocab_size = _gguf_positive_int(embedding.shape[1], "vocab_size")
+        ple_layers = tuple(int(x) for x in (self._metadata(f"{arch}.ple.layers") or ()))
+        ple_ngram_size = int(self._metadata(f"{arch}.ple.ngram_size", 0) or 0)
+        ple_heads_per_ngram = int(self._metadata(f"{arch}.ple.heads_per_ngram", 0) or 0)
+        ple_conv_kernel = int(self._metadata(f"{arch}.ple.conv_kernel", 0) or 0)
+        ple_head_dim = int(self._metadata(f"{arch}.embedding_length_per_layer_input", 0) or 0)
+        ple_eos = self._metadata(f"{arch}.ple.eos_token_id")
+        ple_img = self._metadata(f"{arch}.ple.image_token_id")
+        ple_mult = tuple(int(x) for x in (self._metadata(f"{arch}.ple.layer_multipliers") or ()))
+        ple_offs = tuple(int(x) for x in (self._metadata(f"{arch}.ple.head_offsets") or ()))
+        ple_sizes = tuple(int(x) for x in (self._metadata(f"{arch}.ple.head_vocab_sizes") or ()))
+        ple_tensor = self._raw.get("per_layer_token_embd.weight")
+        ple_info = None
+        if ple_layers and ple_tensor is not None:
+            ple_info = {
+                "layers": list(ple_layers),
+                "ngram_size": ple_ngram_size,
+                "heads_per_ngram": ple_heads_per_ngram,
+                "n_heads": (ple_ngram_size - 1) * ple_heads_per_ngram,
+                "head_dim": ple_head_dim,
+                "embed_dim": (ple_ngram_size - 1) * ple_heads_per_ngram * ple_head_dim,
+                "conv_kernel": ple_conv_kernel,
+                "eos_token_id": int(ple_eos),
+                "image_token_id": None if ple_img is None else int(ple_img),
+                "layer_multipliers": list(ple_mult),
+                "head_offsets": list(ple_offs),
+                "head_vocab_sizes": list(ple_sizes),
+                "tensor_name": "per_layer_token_embd.weight",
+                "quant_type": str(ple_tensor.tensor_type.name),
+                "data_offset": int(ple_tensor.data_offset),
+                "n_bytes": int(ple_tensor.n_bytes),
+                "num_rows": int(ple_tensor.shape[1]),
+                "row_dim": int(ple_tensor.shape[0]),
+            }
+        compress_ratios = self._metadata(f"{arch}.attention.compress_ratios") or ()
+        compress_ratio = next((int(x) for x in compress_ratios if int(x) > 0), 4)
+        text = {
+            "layer_types": ["full_attention" if (i + 1) % interval == 0 else "linear_attention" for i in range(layers)],
+            "vocab_size": vocab_size,
+            "num_hidden_layers": layers,
+            "hidden_size": hidden,
+            "intermediate_size": moe_inter,
+            "hc_count": hc_count,
+            "hc_low_rank": hc_low_rank,
+            "linear_num_key_heads": key_heads,
+            "linear_num_value_heads": value_heads,
+            "linear_key_head_dim": key_head_dim,
+            "linear_value_head_dim": inner // value_heads,
+            "linear_conv_kernel_dim": positive("ssm.conv_kernel"),
+            "linear_output_gate": "sigmoid",
+            "linear_qk_norm_mode": "add",
+            "linear_qk_norm_epsilon": 1e-6,
+            "rms_norm_eps": float(self._metadata(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)),
+            "pad_token_id": self._metadata("tokenizer.ggml.padding_token_id"),
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
+            "head_dim": head_dim,
+            "rope_theta": float(self._metadata(f"{arch}.rope.freq_base", 10000000.0)),
+            "partial_rotary_factor": float(rotary_dim) / float(head_dim),
+            "gated_attention": True,
+            "qk_norm": True,
+            "num_experts": positive("expert_count"),
+            "num_experts_per_tok": positive("expert_used_count"),
+            "moe_intermediate_size": moe_inter,
+            "shared_expert_intermediate_size": shared_inter,
+            "shared_expert_gated": True,
+            "router_scoring": "softmax",
+            "router_bias": False,
+            "norm_topk_prob": True,
+            "routed_scaling_factor": 1.0,
+            "indexer_n_heads": int(self._metadata(f"{arch}.indexer.head_count", 4) or 4),
+            "indexer_head_dim": int(self._metadata(f"{arch}.indexer.key_length", 128) or 128),
+            "indexer_budget": int(self._metadata(f"{arch}.indexer.top_k", 2048) or 2048),
+            "indexer_compress_ratio": compress_ratio,
+            "ple": ple_info,
+        }
+        return {
+            "model_type": "qwen4_moe",
+            "architectures": ["Qwen4MoeForCausalLM"],
+            "text_config": text,
+            "quantization_config": {
+                "quant_method": "gguf",
+                "activation_scheme": "native",
+                "fmt": "Q4_K/Q6_K/Q8_0",
+                "weight_block_size": [128, 128],
+            },
+            "gguf": {
+                "path": self.path.name,
+                "architecture": arch,
+                "value_head_order": "tiled",
+                "nextn_predict_layers": nextn,
+            },
+        }
+
     def _build_dflash_config(self) -> dict[str, Any]:
         # DFlash borrows embeddings/head from a separately bound target model;
         # unlike Qwen, it need not contain token_embd or any recurrent tensors.
@@ -1000,13 +1209,26 @@ class GGUFCheckpoint:
         arch = str(self._metadata("general.architecture", ""))
         if arch == "dflash":
             return aliases  # DFlash norms are GGML multipliers, not Qwen zero-centred HF weights.
-        prefix = "model." if arch in ("qwen3", "minicpm5_moe") else self._QWEN_PREFIX
+        prefix = "model." if arch in ("qwen3", "minicpm5_moe", "qwen4exp") else self._QWEN_PREFIX
+        hc_count = int(self._metadata("qwen4exp.hyper_connection.count", 4) or 4) if arch == "qwen4exp" else 0
+        hc_low_rank = int(self._metadata("qwen4exp.hyper_connection.low_rank", 256) or 256) if arch == "qwen4exp" else 0
+        gdn_vdim = int(self._metadata("qwen4exp.ssm.inner_size", 4096) or 4096) if arch == "qwen4exp" else 0
+        gdn_vheads = int(self._metadata("qwen4exp.ssm.time_step_rank", 32) or 32) if arch == "qwen4exp" else 0
         for raw in self._raw:
             if raw == "output.weight":
                 aliases["lm_head.weight"] = raw
                 continue
             if raw == "output_norm.weight":
                 aliases[prefix + "norm.weight"] = raw
+                continue
+            if raw == "output_hc_norm.weight":
+                aliases[prefix + "output_hc.hc_norm.weight"] = raw
+                continue
+            if raw == "output_hc_down.weight":
+                aliases[prefix + "output_hc.input_mix_weight_down.weight"] = raw
+                continue
+            if raw == "output_hc_up.weight":
+                aliases[prefix + "output_hc.input_mix_weight_up.weight"] = raw
                 continue
             if raw == "token_embd.weight":
                 aliases[prefix + "embed_tokens.weight"] = raw
@@ -1023,6 +1245,25 @@ class GGUFCheckpoint:
             except ValueError:
                 continue
             tail = ".".join(parts[2:])
+            if arch == "qwen4exp":
+                if tail == "attn_qkv_gate.weight":
+                    total_rows = int(self._raw[raw].shape[1])
+                    qkv_rows = total_rows - gdn_vdim
+                    self._virtual_slices[f"{prefix}layers.{layer}.linear_attn.in_proj_qkv.weight"] = (raw, 0, qkv_rows)
+                    self._virtual_slices[f"{prefix}layers.{layer}.linear_attn.in_proj_z.weight"] = (raw, qkv_rows, gdn_vdim)
+                    continue
+                if tail == "ssm_beta_alpha.weight":
+                    self._virtual_slices[f"{prefix}layers.{layer}.linear_attn.in_proj_b.weight"] = (raw, 0, gdn_vheads)
+                    self._virtual_slices[f"{prefix}layers.{layer}.linear_attn.in_proj_a.weight"] = (raw, gdn_vheads, gdn_vheads)
+                    continue
+                if tail == "hc_attn_down_inject.weight":
+                    self._virtual_slices[f"{prefix}layers.{layer}.hc_attn.input_mix_weight_down.weight"] = (raw, 0, hc_low_rank)
+                    self._virtual_slices[f"{prefix}layers.{layer}.hc_attn.block_inject_weight.weight"] = (raw, hc_low_rank, hc_count)
+                    continue
+                if tail == "hc_ffn_down_inject.weight":
+                    self._virtual_slices[f"{prefix}layers.{layer}.hc_ffn.input_mix_weight_down.weight"] = (raw, 0, hc_low_rank)
+                    self._virtual_slices[f"{prefix}layers.{layer}.hc_ffn.block_inject_weight.weight"] = (raw, hc_low_rank, hc_count)
+                    continue
             names = {
                 "attn_norm.weight": "input_layernorm.weight",
                 "attn_qkv.weight": "linear_attn.in_proj_qkv.weight",
@@ -1045,6 +1286,25 @@ class GGUFCheckpoint:
                 "ffn_gate.weight": "mlp.gate_proj.weight",
                 "ffn_up.weight": "mlp.up_proj.weight",
                 "ffn_down.weight": "mlp.down_proj.weight",
+                # qwen4exp: hyper-connections, PLE, and QSA indexer.
+                "hc_attn_norm.weight": "hc_attn.hc_norm.weight",
+                "hc_attn_down.weight": "hc_attn.input_mix_weight_down.weight",
+                "hc_attn_up.weight": "hc_attn.input_mix_weight_up.weight",
+                "hc_attn_inject.weight": "hc_attn.block_inject_weight.weight",
+                "hc_ffn_norm.weight": "hc_ffn.hc_norm.weight",
+                "hc_ffn_down.weight": "hc_ffn.input_mix_weight_down.weight",
+                "hc_ffn_up.weight": "hc_ffn.input_mix_weight_up.weight",
+                "hc_ffn_inject.weight": "hc_ffn.block_inject_weight.weight",
+                "ple_key.weight": "ple.key_proj.weight",
+                "ple_value.weight": "ple.value_proj.weight",
+                "ple_norm_key.weight": "ple.norm_key.weight",
+                "ple_norm_query.weight": "ple.norm_query.weight",
+                "ple_norm_conv.weight": "ple.norm_conv.weight",
+                "ple_conv1d.weight": "ple.conv1d.weight",
+                "indexer.q_proj.weight": "self_attn.indexer.q_proj.weight",
+                "indexer.k_proj.weight": "self_attn.indexer.k_proj.weight",
+                "indexer.q_norm.weight": "self_attn.indexer.q_layernorm.weight",
+                "indexer.k_norm.weight": "self_attn.indexer.k_layernorm.weight",
                 # qwen35moe: router, stacked routed experts, shared expert and its gate.
                 "ffn_gate_inp.weight": "mlp.gate.weight",
                 "exp_probs_b.bias": "mlp.gate.e_score_correction_bias",

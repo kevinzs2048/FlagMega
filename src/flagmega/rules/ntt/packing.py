@@ -120,6 +120,10 @@ class NttPackingPolicy:
             return False
 
         def matmul_default(node: Node, packed_layout: str) -> str:
+            # Non-16-byte targets (e.g. Hexagon 128-byte HVX) have no packed k-major
+            # dense GEMV templates for wide layouts; keep logical layout so dense GEMV runs.
+            if packed_layout != "packing.k_major_n8_k16":
+                return "packing.logical"
             # M==1 is gemv (packed k-major floods CUs via split-K); M>1 is GEMM,
             # where a logical layout exposes a tensor-core tl.dot kernel. Only
             # prefer logical when the target can do WMMA and the matmul does not

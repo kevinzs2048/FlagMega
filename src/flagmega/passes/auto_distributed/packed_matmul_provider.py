@@ -31,7 +31,7 @@ class PackedMatMulCandidateProvider(DistributedCandidateProviderBase):
     propagated from producers; reshard planning proves each selected edge.
     """
 
-    op_names = frozenset({PackedMatMul.op_name})
+    op_names = frozenset({_ftt_PackedMatMul.op_name, _ntt_PackedMatMul.op_name})
     allows_partial_inputs = False
     is_exhaustive = True
 

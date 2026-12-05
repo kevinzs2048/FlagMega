@@ -1,0 +1,5 @@
+// flagmega-kernel: elementwise/scale platform=generic
+{% set elementwise_variant = "scale" %}
+{% if render_calls is defined %}
+{% include "kernels/elementwise/_function.cpp.jinja" %}
+{% endif %}

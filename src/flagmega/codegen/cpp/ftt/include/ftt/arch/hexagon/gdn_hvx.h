@@ -87,6 +87,7 @@ struct gdn_output_norm {
     float *result;
     float epsilon;
     bool accurate;  // silu as gate / (1 + expf(-gate)) (else ftt::silu: the same expression here)
+    bool sigmoid_gate = false;  // true (Qwen4): sigmoid(z); false (Qwen3.5): silu(z)
 };
 
 struct gdn_delta_job {
@@ -177,6 +178,22 @@ inline void gdn_silu_values(const float *gate, float *out, int64_t n) {
     for (; i < n; ++i) out[i] = gate[i] / (1.0f + hexagon_libm_expf(-gate[i]));
 }
 
+inline void gdn_sigmoid_values(const float *gate, float *out, int64_t n) {
+    constexpr int U = 8;
+    int64_t i = 0;
+    for (; i + U <= n; i += U) {
+        float d[U];
+#pragma unroll
+        for (int j = 0; j < U; ++j) d[j] = 1.0f + hexagon_libm_expf(-gate[i + j]);
+        float r[U];
+#pragma unroll
+        for (int j = 0; j < U; ++j) r[j] = 1.0f / d[j];
+#pragma unroll
+        for (int j = 0; j < U; ++j) out[i + j] = r[j];
+    }
+    for (; i < n; ++i) out[i] = 1.0f / (1.0f + hexagon_libm_expf(-gate[i]));
+}
+
 // kn[KeyDim] then qn[KeyDim] of one key head (the scalar operations of the generic template).
 template <int KeyDim>
 inline void gdn_normalize_head(const gdn_delta_job &job, int64_t key_head, float *kn) {
@@ -262,7 +279,10 @@ inline bool gdn_take_silu(const gdn_delta_job &job, gdn_flow &flow) {
 #if defined(FTT_GDN_ABL_NOSILU)  // measurement builds only
     for (int64_t v = 0; v < job.value_dim; ++v) g_gdn_act[head * job.value_dim + v] = job.norm->z[head * job.value_dim + v];
 #else
-    gdn_silu_values(job.norm->z + head * job.value_dim, g_gdn_act + head * job.value_dim, job.value_dim);
+    if (job.norm->sigmoid_gate)
+        gdn_sigmoid_values(job.norm->z + head * job.value_dim, g_gdn_act + head * job.value_dim, job.value_dim);
+    else
+        gdn_silu_values(job.norm->z + head * job.value_dim, g_gdn_act + head * job.value_dim, job.value_dim);
 #endif
     __atomic_store_n(&flow.act_ready[head], flow.epoch, __ATOMIC_RELEASE);
     return true;
@@ -670,7 +690,12 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
             for (; i + 128 <= job.value_dim; i += 128) {
                 HVX_Vector zv[4], act[4];
                 for (int q = 0; q < 4; ++q) zv[q] = *reinterpret_cast<const HVX_UVector *>(zp + i + 32 * q);
-                hvx_sigmoid_gate_n(act, zv, zv);
+                if (norm->sigmoid_gate) {
+                    for (int q = 0; q < 4; ++q) act[q] = zv[q];
+                    hvx_sigmoid_n(act);
+                } else {
+                    hvx_sigmoid_gate_n(act, zv, zv);
+                }
                 for (int q = 0; q < 4; ++q) {
                     const HVX_Vector cv = *reinterpret_cast<const HVX_UVector *>(head_core + i + 32 * q);
                     const HVX_Vector wv = *reinterpret_cast<const HVX_UVector *>(norm->weight + i + 32 * q);
@@ -680,7 +705,12 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
             }
             for (; i < job.value_dim; i += 32) {
                 HVX_Vector zv[1] = {*reinterpret_cast<const HVX_UVector *>(zp + i)}, act[1];
-                hvx_sigmoid_gate_n(act, zv, zv);
+                if (norm->sigmoid_gate) {
+                    act[0] = zv[0];
+                    hvx_sigmoid_n(act);
+                } else {
+                    hvx_sigmoid_gate_n(act, zv, zv);
+                }
                 const HVX_Vector cv = *reinterpret_cast<const HVX_UVector *>(head_core + i);
                 const HVX_Vector wv = *reinterpret_cast<const HVX_UVector *>(norm->weight + i);
                 *reinterpret_cast<HVX_UVector *>(dst + i) =
@@ -972,7 +1002,8 @@ inline udma_descriptor *norm_stage_rows(udma_ring &r, const float *src, float *d
 
 template <int ValueDim>
 inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight, int64_t stride, int64_t tokens,
-                                int64_t heads, float epsilon, unsigned char *vtcm, uint32_t offset) {
+                                int64_t heads, float epsilon, unsigned char *vtcm, uint32_t offset,
+                                bool sigmoid_gate = false) {
     constexpr int vectors = ValueDim / 32;
     constexpr int R = 4;
     const int64_t head_pairs = (heads + 1) / 2, k_tiles = heads * vectors;
@@ -992,26 +1023,31 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
     if (silu_table_bytes + pool_parts * silu_gather_bytes <= uint64_t(stage ? stage - vtcm : offset)) {
         alignas(128) static float s_fp16_silu[65536];
         static int s_fp16_silu_ready = 0;
+        alignas(128) static float s_fp16_sigmoid[65536];
+        static int s_fp16_sigmoid_ready = 0;
+        float *const host_tbl = sigmoid_gate ? s_fp16_sigmoid : s_fp16_silu;
+        int &host_ready = sigmoid_gate ? s_fp16_sigmoid_ready : s_fp16_silu_ready;
         silu_table = reinterpret_cast<float *>(vtcm);
-        if (!s_fp16_silu_ready) {
-            parallel_for(65536 / 64, [](int64_t begin, int64_t end) {
+        if (!host_ready) {
+            parallel_for(65536 / 64, [host_tbl, sigmoid_gate](int64_t begin, int64_t end) {
                 alignas(128) int16_t lanes_b[64];
                 for (int i = 0; i < 64; ++i) lanes_b[i] = int16_t(i);
                 const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b);
-                for (int64_t g = begin; g < end; ++g) {  // FP16 patterns [64 g, 64 g + 64) as FP32, then silu
+                for (int64_t g = begin; g < end; ++g) {  // FP16 patterns [64 g, 64 g + 64) as FP32, then silu/sigmoid
                     const HVX_Vector h = Q6_Vh_vadd_VhVh(lanes, Q6_Vh_vsplat_R(int32_t(64 * g)));
                     const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(h);  // lo: even lanes (patterns 64 g + 2 i), hi: odd
                     HVX_Vector v[2] = {Q6_V_lo_W(w), Q6_V_hi_W(w)};
-                    hvx_silu_n(v);
+                    if (sigmoid_gate) hvx_sigmoid_n(v);
+                    else hvx_silu_n(v);
                     const HVX_VectorPair back = Q6_W_vshuff_VVR(v[1], v[0], -4);  // words in pattern order
-                    reinterpret_cast<HVX_Vector *>(s_fp16_silu + 64 * g)[0] = Q6_V_lo_W(back);
-                    reinterpret_cast<HVX_Vector *>(s_fp16_silu + 64 * g)[1] = Q6_V_hi_W(back);
+                    reinterpret_cast<HVX_Vector *>(host_tbl + 64 * g)[0] = Q6_V_lo_W(back);
+                    reinterpret_cast<HVX_Vector *>(host_tbl + 64 * g)[1] = Q6_V_hi_W(back);
                 }
             });
-            s_fp16_silu_ready = 1;
+            host_ready = 1;
         }
-        parallel_for(65536 / 32, [silu_table](int64_t begin, int64_t end) {
-            const auto *src = reinterpret_cast<const HVX_Vector *>(s_fp16_silu);
+        parallel_for(65536 / 32, [silu_table, host_tbl](int64_t begin, int64_t end) {
+            const auto *src = reinterpret_cast<const HVX_Vector *>(host_tbl);
             auto *dst = reinterpret_cast<HVX_Vector *>(silu_table);
             for (int64_t i = begin; i < end; ++i) dst[i] = src[i];
         });
@@ -1105,7 +1141,10 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
                     gate_done = true;
                 }
             }
-            if (!gate_done) hvx_silu_n(gate);
+            if (!gate_done) {
+                if (sigmoid_gate) hvx_sigmoid_n(gate);
+                else hvx_silu_n(gate);
+            }
             HVX_Vector w_v[vectors];
             for (int k = 0; k < vectors; ++k) w_v[k] = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);
             HVX_Vector result[R][vectors];
@@ -1138,7 +1177,8 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
 // order and the exponential differ by FP32 rounding).
 template <int ValueDim>
 inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight, int64_t stride, int64_t tokens,
-                               int64_t heads, float epsilon, bool accurate_silu, bool handoff = false) {
+                               int64_t heads, float epsilon, bool accurate_silu, bool handoff = false,
+                               bool sigmoid_gate = false) {
     static_assert(ValueDim % 32 == 0, "value_dim must fill HVX vectors");
     (void)accurate_silu;  // both forms are x / (1 + exp(-x)) here
     constexpr int vectors = ValueDim / 32;
@@ -1150,7 +1190,10 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
             float square_sum = 0.0f;
             for (int v = 0; v < ValueDim; ++v) square_sum += x[v] * x[v];
             const float inverse_rms = ftt::rsqrt(square_sum / float(ValueDim) + epsilon);
-            for (int v = 0; v < ValueDim; ++v) x[v] = ((x[v] * inverse_rms) * weight[v]) * ftt::silu(g[v]);
+            for (int v = 0; v < ValueDim; ++v) {
+                const float act = sigmoid_gate ? (1.0f / (1.0f + expf(-g[v]))) : ftt::silu(g[v]);
+                x[v] = ((x[v] * inverse_rms) * weight[v]) * act;
+            }
         }
     return;
 #endif
@@ -1159,7 +1202,7 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
         uint32_t offset = 0;
         unsigned char *vtcm = act_handoff_region(tokens, heads * ValueDim, offset);
         if (vtcm) {
-            gdn_norm_gate_pairs<ValueDim>(rows, z, weight, stride, tokens, heads, epsilon, vtcm, offset);
+            gdn_norm_gate_pairs<ValueDim>(rows, z, weight, stride, tokens, heads, epsilon, vtcm, offset, sigmoid_gate);
             act_handoff_publish(rows, tokens, heads * ValueDim, offset, stride);
             return;
         }
@@ -1210,7 +1253,8 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
             HVX_Vector gate[R * vectors];
             for (int r = 0; r < R; ++r)
                 for (int k = 0; k < vectors; ++k) gate[r * vectors + k] = *reinterpret_cast<const HVX_UVector *>(g[r] + 32 * k);
-            hvx_silu_n(gate);
+            if (sigmoid_gate) hvx_sigmoid_n(gate);
+            else hvx_silu_n(gate);
             for (int r = 0; r < count; ++r)
                 for (int k = 0; k < vectors; ++k) {
                     const HVX_Vector w = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);

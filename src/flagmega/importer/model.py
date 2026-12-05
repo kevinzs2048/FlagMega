@@ -18,6 +18,7 @@ from flagmega.importer.qwen3 import Qwen3LayerImporter, Qwen3ModelImporter
 from flagmega.importer.qwen3_5 import Qwen35Layer0Importer
 from flagmega.importer.qwen3_5_dense import Qwen35DenseImporter
 from flagmega.importer.qwen3_5_moe import Qwen35MoeImporter
+from flagmega.importer.qwen4_exp import Qwen4ExpImporter
 from flagmega.importer.registry import ModelImporterRegistry, ModelImporterSpec
 from flagmega.ir import IRModule, verify_module
 
@@ -81,6 +82,17 @@ def _register_builtin_importers() -> None:
             lambda source, revision, **options: Qwen35MoeImporter(source, revision=revision, **options).import_module(),
             execution_modes=frozenset({"decode-1", "prefill"}),
             numerical_profiles={VLLM_AE10_INDUCTOR_LEVEL3: apply_qwen35_moe_vllm_profile},
+        ))
+    importer_registry.register(
+        ModelImporterSpec(
+            "qwen4_exp",
+            frozenset({"Qwen4MoeForCausalLM", "Qwen4ExpForCausalLM"}),
+            frozenset({"qwen4_moe", "qwen4_exp", "qwen4exp"}),
+            lambda source, layer, revision, **options: Qwen4ExpImporter(
+                source, layers=(layer,), revision=revision, **options).import_module(),
+            lambda source, revision, **options: Qwen4ExpImporter(
+                source, revision=revision, **options).import_module(),
+            execution_modes=frozenset({"decode-1", "prefill"}),
         ))
 
 

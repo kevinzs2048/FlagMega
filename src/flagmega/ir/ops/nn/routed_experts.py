@@ -238,7 +238,7 @@ class RoutedExperts(OpDefinition):
         experts = router.shape[0]
         if router_bias is not None and router_bias.shape[0] != experts:
             raise IRSchemaError("RoutedExperts router_bias must match the router's expert count.")
-        if not all(w.shape[0] == experts for w in (gate, up, down)) or gate.shape != up.shape:
+        if not all(w.shape[0] == experts for w in (gate, up, down)) or gate.shape[:2] != up.shape[:2]:
             raise IRSchemaError("RoutedExperts expert stacks must agree with the router's expert count.")
         if not (experts.is_fixed and attrs["top_k"] <= experts.fixed_value):
             raise IRSchemaError("RoutedExperts top_k must not exceed the expert count.")

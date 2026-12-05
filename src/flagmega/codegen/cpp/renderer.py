@@ -231,8 +231,9 @@ def _cpp_block_threads(descriptor, capability) -> int:
 # padded rows kept finite). A program claims valid-rows/v1 only when every
 # kernel is one of these: any other stateful kernel would advance by all rows.
 _HEXAGON_ROW_LOCAL_FAMILIES = frozenset({
-    "block_fp8", "elementwise", "embedding", "greedy_sample", "interleaved_projection", "matmul_glu",
-    "norm_apply", "norm_stats", "paged_attention_combine", "paged_attention_partial", "rotary_embedding",
+    "block_fp8", "broadcast_to", "dense_matmul", "elementwise", "embedding", "greedy_sample", "interleaved_projection",
+    "matmul_glu", "norm_apply", "norm_stats", "pad", "paged_attention_combine", "paged_attention_partial", "reduce_sum",
+    "rotary_embedding", "routed_experts", "slice", "tensor_transform",
 })
 _HEXAGON_VALID_ROWS_KERNELS = frozenset({
     ("qkv_rope_with_cache", "decode"), ("gdn_convolution", "persistent"), ("gdn_recurrent", "persistent"),

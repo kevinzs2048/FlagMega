@@ -13,7 +13,7 @@ from flagmega.ir.types import VectorType
 @op_definition("tensors.broadcast_to", namespace="tensors", functional_name="broadcast_to",
                display_name="Tensors.BroadcastTo")
 class BroadcastTo(OpDefinition):
-    const_evaluable = True
+    const_evaluable = False
     numpy_materializable = True
     value = input_parameter(is_tensor())
     shape = attribute_parameter()

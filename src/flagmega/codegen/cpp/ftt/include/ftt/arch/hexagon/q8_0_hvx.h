@@ -293,19 +293,25 @@ struct alignas(128) udma_ring {
 inline udma_ring g_udma_rings[pool_parts];
 
 inline udma_descriptor *udma_push(udma_ring &ring, const void *source, void *target, unsigned bytes) {
-    if (bytes > 0xffff) __builtin_trap();  // row_size is 16 bits: a 64 KiB transfer would move nothing
+    unsigned nrows = 1, row_size = bytes;
+    while (row_size > 0xffffu) {
+        if (row_size & 1u) __builtin_trap();
+        row_size >>= 1;
+        nrows <<= 1;
+    }
+    if (nrows > 0xffffu) __builtin_trap();
     if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
     udma_descriptor *descriptor = &ring.descriptors[ring.next++ % udma_ring_size];
     memset(descriptor, 0, sizeof(*descriptor));
-    descriptor->desc_size = 1;  // 2D, one row
+    descriptor->desc_size = 1;  // 2D transfer (nrows=1 when bytes <= 0xffff)
     descriptor->src_bypass = 1; // stream past L2
     descriptor->dst_bypass = 1;
     descriptor->src = source;
     descriptor->dst = target;
-    descriptor->row_size = bytes;
-    descriptor->nrows = 1;
-    descriptor->src_stride = bytes;
-    descriptor->dst_stride = bytes;
+    descriptor->row_size = row_size;
+    descriptor->nrows = nrows;
+    descriptor->src_stride = row_size;
+    descriptor->dst_stride = row_size;
     __asm__ __volatile__(" release(%0):at" : : "r"(descriptor) : "memory");
     __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(descriptor) : "memory");
     ring.tail = descriptor;
@@ -710,6 +716,78 @@ inline void q8_0_activation(const T *source, const uint32_t *&words, const float
     scales_out = scales;
 }
 
+// Fast HVX path for small-N Q8_0 GEMV (1 <= rows < 32, K % 128 == 0, e.g. Qwen4 hc_*_inject 4x8192):
+// avoids scalar int16_block32_activation<8192> and scalar GGUF Q8_0 dot without repacking.
+template <int64_t K, class T, class RowAt, class Active>
+inline bool q8_0_rows_small(const T *source, RowAt row_at, Active active, int64_t capacity, float *out) {
+    if constexpr (!std::is_same_v<std::remove_cv_t<T>, float> || (K % 128) != 0) {
+        return false;
+    } else {
+        if (capacity <= 0 || capacity >= q8_0_panel_rows) return false;
+        static int64_t small_rows;
+        if (small_rows == 0) {
+            int64_t count = 0;
+            while (count < capacity && active(count)) ++count;
+            bool ok = count > 0 && count < q8_0_panel_rows;
+            for (int64_t n = count; ok && n < capacity; ++n) ok = !active(n);
+            const unsigned char *first = row_at(0);
+            for (int64_t n = 1; ok && n < count; ++n) ok = row_at(n) == first + n * q8_0_row_bytes(K);
+            small_rows = ok ? count : -1;
+        }
+        if (small_rows < 0) return false;
+        const unsigned char *base = row_at(0);
+        if (!pin_q8_0_gguf(base, small_rows, K)) return false;
+        const uint32_t *words;
+        const float *scales;
+        q8_0_activation<K>(source, words, scales);
+        const int16_t *const act_i16 = reinterpret_cast<const int16_t *>(words);
+        const int64_t row_bytes = q8_0_row_bytes(K);
+        const int64_t n_blocks = K / 32;
+        auto dot_range = [&](const unsigned char *row, int64_t b0, int64_t b1) -> float {
+            alignas(128) unsigned char qbuf[128];
+            float acc = 0.0f;
+            for (int64_t b = b0; b < b1; b += 4) {
+                float d0, d1, d2, d3;
+                _Float16 h0, h1, h2, h3;
+                const unsigned char *p0 = row + (b + 0) * 34;
+                const unsigned char *p1 = row + (b + 1) * 34;
+                const unsigned char *p2 = row + (b + 2) * 34;
+                const unsigned char *p3 = row + (b + 3) * 34;
+                memcpy(&h0, p0, 2); memcpy(qbuf +  0, p0 + 2, 32);
+                memcpy(&h1, p1, 2); memcpy(qbuf + 32, p1 + 2, 32);
+                memcpy(&h2, p2, 2); memcpy(qbuf + 64, p2 + 2, 32);
+                memcpy(&h3, p3, 2); memcpy(qbuf + 96, p3 + 2, 32);
+                d0 = static_cast<float>(h0) * scales[b + 0];
+                d1 = static_cast<float>(h1) * scales[b + 1];
+                d2 = static_cast<float>(h2) * scales[b + 2];
+                d3 = static_cast<float>(h3) * scales[b + 3];
+                const HVX_VectorPair w16 = Q6_Wh_vunpack_Vb(*reinterpret_cast<const HVX_Vector *>(qbuf));
+                const HVX_Vector a01 = *reinterpret_cast<const HVX_UVector *>(act_i16 + b * 32);
+                const HVX_Vector a23 = *reinterpret_cast<const HVX_UVector *>(act_i16 + (b + 2) * 32);
+                HVX_Vector m01 = Q6_Vw_vdmpy_VhVh_sat(Q6_V_lo_W(w16), a01);
+                HVX_Vector m23 = Q6_Vw_vdmpy_VhVh_sat(Q6_V_hi_W(w16), a23);
+                // Reduce each 16-word half (64 bytes) independently -> lane 0 = block 0/2, lane 16 = block 1/3.
+                for (int rot = 32; rot >= 4; rot >>= 1) {
+                    m01 = Q6_Vw_vadd_VwVw(m01, Q6_V_vror_VR(m01, rot));
+                    m23 = Q6_Vw_vadd_VwVw(m23, Q6_V_vror_VR(m23, rot));
+                }
+                const int32_t s0 = Q6_R_vextract_VR(m01, 0);
+                const int32_t s1 = Q6_R_vextract_VR(m01, 64);
+                const int32_t s2 = Q6_R_vextract_VR(m23, 0);
+                const int32_t s3 = Q6_R_vextract_VR(m23, 64);
+                acc += (static_cast<float>(s0) * d0 + static_cast<float>(s1) * d1)
+                     + (static_cast<float>(s2) * d2 + static_cast<float>(s3) * d3);
+            }
+            return acc;
+        };
+        parallel_for(small_rows, [&](int64_t r0, int64_t r1) {
+            for (int64_t r = r0; r < r1; ++r)
+                out[r] = dot_range(base + r * row_bytes, 0, n_blocks);
+        });
+        return true;
+    }
+}
+
 // out[n] = row n . source for the rows of one kernel call, on HVX, when
 // q8_0_plan accepts them. Returns false without writing anything otherwise:
 // the caller then runs its scalar path.
@@ -720,7 +798,7 @@ inline bool q8_0_rows(const T *source, RowAt row_at, Active active, int64_t capa
 #endif
     int64_t rows;
     const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
-    if (!base || !prepare_q8_0(base, rows, K)) return false;
+    if (!base || !prepare_q8_0(base, rows, K)) return q8_0_rows_small<K>(source, row_at, active, capacity, out);
     FTT_ROWS_MARK(0);
     const uint32_t *words;
     const float *scales;

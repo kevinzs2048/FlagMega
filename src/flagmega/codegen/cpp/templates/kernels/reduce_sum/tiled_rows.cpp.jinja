@@ -1,0 +1,5 @@
+// flagmega-kernel: reduce_sum/tiled_rows platform=generic
+{% set reduce_sum_variant = "tiled_rows" %}
+{% if render_calls is defined %}
+{% include "kernels/reduce_sum/_function.cpp.jinja" %}
+{% endif %}

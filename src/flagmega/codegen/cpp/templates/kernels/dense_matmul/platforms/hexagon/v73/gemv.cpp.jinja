@@ -1,0 +1,158 @@
+// flagmega-kernel: dense_matmul/gemv platform=hexagon/v73
+{# Hexagon v73/v81 HVX FP32 GEMV (e.g. Qwen4 output_hc_down 256x8192 and output_hc_up 8192x256).
+   When M=1, N%32==0, FP32 operands, and weight is in panel-32 layout [(n/32)*K*32 + k*32 + (n%32)],
+   streams 32-float HVX panels across all pool workers with exact 23-bit qf32 accumulation. #}
+#include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/q8_0_hvx.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "dense_matmul" and call.variant == "gemv" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.local_m_capacity == 1 and (call.local_n_capacity % 32) == 0 %}
+    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_weight)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+        constexpr ftt::dim_t ftt_N = {{ call.local_n_capacity }}LL;
+        constexpr ftt::dim_t ftt_K = {{ call.local_k_capacity }}LL;
+        constexpr ftt::dim_t ftt_panels = ftt_N / 32LL;
+        static int ftt_fast_panel;  // 0 unchecked, 1 panel-32 dense, -1 fallback
+        static ftt::dim_t ftt_src_base, ftt_w_base, ftt_dst_base;
+        if (!ftt_fast_panel) {
+            bool ok = true;
+            auto src_off = [&](ftt::dim_t dense_local_k_offsets) -> ftt::dim_t {
+                const ftt::dim_t dense_global_k = {{ call.global_k | cppexpr }};
+                (void)dense_global_k;
+                return {{ call.source_offset | cppexpr }};
+            };
+            auto dst_off = [&](ftt::dim_t dense_local_n_offsets) -> ftt::dim_t {
+                const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+                (void)dense_global_n;
+                return {{ call.result_offset | cppexpr }};
+            };
+            auto w_off = [&](ftt::dim_t dense_local_n_offsets, ftt::dim_t dense_local_k_offsets) -> ftt::dim_t {
+                const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+                const ftt::dim_t dense_global_k = {{ call.global_k | cppexpr }};
+                (void)dense_global_n;
+                (void)dense_global_k;
+                return {{ call.weight_offset | cppexpr }};
+            };
+            ftt_src_base = src_off(0);
+            ftt_dst_base = dst_off(0);
+            ftt_w_base = w_off(0, 0);
+            for (ftt::dim_t k = 0; ok && k < ftt_K; ++k) {
+                const ftt::dim_t dense_local_k_offsets = k;
+                const ftt::dim_t dense_global_k = {{ call.global_k | cppexpr }};
+                (void)dense_global_k;
+                ok = ({{ call.source_active | cppexpr }}) && (src_off(k) == ftt_src_base + k);
+            }
+            for (ftt::dim_t n = 0; ok && n < ftt_N; ++n) {
+                const ftt::dim_t dense_local_n_offsets = n;
+                const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+                (void)dense_global_n;
+                ok = ({{ call.result_active | cppexpr }}) && (dst_off(n) == ftt_dst_base + n);
+            }
+            for (ftt::dim_t p = 0; ok && p < ftt_panels; ++p) {
+                const ftt::dim_t n0 = p * 32LL;
+                ok = w_off(n0, 0) == ftt_w_base + p * ftt_K * 32LL
+                  && w_off(n0 + 1, 0) == ftt_w_base + p * ftt_K * 32LL + 1LL
+                  && w_off(n0 + 31, 0) == ftt_w_base + p * ftt_K * 32LL + 31LL
+                  && (ftt_K <= 1 || w_off(n0, 1) == ftt_w_base + p * ftt_K * 32LL + 32LL)
+                  && (ftt_K <= 1 || w_off(n0 + 31, ftt_K - 1) == ftt_w_base + (p + 1) * ftt_K * 32LL - 1LL);
+            }
+            ftt_fast_panel = ok ? 1 : -1;
+        }
+        if (ftt_fast_panel > 0) {
+            const float *const x = ftt_source + ftt_src_base;
+            const float *const w_base = ftt_weight + ftt_w_base;
+            float *const y = ftt_result + ftt_dst_base;
+            ftt::hexagon::parallel_for(ftt_panels, [&](ftt::dim_t p0, ftt::dim_t p1) {
+                constexpr bool ftt_panel_fits_l2f = (ftt_K * 128LL <= 0xffffLL);
+                for (ftt::dim_t p = p0; p < p1; ++p) {
+                    const float *const wp = w_base + p * ftt_K * 32LL;
+                    if constexpr (ftt_panel_fits_l2f) {
+                        if (p + 1 < p1) {
+                            const uint64_t pb = uint64_t(ftt_K) * 128ull;
+                            Q6_l2fetch_AP(const_cast<float *>(wp + ftt_K * 32LL), (pb << 32) | (pb << 16) | 1ull);
+                        }
+                    } else {
+                        const uint64_t cb = 64ull * 128ull;  // 8 KiB
+                        Q6_l2fetch_AP(const_cast<float *>(wp), (cb << 32) | (cb << 16) | 1ull);
+                    }
+                    HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero(), a2 = Q6_V_vzero(), a3 = Q6_V_vzero();
+                    ftt::dim_t k = 0;
+                    for (; k + 4 <= ftt_K; k += 4) {
+                        if constexpr (!ftt_panel_fits_l2f) {
+                            if ((k & 63LL) == 0 && k + 64LL < ftt_K) {
+                                const uint64_t rem = uint64_t(ftt_K - (k + 64LL));
+                                const uint64_t cb = (rem < 64ull ? rem : 64ull) * 128ull;
+                                Q6_l2fetch_AP(const_cast<float *>(wp + (k + 64LL) * 32LL),
+                                              (cb << 32) | (cb << 16) | 1ull);
+                            }
+                        }
+                        const HVX_Vector w0 = *reinterpret_cast<const HVX_UVector *>(wp + (k + 0) * 32LL);
+                        const HVX_Vector w1 = *reinterpret_cast<const HVX_UVector *>(wp + (k + 1) * 32LL);
+                        const HVX_Vector w2 = *reinterpret_cast<const HVX_UVector *>(wp + (k + 2) * 32LL);
+                        const HVX_Vector w3 = *reinterpret_cast<const HVX_UVector *>(wp + (k + 3) * 32LL);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfRsf(w0, ftt::hexagon::f32_bits(x[k + 0])));
+                        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfRsf(w1, ftt::hexagon::f32_bits(x[k + 1])));
+                        a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfRsf(w2, ftt::hexagon::f32_bits(x[k + 2])));
+                        a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfRsf(w3, ftt::hexagon::f32_bits(x[k + 3])));
+#else
+                        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(w0, Q6_V_vsplat_R(ftt::hexagon::f32_bits(x[k + 0]))));
+                        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(w1, Q6_V_vsplat_R(ftt::hexagon::f32_bits(x[k + 1]))));
+                        a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfVsf(w2, Q6_V_vsplat_R(ftt::hexagon::f32_bits(x[k + 2]))));
+                        a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(w3, Q6_V_vsplat_R(ftt::hexagon::f32_bits(x[k + 3]))));
+#endif
+                    }
+                    for (; k < ftt_K; ++k) {
+                        const HVX_Vector w0 = *reinterpret_cast<const HVX_UVector *>(wp + k * 32LL);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfRsf(w0, ftt::hexagon::f32_bits(x[k])));
+#else
+                        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(w0, Q6_V_vsplat_R(ftt::hexagon::f32_bits(x[k]))));
+#endif
+                    }
+                    const HVX_Vector sum = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                        Q6_Vqf32_vadd_Vqf32Vqf32(a0, a1), Q6_Vqf32_vadd_Vqf32Vqf32(a2, a3)));
+                    *reinterpret_cast<HVX_UVector *>(y + p * 32LL) = sum;
+                }
+            });
+            return;
+        }
+    }
+{% endif %}
+{% if call.local_m_capacity != 1 %}
+    for (ftt::dim_t dense_local_m = 0; dense_local_m < {{ call.local_m_capacity }}LL; ++dense_local_m) {
+{% endif %}
+    ftt::hexagon::parallel_for({{ call.local_n_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+        for (ftt::dim_t dense_local_n_offsets = ftt_begin; dense_local_n_offsets < ftt_end; ++dense_local_n_offsets) {
+            const ftt::dim_t dense_global_n = {{ call.global_n | cppexpr }};
+            (void)dense_global_n;
+            if (!({{ call.result_active | cppexpr }})) continue;
+            float dense_accumulator = 0.0f;
+            for (ftt::dim_t dense_local_k_offsets = 0; dense_local_k_offsets < {{ call.local_k_capacity }}LL; ++dense_local_k_offsets) {
+                const ftt::dim_t dense_global_k = {{ call.global_k | cppexpr }};
+                (void)dense_global_k;
+{% if not call.k_predicate_redundant %}
+                if (!({{ call.source_active | cppexpr }})) continue;
+{% endif %}
+                dense_accumulator += ftt::to_float(ftt_weight[{{ call.weight_offset | cppexpr }}])
+                                   * ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+            }
+            ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, dense_accumulator);
+        }
+    });
+{% if call.local_m_capacity != 1 %}
+    }
+{% endif %}
+}
+{% endif %}
+{% endfor %}
+{% endif %}

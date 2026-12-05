@@ -143,6 +143,8 @@ class FttDistributionPolicy:
                     "math.div",
                     "math.exp",
                     "math.sigmoid",
+                    "math.ple_gate",
+                    "math.scale",
                     "math.silu",
                     "math.reduce_sum",
                     "math.vectorized_unary",

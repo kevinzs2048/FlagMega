@@ -31,6 +31,8 @@ _VECTORIZABLE_SEMANTIC_OPS = frozenset({
     "math.vectorized_matmul",
     "math.div",
     "math.sigmoid",
+    "math.ple_gate",
+    "math.scale",
     "math.packed_dense_matmul",
     "math.silu",
     "math.vectorized_binary",

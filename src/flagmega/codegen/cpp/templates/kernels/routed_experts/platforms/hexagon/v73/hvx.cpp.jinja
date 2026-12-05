@@ -6,7 +6,7 @@
 {% if render_calls is defined %}
 {% for call in render_calls %}
 {% if call.family == "routed_experts" and call.variant == "hvx" %}
-{% set enc = {"Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k"} %}
+{% set enc = {"Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k", "Q8_0": "q8_0"} %}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
@@ -93,7 +93,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             reinterpret_cast<const float *>(ftt_shared_gate), ftt_out_rows, {{ call.hidden }}LL, {{ call.experts }}LL,
             {{ call.intermediate }}LL, {{ call.top_k }}, {{ "true" if call.normalize else "false" }},
             {{ "true" if call.scoring == "sigmoid" else "false" }},
-            reinterpret_cast<const float *>(ftt_router_bias), {{ "%.9g" | format(call.scaling) }}f);
+            reinterpret_cast<const float *>(ftt_router_bias), float({{ "%.9g" | format(call.scaling) }}));
         return;
     }
 {% endif %}
@@ -123,7 +123,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             {{ call.hidden }}LL, {{ call.experts }}LL, {{ call.intermediate }}LL, {{ call.top_k }},
             {{ "true" if call.normalize else "false" }},
             {{ "true" if call.scoring == "sigmoid" else "false" }},
-            reinterpret_cast<const float *>(ftt_router_bias), {{ "%.9g" | format(call.scaling) }}f);
+            reinterpret_cast<const float *>(ftt_router_bias), float({{ "%.9g" | format(call.scaling) }}));
     }
 }
 {% endif %}

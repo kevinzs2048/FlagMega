@@ -1127,7 +1127,7 @@ inline void hmx2_consume(hmx2_call &h) {
                 }
                 hmx_deep_mm(c.vtcm + x + uint32_t(j * h.chunk) * hmx_tile_bytes, c.vtcm + weights[j], unsigned(h.chunk));
             }
-            if (pending >= 0) publish(pending);
+            if (pending >= 0) { publish(pending); pending = -1; }
             const int64_t t = p * c.row_tiles + rt;
             const unsigned slot = unsigned(t % h.ring_tiles);
             while (__atomic_load_n(&h.busy[slot], __ATOMIC_ACQUIRE)) {
@@ -1146,7 +1146,7 @@ inline void hmx2_consume(hmx2_call &h) {
             pending = t;
         }
     }
-    if (pending >= 0) publish(pending);
+    if (pending >= 0) { publish(pending); pending = -1; }
     hmx_unlock();
     hmx2_drain(h, 0);
     if (hvx_locked) qurt_hvx_unlock();
@@ -1381,26 +1381,152 @@ namespace ftt {
 namespace hexagon {
 #endif
 
+// Fast HVX batch path for small-N Q8_0 GEMM (1 <= rows < 32, K % 128 == 0, e.g. Qwen4 hc_*_inject 4x8192):
+// decodes the tiny weight matrix (e.g. 128 KiB) once on HVX into L2-resident FP32, then streams M rows across
+// all 8 HVX threads with 4-way register-blocked qf32 FMAs (eliminating 80x/chunk scalar dot_fp16_hmx).
+inline float q8_0_hvx_reduce_qf32(HVX_Vector a) {
+    a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_V_vror_VR(a, 64));
+    a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_V_vror_VR(a, 32));
+    a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_V_vror_VR(a, 16));
+    a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_V_vror_VR(a, 8));
+    a = Q6_Vqf32_vadd_Vqf32Vqf32(a, Q6_V_vror_VR(a, 4));
+    const int32_t bits = Q6_R_vextract_VR(Q6_Vsf_equals_Vqf32(a), 0);
+    float res;
+    memcpy(&res, &bits, 4);
+    return res;
+}
+
+template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
+inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out,
+                                int64_t stride, float *const *panel_out) {
+    if constexpr (!std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(source_at(0))>>, float>
+                  || (K % 128) != 0) {
+        (void)source_at; (void)row_at; (void)active; (void)capacity; (void)out; (void)stride; (void)panel_out;
+        return false;
+    } else {
+        if (panel_out || capacity <= 0 || capacity >= q8_0_panel_rows) return false;
+        static int64_t small_rows;
+        if (small_rows == 0) {
+            int64_t count = 0;
+            while (count < capacity && active(count)) ++count;
+            bool ok = count > 0 && count < q8_0_panel_rows;
+            for (int64_t n = count; ok && n < capacity; ++n) ok = !active(n);
+            const unsigned char *first = row_at(0);
+            for (int64_t n = 1; ok && n < count; ++n) ok = row_at(n) == first + n * q8_0_row_bytes(K);
+            small_rows = ok ? count : -1;
+        }
+        if (small_rows < 0) return false;
+        const unsigned char *base = row_at(0);
+        if (!pin_q8_0_gguf(base, small_rows, K)) return false;
+        static unsigned char *w_raw = nullptr;
+        static int64_t w_cap = 0;
+        const int64_t need = small_rows * K;
+        if (need > w_cap) {
+            unsigned char *p = static_cast<unsigned char *>(malloc(static_cast<size_t>(need) * sizeof(float) + 128));
+            if (!p) return false;
+            free(w_raw);
+            w_raw = p;
+            w_cap = need;
+        }
+        float *const w_f32 = reinterpret_cast<float *>((reinterpret_cast<uintptr_t>(w_raw) + 127u) & ~uintptr_t(127u));
+        const int64_t row_bytes = q8_0_row_bytes(K);
+        const int64_t n_blocks = K / 32;
+        parallel_for(small_rows, [&](int64_t r0, int64_t r1) {
+            alignas(128) unsigned char qbuf[128];
+            for (int64_t r = r0; r < r1; ++r) {
+                const unsigned char *row = base + r * row_bytes;
+                float *dst = w_f32 + r * K;
+                for (int64_t b = 0; b < n_blocks; b += 4) {
+                    _Float16 h0, h1, h2, h3;
+                    const unsigned char *p0 = row + (b + 0) * 34;
+                    const unsigned char *p1 = row + (b + 1) * 34;
+                    const unsigned char *p2 = row + (b + 2) * 34;
+                    const unsigned char *p3 = row + (b + 3) * 34;
+                    memcpy(&h0, p0, 2); memcpy(qbuf +  0, p0 + 2, 32);
+                    memcpy(&h1, p1, 2); memcpy(qbuf + 32, p1 + 2, 32);
+                    memcpy(&h2, p2, 2); memcpy(qbuf + 64, p2 + 2, 32);
+                    memcpy(&h3, p3, 2); memcpy(qbuf + 96, p3 + 2, 32);
+                    const HVX_VectorPair w16 = Q6_Wh_vunpack_Vb(*reinterpret_cast<const HVX_Vector *>(qbuf));
+                    const HVX_VectorPair w32_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(w16));
+                    const HVX_VectorPair w32_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(w16));
+                    float *o = dst + b * 32;
+                    *reinterpret_cast<HVX_Vector *>(o +  0) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_01)), hvx_f32(static_cast<float>(h0)));
+                    *reinterpret_cast<HVX_Vector *>(o + 32) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_01)), hvx_f32(static_cast<float>(h1)));
+                    *reinterpret_cast<HVX_Vector *>(o + 64) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_23)), hvx_f32(static_cast<float>(h2)));
+                    *reinterpret_cast<HVX_Vector *>(o + 96) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_23)), hvx_f32(static_cast<float>(h3)));
+                }
+            }
+        });
+        g_act_handoff.consume = false;
+        parallel_for(M, [&](int64_t m0, int64_t m1) {
+            if (small_rows == 4) {
+                const float *const w0 = w_f32 + 0 * K;
+                const float *const w1 = w_f32 + 1 * K;
+                const float *const w2 = w_f32 + 2 * K;
+                const float *const w3 = w_f32 + 3 * K;
+                for (int64_t m = m0; m < m1; ++m) {
+                    const float *const x = source_at(m);
+                    HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero(), a2 = Q6_V_vzero(), a3 = Q6_V_vzero();
+                    for (int64_t k = 0; k < K; k += 32) {
+                        const HVX_Vector xv = *reinterpret_cast<const HVX_UVector *>(x + k);
+                        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w0 + k)));
+                        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w1 + k)));
+                        a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w2 + k)));
+                        a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w3 + k)));
+                    }
+                    float *const dst = out + m * stride;
+                    dst[0] = q8_0_hvx_reduce_qf32(a0);
+                    dst[1] = q8_0_hvx_reduce_qf32(a1);
+                    dst[2] = q8_0_hvx_reduce_qf32(a2);
+                    dst[3] = q8_0_hvx_reduce_qf32(a3);
+                }
+            } else {
+                for (int64_t m = m0; m < m1; ++m) {
+                    const float *const x = source_at(m);
+                    float *const dst = out + m * stride;
+                    for (int64_t r = 0; r < small_rows; ++r) {
+                        const float *const wr = w_f32 + r * K;
+                        HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero();
+                        for (int64_t k = 0; k < K; k += 64) {
+                            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(
+                                *reinterpret_cast<const HVX_UVector *>(x + k), *reinterpret_cast<const HVX_Vector *>(wr + k)));
+                            a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(
+                                *reinterpret_cast<const HVX_UVector *>(x + k + 32), *reinterpret_cast<const HVX_Vector *>(wr + k + 32)));
+                        }
+                        dst[r] = q8_0_hvx_reduce_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(a0, a1));
+                    }
+                }
+            }
+        });
+        return true;
+    }
+}
+
 // out: row m of the product at out + m * out_stride (default: capacity).
 // panel_out: per block of 32 columns, its row-0 destination instead.
 template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
 inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out,
                           int64_t out_stride = -1, float *const *panel_out = nullptr) {
+    if constexpr (K % 64 != 0) {
+        (void)source_at; (void)row_at; (void)active; (void)capacity; (void)out; (void)out_stride; (void)panel_out;
+        return false;
+    } else {
 #if defined(FTT_HMX_NO_PANEL_OUT)
-    if (panel_out) return false;
+        if (panel_out) return false;
 #endif
-    int64_t rows;
-    const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
-    if (!base) return false;
-    const int64_t stride = out_stride < 0 ? capacity : out_stride;
+        const int64_t stride = out_stride < 0 ? capacity : out_stride;
+        int64_t rows;
+        const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
+        if (!base) return q8_0_hvx_rows_small<K, M>(source_at, row_at, active, capacity, out, stride, panel_out);
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    if (hmx_w8a8::q8_0_hmx_w8a8_rows<K, M>(source_at, base, rows, out, stride, panel_out)) return true;
+        if (hmx_w8a8::q8_0_hmx_w8a8_rows<K, M>(source_at, base, rows, out, stride, panel_out)) return true;
 #endif
 #if !defined(FTT_HMX_V1)
-    return hmx2_rows_run<K, M>(source_at, base, nullptr, rows, out, stride, panel_out);
+        return hmx2_rows_run<K, M>(source_at, base, nullptr, rows, out, stride, panel_out);
 #else
-    return hmx_rows_run<K, M>(source_at, base, nullptr, rows, out, stride, panel_out);
+        return hmx_rows_run<K, M>(source_at, base, nullptr, rows, out, stride, panel_out);
 #endif
+    }
 }
 
 // A GLU on HMX: out row m = silu(x_m gate^T) * (x_m up^T) at out + m * out_stride;
@@ -1408,21 +1534,26 @@ inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64
 template <int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>
 inline bool q8_0_hmx_rows_glu(SourceAt source_at, RowAtA gate_at, RowAtB up_at, Active active, int64_t capacity,
                               float *out, int64_t out_stride) {
+    if constexpr (K % 64 != 0) {
+        (void)source_at; (void)gate_at; (void)up_at; (void)active; (void)capacity; (void)out; (void)out_stride;
+        return false;
+    } else {
 #if defined(FTT_HMX_NO_GLU)
-    return false;
+        return false;
 #endif
-    int64_t rows_a, rows_b;
-    const unsigned char *a = q8_0_plan<K>(gate_at, active, capacity, rows_a);
-    const unsigned char *b = q8_0_plan<K>(up_at, active, capacity, rows_b);
-    if (!a || !b || a == b || rows_a != rows_b) return false;
+        int64_t rows_a, rows_b;
+        const unsigned char *a = q8_0_plan<K>(gate_at, active, capacity, rows_a);
+        const unsigned char *b = q8_0_plan<K>(up_at, active, capacity, rows_b);
+        if (!a || !b || a == b || rows_a != rows_b) return false;
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    if (hmx_w8a8::q8_0_hmx_w8a8_glu<K, M>(source_at, a, b, rows_a, out, out_stride)) return true;
+        if (hmx_w8a8::q8_0_hmx_w8a8_glu<K, M>(source_at, a, b, rows_a, out, out_stride)) return true;
 #endif
 #if !defined(FTT_HMX_V1)
-    return hmx2_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
+        return hmx2_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
 #else
-    return hmx_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
+        return hmx_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
 #endif
+    }
 }
 
 // A GLU's gate and up rows on HMX: both or neither.

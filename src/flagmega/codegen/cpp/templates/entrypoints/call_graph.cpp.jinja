@@ -259,6 +259,8 @@ extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsi
         if (fd < 0) { arguments[resolved] = nullptr; continue; }
         void *base = nullptr;
         uint64 physical = 0;
+        const unsigned int tag_hi = (resolved > 0) ? static_cast<unsigned int>(offset >> 32) : 0u;
+        const unsigned long long byte_off = (resolved > 0) ? (offset & 0xFFFFFFFFULL) : offset;
         if (resolved > 0 && rsv > 0) {
             if ((ftt_hexagon_launch_flags & ftt::hexagon::FTT_SPEC_COMMIT_FLAG) != 0) {
                 mapped[resolved] = -1;
@@ -270,12 +272,15 @@ extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsi
             mapped[resolved] = -1;
             delayed_base[resolved] = base;
             delayed_len[resolved] = rsv;
-            seg_tag = static_cast<unsigned int>(fd);
+            seg_tag = tag_hi ? (static_cast<unsigned int>(fd) ^ (tag_hi * 2654435761u)) : static_cast<unsigned int>(fd);
             seg_base = reinterpret_cast<uintptr_t>(base);
         } else if (HAP_mmap_get(fd, &base, &physical) != 0 || base == nullptr) {
             status = 92; break;
+        } else if (tag_hi != 0u) {
+            seg_tag = static_cast<unsigned int>(fd) ^ (tag_hi * 2654435761u);
+            seg_base = reinterpret_cast<uintptr_t>(base);
         }
-        arguments[resolved] = static_cast<unsigned char *>(base) + offset;
+        arguments[resolved] = static_cast<unsigned char *>(base) + byte_off;
     }
     ftt_hexagon_panel_tag = seg_tag;
     ftt_hexagon_panel_base = seg_base;

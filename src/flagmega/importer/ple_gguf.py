@@ -1,0 +1,277 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Host-side lazy GGUF Per-Layer Embedding (PLE) n-gram lookup for Qwen4."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Mapping, Sequence
+
+import numpy as np
+
+from flagmega.errors import ImporterError
+
+
+def ngram_rows(
+    token: int,
+    context: Sequence[int],
+    *,
+    eos: int,
+    multipliers: Sequence[int],
+    sizes: Sequence[int],
+    offsets: Sequence[int],
+    heads_per_ngram: int,
+) -> list[int]:
+    """Compute global PLE table row indices matching llama.cpp qwen4exp.cpp."""
+    mask64 = (1 << 64) - 1
+    n_gram = len(multipliers)
+    ctx = [int(token)]
+    cut = False
+    n_prev = n_gram - 1
+    for s in range(1, n_gram):
+        prev_idx = len(context) - s
+        prev_tok = int(context[prev_idx]) if prev_idx >= 0 else -1
+        if cut or prev_tok < 0 or prev_tok == eos:
+            cut = True
+            ctx.append(int(eos))
+        else:
+            ctx.append(prev_tok)
+    rows: list[int] = []
+    mixed = (ctx[0] * int(multipliers[0])) & mask64
+    for n in range(2, n_gram + 1):
+        mixed = (mixed ^ ((ctx[n - 1] * int(multipliers[n - 1])) & mask64)) & mask64
+        base = (n - 2) * heads_per_ngram
+        for g in range(heads_per_ngram):
+            h_i = base + g
+            rows.append(int(mixed % int(sizes[h_i]) + int(offsets[h_i])))
+    return rows
+
+
+def dequantize_q5_0_bytes(raw: bytes, num_rows: int, row_dim: int) -> np.ndarray:
+    """Vectorized bit-exact Q5_0 dequantization matching ggml dequantize_row_q5_0."""
+    if row_dim % 32 != 0:
+        raise ValueError(f"Q5_0 row_dim must be a multiple of 32, got {row_dim}.")
+    nb = row_dim // 32
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(num_rows * nb, 22)
+    d = blocks[:, :2].copy().view(np.float16).astype(np.float32)  # (N, 1)
+    qh = blocks[:, 2:6].copy().view(np.uint32)  # (N, 1)
+    qs = blocks[:, 6:22]  # (N, 16)
+    shifts_lo = np.arange(16, dtype=np.uint32)[None, :]
+    shifts_hi = shifts_lo + 16
+    xh0 = (((qh >> shifts_lo) & np.uint32(1)) << np.uint32(4)).astype(np.int32)
+    xh1 = (((qh >> shifts_hi) & np.uint32(1)) << np.uint32(4)).astype(np.int32)
+    x0 = ((qs & np.uint8(0x0F)).astype(np.int32) | xh0) - 16
+    x1 = ((qs >> np.uint8(4)).astype(np.int32) | xh1) - 16
+    out = np.empty((num_rows * nb, 32), dtype=np.float32)
+    out[:, :16] = x0.astype(np.float32) * d
+    out[:, 16:] = x1.astype(np.float32) * d
+    return out.reshape(num_rows, row_dim)
+
+
+def dequantize_q8_0_bytes(raw: bytes, num_rows: int, row_dim: int) -> np.ndarray:
+    """Vectorized bit-exact Q8_0 dequantization."""
+    if row_dim % 32 != 0:
+        raise ValueError(f"Q8_0 row_dim must be a multiple of 32, got {row_dim}.")
+    nb = row_dim // 32
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(num_rows * nb, 34)
+    d = blocks[:, :2].copy().view(np.float16).astype(np.float32)
+    qs = blocks[:, 2:34].view(np.int8).astype(np.float32)
+    return (qs * d).reshape(num_rows, row_dim)
+
+
+def _row_bytes(quant_type: str, row_dim: int) -> int:
+    if quant_type == "Q5_0":
+        return (row_dim // 32) * 22
+    if quant_type == "Q8_0":
+        return (row_dim // 32) * 34
+    if quant_type in ("F16", "BF16"):
+        return row_dim * 2
+    if quant_type == "F32":
+        return row_dim * 4
+    raise ImporterError(f"Unsupported PLE table storage type {quant_type!r}.")
+
+
+def _dequantize_rows(raw: bytes, num_rows: int, row_dim: int, quant_type: str) -> np.ndarray:
+    if quant_type == "Q5_0":
+        return dequantize_q5_0_bytes(raw, num_rows, row_dim)
+    if quant_type == "Q8_0":
+        return dequantize_q8_0_bytes(raw, num_rows, row_dim)
+    if quant_type == "F16":
+        return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(num_rows, row_dim)
+    if quant_type == "BF16":
+        u16 = np.frombuffer(raw, dtype=np.uint16).astype(np.uint32)
+        return (u16 << 16).view(np.float32).reshape(num_rows, row_dim)
+    if quant_type == "F32":
+        return np.frombuffer(raw, dtype=np.float32).copy().reshape(num_rows, row_dim)
+    raise ImporterError(f"Unsupported PLE table storage type {quant_type!r}.")
+
+
+class PleGgufHostTable:
+    """Lazy byte-range reader for Qwen4's ~14 GB `per_layer_token_embd.weight`."""
+
+    def __init__(self, metadata: Mapping[str, object], *, path: str | Path | None = None) -> None:
+        source_path = Path(path) if path is not None else Path(str(metadata["gguf_path"]))
+        if not source_path.is_file():
+            raise ImporterError(f"PLE GGUF table file not found: {source_path}")
+        self.path = source_path.resolve()
+        self.quant_type = str(metadata["quant_type"])
+        self.data_offset = int(metadata["data_offset"])
+        self.num_rows = int(metadata["num_rows"])
+        self.row_dim = int(metadata["row_dim"])
+        self.ngram_size = int(metadata["ngram_size"])
+        self.heads_per_ngram = int(metadata["heads_per_ngram"])
+        self.n_heads = int(metadata["n_heads"])
+        self.embed_dim = int(metadata["embed_dim"])
+        self.eos_token_id = int(metadata["eos_token_id"])
+        self.multipliers = tuple(int(x) for x in metadata["layer_multipliers"])
+        self.offsets = tuple(int(x) for x in metadata["head_offsets"])
+        self.sizes = tuple(int(x) for x in metadata["head_vocab_sizes"])
+        self.row_nbytes = _row_bytes(self.quant_type, self.row_dim)
+        if self.n_heads * self.row_dim != self.embed_dim:
+            raise ImporterError("PLE embed_dim does not match n_heads * row_dim.")
+        self._fh = self.path.open("rb")
+
+    def _read_rows_raw(self, row_ids: Sequence[int]) -> bytes:
+        buf = bytearray(len(row_ids) * self.row_nbytes)
+        mv = memoryview(buf)
+        fh = self._fh
+        base = self.data_offset
+        stride = self.row_nbytes
+        for i, row in enumerate(row_ids):
+            if not 0 <= row < self.num_rows:
+                raise ImporterError(f"PLE row index {row} out of range [0, {self.num_rows}).")
+            fh.seek(base + row * stride)
+            chunk = fh.read(stride)
+            if len(chunk) != stride:
+                raise ImporterError(f"Short read from PLE table {self.path} at row {row}.")
+            mv[i * stride:(i + 1) * stride] = chunk
+        return bytes(buf)
+
+    def gather_tokens(
+        self,
+        tokens: Sequence[int],
+        history: Sequence[int],
+        *,
+        pad_to: int | None = None,
+    ):
+        """Gather `[T_out, embed_dim]` FP32 PLE rows for a decode token or prefill chunk."""
+        import torch
+
+        n_tokens = len(tokens)
+        if n_tokens <= 0:
+            raise ValueError("PLE gather requires at least one token.")
+        total = n_tokens if pad_to is None else int(pad_to)
+        if total < n_tokens:
+            raise ValueError(f"PLE pad_to={total} is smaller than {n_tokens} tokens.")
+        row_ids: list[int] = []
+        prefix = list(history[-(self.ngram_size - 1):]) if self.ngram_size > 1 else []
+        for tok in tokens:
+            row_ids.extend(
+                ngram_rows(
+                    int(tok),
+                    prefix,
+                    eos=self.eos_token_id,
+                    multipliers=self.multipliers,
+                    sizes=self.sizes,
+                    offsets=self.offsets,
+                    heads_per_ngram=self.heads_per_ngram,
+                )
+            )
+            if self.ngram_size > 1:
+                prefix.append(int(tok))
+                if len(prefix) > self.ngram_size - 1:
+                    prefix.pop(0)
+        raw = self._read_rows_raw(row_ids)
+        arr = _dequantize_rows(raw, n_tokens * self.n_heads, self.row_dim, self.quant_type)
+        arr = arr.reshape(n_tokens, self.embed_dim)
+        if total > n_tokens:
+            padded = np.empty((total, self.embed_dim), dtype=np.float32)
+            padded[:n_tokens] = arr
+            padded[n_tokens:] = arr[n_tokens - 1]
+            arr = padded
+        return torch.from_numpy(np.ascontiguousarray(arr))
+
+    def gather_decode(self, token: int, history: Sequence[int]):
+        return self.gather_tokens((int(token),), history, pad_to=1)
+
+    def close(self) -> None:
+        if getattr(self, "_fh", None) is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __enter__(self) -> "PleGgufHostTable":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+class TokenEmbedGgufHostTable:
+    """Lazy byte-range reader for GGUF `token_embd.weight` (~0.5 GiB saved from MCDM dmabuf)."""
+
+    def __init__(self, metadata: Mapping[str, object], *, path: str | Path | None = None) -> None:
+        source_path = Path(path) if path is not None else Path(str(metadata["gguf_path"]))
+        if not source_path.is_file():
+            raise ImporterError(f"Token embedding GGUF file not found: {source_path}")
+        self.path = source_path.resolve()
+        self.quant_type = str(metadata["quant_type"])
+        self.data_offset = int(metadata["data_offset"])
+        self.vocab_size = int(metadata["vocab_size"])
+        self.hidden_size = int(metadata["hidden_size"])
+        self.row_nbytes = _row_bytes(self.quant_type, self.hidden_size)
+        self._fh = self.path.open("rb")
+
+    def gather_tokens(self, tokens: Sequence[int], *, pad_to: int | None = None):
+        """Gather `[T_out, hidden_size]` FP32 embeddings for a decode token or prefill chunk."""
+        import torch
+
+        n_tokens = len(tokens)
+        if n_tokens <= 0:
+            raise ValueError("Token embedding gather requires at least one token.")
+        total = n_tokens if pad_to is None else int(pad_to)
+        if total < n_tokens:
+            raise ValueError(f"Token embedding pad_to={total} is smaller than {n_tokens} tokens.")
+        buf = bytearray(n_tokens * self.row_nbytes)
+        mv = memoryview(buf)
+        fh = self._fh
+        base = self.data_offset
+        stride = self.row_nbytes
+        for i, tok in enumerate(tokens):
+            row = int(tok)
+            if not 0 <= row < self.vocab_size:
+                raise ImporterError(f"Token ID {row} out of range [0, {self.vocab_size}).")
+            fh.seek(base + row * stride)
+            chunk = fh.read(stride)
+            if len(chunk) != stride:
+                raise ImporterError(f"Short read from token embedding {self.path} at row {row}.")
+            mv[i * stride:(i + 1) * stride] = chunk
+        arr = _dequantize_rows(bytes(buf), n_tokens, self.hidden_size, self.quant_type)
+        if total > n_tokens:
+            padded = np.empty((total, self.hidden_size), dtype=np.float32)
+            padded[:n_tokens] = arr
+            padded[n_tokens:] = arr[n_tokens - 1]
+            arr = padded
+        return torch.from_numpy(np.ascontiguousarray(arr))
+
+    def gather_decode(self, token: int):
+        return self.gather_tokens((int(token),), pad_to=1)
+
+    def close(self) -> None:
+        if getattr(self, "_fh", None) is not None:
+            self._fh.close()
+            self._fh = None
+
+    def __enter__(self) -> "TokenEmbedGgufHostTable":
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+
+__all__ = [
+    "PleGgufHostTable",
+    "TokenEmbedGgufHostTable",
+    "dequantize_q5_0_bytes",
+    "dequantize_q8_0_bytes",
+    "ngram_rows",
+]

@@ -35,6 +35,8 @@ from flagmega.ir.ops.math.mul import Mul
 from flagmega.ir.ops.math.packed_block_scaled_matmul import PackedBlockScaledMatMul
 from flagmega.ir.ops.math.packed_dense_matmul import PackedDenseMatMul
 from flagmega.ir.ops.math.reduce_sum import ReduceSum
+from flagmega.ir.ops.math.ple_gate import PleGate
+from flagmega.ir.ops.math.scale import Scale
 from flagmega.ir.ops.math.sigmoid import Sigmoid
 from flagmega.ir.ops.math.silu import Silu
 from flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
@@ -159,6 +161,16 @@ class _math:
     @_op_function(Sigmoid)
     def sigmoid(value: Node, *, name: str | None = None, metadata: Metadata = None) -> Node:
         return Sigmoid.construct(value, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(PleGate)
+    def ple_gate(value: Node, *, name: str | None = None, metadata: Metadata = None) -> Node:
+        return PleGate.construct(value, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(Scale)
+    def scale(value: Node, *, scale: float, name: str | None = None, metadata: Metadata = None) -> Node:
+        return Scale.construct(value, scale=float(scale), name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(Exp)
@@ -1823,6 +1835,7 @@ class _nn:
         b_weight_encoding: str | None = None,
         a_weight_encoding: str | None = None,
         value_head_order: str = "grouped",
+        output_gate: str = "silu",
         projection_activation_quantization: str | None = None,
         phase_plan: Mapping[str, object] | None = None,
         name: str | None = None,
@@ -1855,6 +1868,7 @@ class _nn:
             b_weight_encoding=b_weight_encoding,
             a_weight_encoding=a_weight_encoding,
             value_head_order=value_head_order,
+            output_gate=output_gate,
             projection_activation_quantization=projection_activation_quantization,
             phase_plan=phase_plan,
             name=name,

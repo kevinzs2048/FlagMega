@@ -168,7 +168,9 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
         }
         const float inverse_rms = ftt::rsqrt(square_sum / {{ call.value_dim }}.0f + {{ call.epsilon | cppfloat }});
         const float gate = ftt::to_float(ftt_gdn_z[{{ call.z_offset | cppexpr }}]);
-{% if call.accurate_norm_silu %}
+{% if call.output_gate_sigmoid | default(false) %}
+        const float activation = 1.0f / (1.0f + expf(-gate));
+{% elif call.accurate_norm_silu %}
         const float activation = gate / (1.0f + expf(-gate));
 {% else %}
         const float activation = ftt::silu(gate);
