@@ -87,7 +87,7 @@ class HexagonPart:
 
     def __init__(self, index, artifact, library, shared_states=None, program=0, session=None, rdata_buffer=None,
                  shared_pools=None, rdata_preloaded=False, rdata_offset=0, overflow_slot=None, overflow_id=None,
-                 overflow_host=None, overflow_nbytes=0):
+                 overflow_host=None, overflow_nbytes=0, shared_dummy_paged=None):
         """``shared_states``: another part over the same layers whose state
         buffers, rdata buffer (when this artifact's rdata is a byte prefix of
         its) and session this part uses: ``program`` of that part's
@@ -115,7 +115,7 @@ class HexagonPart:
         entry = module.function_map[module.entry]
         # One participant: a distributed value is its whole tensor.
         parameter_types = [_local_type(module.node_map[p].type) for p in entry.parameters]
-        host, position, self.capacity, ref_names = {}, 0, None, []
+        host, position, self.capacity, ref_names, paged_ref_names = {}, 0, None, [], set()
         for value_type in parameter_types:
             is_state = isinstance(value_type, RefType)
             if is_state:
@@ -131,6 +131,8 @@ class HexagonPart:
                 host[signature[position]] = tensor
                 if is_state:
                     ref_names.append(signature[position])
+                    if value_type.name == "paged_attention_kv_cache":
+                        paged_ref_names.add(signature[position])
                 position += 1
         # States are updated in place; the remaining outputs are the results.
         outputs = [t for t in (_local_type(module.node_map[v].type) for v in entry.outputs)
@@ -146,15 +148,27 @@ class HexagonPart:
         state_names = set(ref_names)
         if "last_row" in host:  # a last_logits prefill suffix: the head reads this row of the chunk
             host["last_row"].fill_(int(module.metadata.get("tokens_per_call", 1)) - 1)
+        # Parts with zero full_attention layers never touch paged_attention_kv_cache (all
+        # paged_state_* args are (void) unused); bind them to fd=-1 (nullptr, 0 bytes dmabuf)
+        # so 4 GDN-only parts on 35B@16K save 130 MiB of MCDM dmabuf!
+        layer_types = tuple(module.metadata.get("layer_types") or ())
+        unused_paged = (
+            bool(layer_types)
+            and "full_attention" not in layer_types
+            and bool(paged_ref_names)
+        )
+        active_state_names = state_names - paged_ref_names if unused_paged else state_names
         if shared_states is not None:
-            if set(shared_states._initial) != state_names:
+            if set(shared_states._initial) != active_state_names:
                 raise ValueError(f"{artifact}: its state arguments differ from the part it shares them with.")
-            for name in state_names:
+            for name in active_state_names:
                 if tuple(shared_states.views[name].shape) != tuple(host[name].shape) \
                         or shared_states.views[name].dtype != host[name].dtype:
                     raise ValueError(f"{artifact}: state {name!r} differs from the shared part's.")
-        # A shared state is reset by its owner.
-        self._initial = {} if shared_states is not None else {name: host[name].clone() for name in state_names}
+        # A shared state or unused dummy paged state needs no reset buffer.
+        self._initial = {} if shared_states is not None else {
+            name: host[name].clone() for name in active_state_names
+        }
         self.program = program
         self._prefix_rdata = set()  # rdata digests verified as a prefix of this part's
         self._aliased_input = False
@@ -194,7 +208,9 @@ class HexagonPart:
             # and earlier small mappings fragment that address space.
             for name in sorted(signature, key=lambda name: name != "rdata"):
                 pool = pools.get(name)
-                if shared_states is not None and name in state_names:
+                if unused_paged and name in paged_ref_names:
+                    buffer, view = None, host[name]
+                elif shared_states is not None and name in state_names:
                     buffer = shared_states.buffer(name)
                     view = shared_states.views[name]
                 elif shared_rdata is not None and name == "rdata":
@@ -228,6 +244,8 @@ class HexagonPart:
             # weights, pools and states stay device-only between launches.
             for (buffer, _), name in zip(self.arguments, signature):
                 pool = pools.get(name)
+                if buffer is None:
+                    continue
                 shared = (shared_states is not None and (name in state_names or name == "rdata")) or (
                     shared_pools is not None and pool is not None and pool["storage"] in shared_pools) or (
                     self._overflow_slot is not None and name == "rdata")
@@ -549,6 +567,7 @@ class HexagonPipelineBackend:
                             buf.tensor().zero_()
                             sess.set_host_access(buf, False)
                             shared_pools[st] = buf
+                    shared_dummy_paged = {}
                     for local_i, idx in enumerate(g_indices):
                         artifact = parsed_parts[idx][0]
                         is_ov = idx in ov_hosts
@@ -560,7 +579,8 @@ class HexagonPipelineBackend:
                             overflow_slot=ov_slot if is_ov else None,
                             overflow_id=idx if is_ov else None,
                             overflow_host=ov_hosts.get(idx),
-                            overflow_nbytes=ov_nbytes.get(idx, 0))
+                            overflow_nbytes=ov_nbytes.get(idx, 0),
+                            shared_dummy_paged=shared_dummy_paged)
                         group_pos[idx] = (len(g_indices), local_i)
                         group_shared_pools[idx] = shared_pools
                 self.parts = built_parts
@@ -650,7 +670,18 @@ class HexagonPipelineBackend:
         self.sampling = sampling
         self.generator = torch.Generator().manual_seed(sampling.seed)
         self.length, self.closed, self._has_logits = 0, False, False
-        self.logits = self.token = None
+        self._logits_view = None
+        self._logits_source = None
+        self._logits_synced = True
+        self.token = None
+        # Keep the large FP32 logits buffer device-only when sync_range is available (Windows MCDM),
+        # syncing on demand only when `.logits` is read: eliminates ~1-2 MB RPC bounce per greedy decode token!
+        self._lazy_logits_parts = set()
+        if os.environ.get("FLAGMEGA_HEXAGON_LAZY_LOGITS", "1") == "1":
+            for tail_part in [self.parts[-1], *(c[-1] for c in self.prefill_sets.values())]:
+                if len(tail_part.results) >= 2 and getattr(tail_part.session._host, "fmh_sync_range", None) is not None:
+                    tail_part.session.set_host_access(tail_part.buffer(tail_part.results[0]), False)
+                    self._lazy_logits_parts.add(id(tail_part))
         self._ple_table = None
         ple_meta = next((p.metadata.get("ple") for p in self.parts if p.metadata.get("ple")), None)
         if ple_meta is not None and any("ple_rows" in p.views for p in self.parts):
@@ -695,6 +726,29 @@ class HexagonPipelineBackend:
             kwargs.pop(key, None)
         return cls(parts, **kwargs)
 
+    @property
+    def logits(self):
+        if not self._logits_synced and self._logits_source is not None:
+            sess, buf = self._logits_source
+            sess.sync_range(buf, 0, buf.nbytes, to_host=True)
+            self._logits_synced = True
+        return self._logits_view
+
+    @logits.setter
+    def logits(self, value):
+        self._logits_view = value
+        self._logits_source = None
+        self._logits_synced = True
+
+    def _record_logits(self, tail_part, value):
+        self._logits_view = value
+        if id(tail_part) in self._lazy_logits_parts:
+            self._logits_source = (tail_part.session, tail_part.buffer(tail_part.results[0]))
+            self._logits_synced = False
+        else:
+            self._logits_source = None
+            self._logits_synced = True
+
     def append(self, token):
         import torch
         self._require_open()
@@ -709,7 +763,8 @@ class HexagonPipelineBackend:
         )
         ple_rows = self._ple_table.gather_decode(token, self.history) if self._ple_table is not None else None
         value, rest = _run_pipeline_chain(self._decode_runs, value, self._keep_vtcm_flag, ple_rows=ple_rows)
-        self.logits, self.token = value, rest[0]
+        self._record_logits(self.parts[-1], value)
+        self.token = rest[0]
         self.length += 1
         self.history.append(token)
         self._has_logits = True
@@ -756,7 +811,8 @@ class HexagonPipelineBackend:
             self._prefill_runs[size], value, (0 if head else 1) | self._keep_vtcm_flag,
             valid=valid if valid < size else None, ple_rows=ple_rows)
         if self.prefill_logits:
-            self.logits, self.token = value, rest[0]
+            self._record_logits(self.prefill_sets[size][-1], value)
+            self.token = rest[0]
 
     def prefill(self, tokens):
         """Run a whole prompt from the empty prefix (the engine's batched prefill)."""
