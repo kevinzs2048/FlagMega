@@ -46,8 +46,9 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot_q4k_i8(const kq_mat
     using fmt = kq_format<kq_encoding::q4_k>;
     const int64_t block0 = index * fmt::unit_tiles;
     const unsigned char *header = unit + fmt::header;
+    const HVX_Vector dm_hf = kq_vload<Aligned>(header);
 #if !(defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
-    const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(header));
+    const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(dm_hf);
 #endif
     const HVX_Vector a = kq_vload<Aligned>(header + 128), b = kq_vload<Aligned>(header + 256),
                      c = kq_vload<Aligned>(header + 384);
@@ -100,7 +101,7 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot_q4k_i8(const kq_mat
         }
     }
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(header));
+    const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(dm_hf);
     const HVX_Vector u_pos = Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(dm), Q6_Vsf_equals_Vqf32(pos_qf));
     const HVX_Vector u_neg = Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(dm), Q6_Vsf_equals_Vqf32(neg_qf));
     acc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vsub_Vqf32Vqf32(u_pos, u_neg), acc));
@@ -147,8 +148,9 @@ __attribute__((always_inline)) inline void kq_unit_dot_q4k_i8_4x(
     using fmt = kq_format<kq_encoding::q4_k>;
     const int64_t block0 = index * fmt::unit_tiles;
     const unsigned char *header = unit + fmt::header;
+    const HVX_Vector dm_hf = kq_vload<Aligned>(header);
 #if !(defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
-    const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(header));
+    const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(dm_hf);
 #endif
     const HVX_Vector a = kq_vload<Aligned>(header + 128), b = kq_vload<Aligned>(header + 256),
                      c = kq_vload<Aligned>(header + 384);
@@ -245,7 +247,7 @@ __attribute__((always_inline)) inline void kq_unit_dot_q4k_i8_4x(
         }
     }
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(header));
+    const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(dm_hf);
     const HVX_Vector d_v = Q6_V_lo_W(dm), dm_v = Q6_V_hi_W(dm);
     acc0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(d_v, Q6_Vsf_equals_Vqf32(p0_qf)), Q6_Vqf32_vmpy_VsfVsf(dm_v, Q6_Vsf_equals_Vqf32(n0_qf))), acc0));
     acc1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vsub_Vqf32Vqf32(Q6_Vqf32_vmpy_VsfVsf(d_v, Q6_Vsf_equals_Vqf32(p1_qf)), Q6_Vqf32_vmpy_VsfVsf(dm_v, Q6_Vsf_equals_Vqf32(n1_qf))), acc1));

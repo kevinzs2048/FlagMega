@@ -8,7 +8,7 @@ import math
 from pathlib import Path
 
 from flagmega.errors import ImporterError
-from flagmega.importer.checkpoint import checkpoint_from_path
+from flagmega.importer.checkpoint import GGUFCheckpoint, checkpoint_from_path
 from flagmega.importer.numerics.dense_decode import DenseDecodeNumerics, dense_decode_numerics
 from flagmega.importer.qwen3_5 import Qwen35Layer0Importer, Qwen35LayerConfig, _positive_int
 from flagmega.importer.source import attach_import_source_locations
@@ -187,7 +187,7 @@ class Qwen35DenseImporter:
 
     def __init__(self, checkpoint, *, revision=None, layers=None, block_size=256, num_blocks=16,
                  numerics=None, part=None, execution_phase="decode", num_tokens=1, last_logits=False,
-                 shape_bucket_segments_count=2, shape_bucket_segment=None,
+                 host_embedding=False, shape_bucket_segments_count=2, shape_bucket_segment=None,
                  _mtp=False, _mtp_hidden_lanes=1, _expose_hidden=False):
         if part not in (None, 'prefix', 'middle', 'suffix'):
             raise ImporterError("Dense Qwen3.5 part must be None, 'prefix', 'middle' or 'suffix'.")
@@ -206,6 +206,7 @@ class Qwen35DenseImporter:
         if last_logits and (execution_phase != 'prefill' or part not in (None, 'suffix')):
             raise ImporterError('Dense Qwen3.5 last_logits applies to a prefill module that ends in logits.')
         self.last_logits = bool(last_logits)
+        self.host_embedding = bool(host_embedding)
         if (isinstance(shape_bucket_segments_count, bool)
                 or not isinstance(shape_bucket_segments_count, int)
                 or shape_bucket_segments_count < 1):
@@ -441,6 +442,9 @@ class Qwen35DenseImporter:
                 if importer.part in ('middle', 'suffix'):
                     ids = hidden = self.input('hidden', tensor_type(numerics.hidden, (tokens, c.hidden_size)),
                                               id='hidden')
+                elif importer.host_embedding:
+                    ids = hidden = self.input('input_embeds', tensor_type(numerics.hidden, (tokens, c.hidden_size)),
+                                              id='input_embeds')
                 else:
                     ids = self.input('input_ids', tensor_type('int32', (tokens, )), id='input_ids')
                 entry_gdn = gdn = self.input('gated_delta_net_state', importer.gdn_config.ref_type, id='gdn_state')
@@ -448,7 +452,7 @@ class Qwen35DenseImporter:
                                                  id='paged_state')
                 last_row = self.input('last_row', tensor_type('int32', (1, )), id='last_row') \
                     if importer.last_logits and isinstance(tokens, int) and tokens > 1 else None
-                if importer.part in (None, 'prefix'):
+                if importer.part in (None, 'prefix') and not importer.host_embedding:
                     embedding = self.weight_at(emb_key, emb_info.shape)
                     attrs = {} if emb_info.quant_type is None else {'weight_encoding': emb_info.quant_type}
                     if emb_info.quant_type is not None and numerics.hidden != 'bfloat16':
@@ -566,6 +570,15 @@ class Qwen35DenseImporter:
             metadata['numerics_profile'] = self.numerics.name
         if self.part is not None:
             metadata['model_part'] = self.part
+        if self.host_embedding and self.part in (None, 'prefix') and isinstance(self.checkpoint, GGUFCheckpoint):
+            span = self.checkpoint.tensor_byte_range(self.model_prefix + 'embed_tokens.weight')
+            metadata['host_embedding'] = {
+                'gguf_path': str(self.checkpoint.path),
+                'quant_type': span.quant_type or 'F32',
+                'data_offset': int(span.offset),
+                'vocab_size': c.vocab_size,
+                'hidden_size': c.hidden_size,
+            }
         if self.mtp:
             metadata.update(scope='mtp-draft', mode='mtp-1', execution_phase='mtp',
                             numerical_contract='nncase', hidden_output='post-shared-head-norm',

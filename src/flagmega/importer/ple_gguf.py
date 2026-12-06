@@ -79,11 +79,40 @@ def dequantize_q8_0_bytes(raw: bytes, num_rows: int, row_dim: int) -> np.ndarray
     return (qs * d).reshape(num_rows, row_dim)
 
 
+def dequantize_q4_k_bytes(raw: bytes, num_rows: int, row_dim: int) -> np.ndarray:
+    """Vectorized bit-exact Q4_K dequantization matching ggml dequantize_row_q4_K."""
+    if row_dim % 256 != 0:
+        raise ValueError(f"Q4_K row_dim must be a multiple of 256, got {row_dim}.")
+    nb = row_dim // 256
+    n = num_rows * nb
+    blocks = np.frombuffer(raw, dtype=np.uint8).reshape(n, 144)
+    d = blocks[:, 0:2].copy().view(np.float16).astype(np.float32)       # (n, 1)
+    dmin = blocks[:, 2:4].copy().view(np.float16).astype(np.float32)    # (n, 1)
+    sc = blocks[:, 4:16]                                                # (n, 12)
+    qs = blocks[:, 16:144]                                              # (n, 128)
+    scales = np.empty((n, 8), dtype=np.uint8)
+    mins = np.empty((n, 8), dtype=np.uint8)
+    scales[:, 0:4] = sc[:, 0:4] & np.uint8(63)
+    mins[:, 0:4] = sc[:, 4:8] & np.uint8(63)
+    scales[:, 4:8] = (sc[:, 8:12] & np.uint8(0x0F)) | ((sc[:, 0:4] >> np.uint8(6)) << np.uint8(4))
+    mins[:, 4:8] = (sc[:, 8:12] >> np.uint8(4)) | ((sc[:, 4:8] >> np.uint8(6)) << np.uint8(4))
+    d1 = d * scales.astype(np.float32)        # (n, 8)
+    m1 = dmin * mins.astype(np.float32)       # (n, 8)
+    out = np.empty((n, 8, 32), dtype=np.float32)
+    for j in range(4):
+        q = qs[:, j * 32:(j + 1) * 32]
+        out[:, 2 * j, :] = d1[:, 2 * j:2 * j + 1] * (q & np.uint8(0x0F)).astype(np.float32) - m1[:, 2 * j:2 * j + 1]
+        out[:, 2 * j + 1, :] = d1[:, 2 * j + 1:2 * j + 2] * (q >> np.uint8(4)).astype(np.float32) - m1[:, 2 * j + 1:2 * j + 2]
+    return out.reshape(num_rows, row_dim)
+
+
 def _row_bytes(quant_type: str, row_dim: int) -> int:
     if quant_type == "Q5_0":
         return (row_dim // 32) * 22
     if quant_type == "Q8_0":
         return (row_dim // 32) * 34
+    if quant_type == "Q4_K":
+        return (row_dim // 256) * 144
     if quant_type in ("F16", "BF16"):
         return row_dim * 2
     if quant_type == "F32":
@@ -96,6 +125,8 @@ def _dequantize_rows(raw: bytes, num_rows: int, row_dim: int, quant_type: str) -
         return dequantize_q5_0_bytes(raw, num_rows, row_dim)
     if quant_type == "Q8_0":
         return dequantize_q8_0_bytes(raw, num_rows, row_dim)
+    if quant_type == "Q4_K":
+        return dequantize_q4_k_bytes(raw, num_rows, row_dim)
     if quant_type == "F16":
         return np.frombuffer(raw, dtype=np.float16).astype(np.float32).reshape(num_rows, row_dim)
     if quant_type == "BF16":

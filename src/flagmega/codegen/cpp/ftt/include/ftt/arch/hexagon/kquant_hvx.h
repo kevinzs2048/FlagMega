@@ -527,8 +527,9 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot(const kq_matvec_job
 #endif
     } else {
         const unsigned char *header = unit + fmt::header;
+        const HVX_Vector dm_hf = kq_vload<Aligned>(header);
 #if !(defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
-        const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(header));  // lo: d[c], hi: dmin[c]
+        const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(dm_hf);  // lo: d[c], hi: dmin[c]
 #endif
         const HVX_Vector a = kq_vload<Aligned>(header + 128), b = kq_vload<Aligned>(header + 256),
                          c = kq_vload<Aligned>(header + 384);
@@ -584,7 +585,7 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot(const kq_matvec_job
             }
         }
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-        const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(header));  // lo: d[c], hi: dmin[c]
+        const HVX_VectorPair dm = Q6_Wsf_vcvt_Vhf(dm_hf);  // lo: d[c], hi: dmin[c]
         const HVX_Vector unit_qf = Q6_Vqf32_vsub_Vqf32Vqf32(
             Q6_Vqf32_vmpy_VsfVsf(Q6_V_lo_W(dm), Q6_Vsf_equals_Vqf32(pos_qf)),
             Q6_Vqf32_vmpy_VsfVsf(Q6_V_hi_W(dm), Q6_Vsf_equals_Vqf32(neg_qf)));
