@@ -6480,6 +6480,12 @@ def _encode_qkv_rope_with_cache(
         "layer_id": layer_expression,
         "advance_sequence": _scalar_expression(advance),
         "block_size": cache_shape[3],
+        "num_layers": cache_shape[1],
+        "num_kv_heads": cache_shape[4],
+        "k_cache_head": k_context["apply_domain"]["global_by_kind"]["head"],
+        "v_cache_head": v_context["global_by_kind"]["head"],
+        "v_cache_dim": v_context["global_by_kind"]["dim"],
+        "v_head_dim": cache_head_dim,
         "num_tokens": k_context["apply_domain"]["global_extents"]["seq"],
     }
 

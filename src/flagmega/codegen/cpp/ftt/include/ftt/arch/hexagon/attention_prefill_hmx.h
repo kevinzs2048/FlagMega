@@ -390,10 +390,19 @@ inline udma_descriptor *attn_stage_rows(udma_ring &r, const void *src, void *dst
 #endif
     x->src = src;
     x->dst = dst;
-    x->row_size = row_bytes;
-    x->nrows = 32;
-    x->src_stride = src_stride;
-    x->dst_stride = row_bytes;
+    if (src_stride == row_bytes && 32u * row_bytes <= 0xffffu) {
+        // Contiguous 1D linear UDMA burst (8 KB / 16 KB) under Head-Major paged KV layout!
+        const unsigned total_bytes = 32u * row_bytes;
+        x->row_size = total_bytes;
+        x->nrows = 1;
+        x->src_stride = total_bytes;
+        x->dst_stride = total_bytes;
+    } else {
+        x->row_size = row_bytes;
+        x->nrows = 32;
+        x->src_stride = src_stride;
+        x->dst_stride = row_bytes;
+    }
     __asm__ __volatile__(" release(%0):at" : : "r"(x));
     __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(r.tail), "r"(x));
     r.tail = x;

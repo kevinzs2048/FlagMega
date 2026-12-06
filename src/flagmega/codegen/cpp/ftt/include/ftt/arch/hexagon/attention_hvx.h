@@ -34,21 +34,37 @@ struct attention_geometry {
                                int64_t token) {
         int64_t physical = block_table[token / BlockSize];
         physical = physical < 0 ? 0 : (physical > Blocks - 1 ? Blocks - 1 : physical);
+#if !defined(FTT_HEXAGON_KV_TOKEN_MAJOR)
+        return cache + ((((physical * Layers + layer) * 2) * KvHeads + kv_head) * BlockSize + token % BlockSize)
+                           * HeadDim;
+#else
         return cache + ((((physical * Layers + layer) * 2) * BlockSize + token % BlockSize) * KvHeads + kv_head)
                            * HeadDim;
+#endif
     }
 
     // L2 prefetch of the key (value: + value_offset) rows of tokens [token, token + count) within token's block:
-    // one 2-D box of HeadDim FP16 per row at the cache's row stride. The rows are latency-bound DDR reads
-    // otherwise (one row per token, a kilobyte apart).
+    // 1D contiguous burst under page-internal Head-Major layout, or 2D box under legacy Token-Major layout.
     static void prefetch(const _Float16 *cache, const int *block_table, int64_t layer, int64_t kv_head, int64_t token,
                          int64_t count, int64_t offset) {
         const int64_t in_block = BlockSize - token % BlockSize;
         const int64_t rows = count < in_block ? count : in_block;
         if (rows <= 0) return;
+#if !defined(FTT_HEXAGON_KV_TOKEN_MAJOR)
+        const uint64_t width = uint64_t(HeadDim) * 2;
+        const uint64_t total_bytes = width * uint64_t(rows);
+        if (total_bytes <= 0xffff) {
+            Q6_l2fetch_AP(const_cast<_Float16 *>(key(cache, block_table, layer, kv_head, token) + offset),
+                          (total_bytes << 32) | (total_bytes << 16) | 1u);
+        } else {
+            Q6_l2fetch_AP(const_cast<_Float16 *>(key(cache, block_table, layer, kv_head, token) + offset),
+                          (width << 32) | (width << 16) | uint64_t(rows));
+        }
+#else
         const uint64_t stride = uint64_t(KvHeads) * HeadDim * 2, width = uint64_t(HeadDim) * 2;
         Q6_l2fetch_AP(const_cast<_Float16 *>(key(cache, block_table, layer, kv_head, token) + offset),
                       (stride << 32) | (width << 16) | uint64_t(rows));
+#endif
     }
 };
 

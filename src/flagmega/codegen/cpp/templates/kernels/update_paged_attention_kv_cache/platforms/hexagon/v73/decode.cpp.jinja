@@ -51,11 +51,19 @@ static FTT_DEVICE void {{ call.symbol }}__write({{ entry.device_signature(call) 
                     const ftt::dim_t logical_block = token_pos / {{ call.block_size }}LL;
                     const ftt::dim_t block_offset = token_pos % {{ call.block_size }}LL;
                     const ftt::dim_t physical_block = static_cast<ftt::dim_t>(cache_block_table[logical_block]);
+#if !defined(FTT_HEXAGON_KV_TOKEN_MAJOR)
+                    const ftt::dim_t dst_off =
+                        (((((physical_block * {{ call.num_layers }}LL + layer_id)
+                             * 2LL + cache_index) * ftt_kv_heads + hd)
+                           * {{ call.block_size }}LL + block_offset)
+                          * ftt_dim);
+#else
                     const ftt::dim_t dst_off =
                         (((((physical_block * {{ call.num_layers }}LL + layer_id)
                              * 2LL + cache_index) * {{ call.block_size }}LL
                             + block_offset) * ftt_kv_heads + hd)
                           * ftt_dim);
+#endif
                     ftt::hexagon::hvx_store_f16(src_base + row * ftt_dim, cache_kv + dst_off, ftt_dim);
 {% if call.shared_kv %}
                     ftt::hexagon::hvx_store_f16(
@@ -90,11 +98,19 @@ static FTT_DEVICE void {{ call.symbol }}__write({{ entry.device_signature(call) 
             const ftt::dim_t cache_physical_block = static_cast<ftt::dim_t>(cache_block_table[cache_logical_block]);
             const ftt::dim_t cache_head = {{ call.logical_head | cppexpr }};
             const ftt::dim_t cache_dimension = {{ call.logical_dimension | cppexpr }};
+#if !defined(FTT_HEXAGON_KV_TOKEN_MAJOR)
+            const ftt::dim_t cache_destination =
+                (((((cache_physical_block * {{ call.num_layers }}LL + ({{ call.layer_id | cppexpr }}))
+                     * 2LL + ({{ call.cache_index | cppexpr }})) * {{ call.num_kv_heads }}LL
+                    + cache_head) * {{ call.block_size }}LL + cache_block_offset)
+                  * {{ call.head_dim }}LL + cache_dimension);
+#else
             const ftt::dim_t cache_destination =
                 (((((cache_physical_block * {{ call.num_layers }}LL + ({{ call.layer_id | cppexpr }}))
                      * 2LL + ({{ call.cache_index | cppexpr }})) * {{ call.block_size }}LL
                     + cache_block_offset) * {{ call.num_kv_heads }}LL + cache_head)
                   * {{ call.head_dim }}LL + cache_dimension);
+#endif
             const float cache_value = ftt::to_float(cache_slots[{{ call.slots_offset | cppexpr }}]);
             cache_kv[cache_destination] = ftt::store_as(cache_kv, cache_value);
 {% if call.shared_kv %}

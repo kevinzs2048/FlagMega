@@ -245,11 +245,19 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 physical_block = ftt::min(
                     ftt::max(physical_block, (ftt::dim_t)0),
                     (ftt::dim_t)({{ call.num_blocks }}LL - 1));
+#if !defined(FTT_HEXAGON_KV_TOKEN_MAJOR)
+                const ftt::dim_t key_base =
+                    ((((physical_block * {{ call.num_layers }}LL
+                        + attention_layer_id) * 2LL) * {{ call.num_kv_heads }}LL
+                      + kv_head) * {{ call.block_size }}LL + block_offset)
+                    * {{ call.head_dim }}LL;
+#else
                 const ftt::dim_t key_base =
                     ((((physical_block * {{ call.num_layers }}LL
                         + attention_layer_id) * 2LL) * {{ call.block_size }}LL
                       + block_offset) * {{ call.num_kv_heads }}LL + kv_head)
                     * {{ call.head_dim }}LL;
+#endif
                 float score = 0.0f;
                 for (ftt::dim_t dimension = attention_dim_lane;
                      dimension < {{ call.head_dim }}LL;
@@ -337,6 +345,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     physical_block = ftt::min(
                         ftt::max(physical_block, (ftt::dim_t)0),
                         (ftt::dim_t)({{ call.num_blocks }}LL - 1));
+#if !defined(FTT_HEXAGON_KV_TOKEN_MAJOR)
+                    const ftt::dim_t value_base =
+                        ((((physical_block * {{ call.num_layers }}LL
+                            + attention_layer_id) * 2LL)
+                          * {{ call.num_kv_heads }}LL + kv_head)
+                         * {{ call.block_size }}LL + block_offset)
+                        * {{ call.head_dim }}LL
+                        + {{ call.block_size }}LL * {{ call.num_kv_heads }}LL
+                            * {{ call.head_dim }}LL;
+#else
                     const ftt::dim_t value_base =
                         ((((physical_block * {{ call.num_layers }}LL
                             + attention_layer_id) * 2LL)
@@ -345,6 +363,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                         * {{ call.head_dim }}LL
                         + {{ call.block_size }}LL * {{ call.num_kv_heads }}LL
                             * {{ call.head_dim }}LL;
+#endif
                     weighted += ftt_attention_probability[token_lane]
                                 * ftt::to_float(
                                     ftt_kv_cache[value_base + dimension]);
