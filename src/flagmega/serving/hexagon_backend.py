@@ -624,55 +624,26 @@ class HexagonPipelineBackend:
             raise ValueError("Token ID is outside the artifact vocabulary")
         if len(tokens) > self.capacity:
             raise ValueError("Context capacity exhausted; reset the conversation")
-        done = 0
-        # The largest chunks that fit; the last prompt token runs on the decode
-        # parts (its logits are sampled) unless the chunks end in logits.
-        keep = 0 if self.prefill_logits else 1
+        # The plan is FlagMega's runtime policy (runtime/native, fmr_plan_prefill: the one implementation, which the
+        # ggml-flagos provider runs too): with padded chunks that end in logits, of the exact plan (the largest chunks
+        # that fit, the rest on the decode parts) and whole chunks of one size then the rest in the smallest chunk
+        # that holds it (its rows after the prompt padded) or one decode step, the plan of the least measured cost
+        # (prefill_cost, decode_cost), then the fewest calls, the fewest rows, the largest chunks. Otherwise the
+        # exact plan, the last token on the decode parts unless the chunks end in logits.
+        from flagmega.runtime.native_rt import plan_prefill
         sizes = list(self.prefill_sets)
-        if self.prefill_padding and self.prefill_logits:
-            # Whole chunks of one size, then the rest (2 or more tokens) in one chunk of the
-            # smallest size that holds it, its rows after the prompt padded. Every chunk streams
-            # all the weights: the plan of the least measured cost (prefill_cost) is taken, else
-            # the one of the fewest chunks, then the fewest rows.
-            cost = getattr(self, "prefill_cost", None) or {}
-            measured = len(cost) == len(sizes)
-            decode = getattr(self, "decode_cost", 0.0)
-            # The exact plan (largest chunks that fit, a last token on the decode parts) competes.
-            exact, left = [], len(tokens)
-            for size in sizes:
-                while left >= size:
-                    exact.append(size)
-                    left -= size
-            best = ((sum(cost[size] for size in exact) + left * decode if measured else 0.0,
-                     len(exact) + left, len(tokens), 1), None, 0, 0)
-            for top in sizes:
-                whole = len(tokens) // top
-                rest = len(tokens) - whole * top
-                fits = [size for size in sizes if rest <= size <= 0x3ff]  # valid rows: a 10-bit field
-                if rest > 1 and (not fits or whole * top + min(fits) > self.capacity):
-                    continue  # a rest no padded chunk may take: the exact plan
-                tail = min(fits) if rest > 1 else 0  # one last token runs on the decode parts
-                last = rest == 1  # a decode step
-                estimate = (whole * cost[top] + (cost[tail] if tail else 0.0) + (decode if last else 0.0)) if measured else 0.0
-                key = (estimate, whole + bool(tail) + last, whole * top + tail + last, -top)
-                if key < best[0]:
-                    best = (key, top, whole, tail)
-            if best[1] is not None:
-                _, top, whole, tail = best
-                for _ in range(whole):
-                    self._prefill_chunk(tokens[done:done + top], head=done + top >= len(tokens))
-                    done += top
-                    self.prefill_chunks += 1
-                if tail:
-                    self._prefill_chunk(tokens[done:], head=True, size=tail)
-                    done = len(tokens)
-                    self.prefill_chunks += 1
-                keep = len(tokens) - done  # (a last token is appended below)
-        for chunk in sizes:
-            while len(tokens) - keep - done >= chunk:
-                self._prefill_chunk(tokens[done:done + chunk], head=done + chunk >= len(tokens))
-                done += chunk
-                self.prefill_chunks += 1
+        cost = getattr(self, "prefill_cost", None) or {}
+        plan = plan_prefill(len(tokens), self.capacity, [(size, cost.get(size, 0.0)) for size in sizes],
+                            getattr(self, "decode_cost", 0.0), measured=len(cost) == len(sizes),
+                            padding=bool(self.prefill_padding), logits=bool(self.prefill_logits))
+        done = 0
+        for size, valid in plan:
+            if size is None:
+                break  # decode steps (appended below) end a plan
+            self._prefill_chunk(tokens[done:done + valid], head=done + valid >= len(tokens),
+                                size=size if valid < size else None)
+            done += valid
+            self.prefill_chunks += 1
         self.length, self.history = done, tokens[:done]
         self._has_logits = bool(done) and self.prefill_logits
         for token in tokens[done:]:
