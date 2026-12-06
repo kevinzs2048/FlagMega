@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import ast
+import re
 import os
 import hashlib
 from pathlib import Path
@@ -452,6 +453,180 @@ def _pair_hexagon_combine_handoff(descriptor) -> None:
     descriptor["render_calls"] = calls
 
 
+def _pair_hexagon_hc_fusions(descriptor) -> None:
+    """Hexagon: pair Hyper-Connections (HC=4) broadcast/sigmoid/mul/reduce/add chains
+    into single-pass HVX kernels via runtime pointer boards (hc_fusion.h):
+      1. broadcast_to(tile) + elementwise/mul
+      2. sigmoid(up) + mul(norm, gate) + reduce_sum + scale
+      3. broadcast_to(inj) + broadcast_to(blk) + mul + add (+ optional RMS row_stats)
+    Only defers dead block_local_data intermediates; kernels verify pointers at runtime."""
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    def expr_refs(call):
+        refs = []
+        for k in ("source", "lhs", "rhs", "input", "query", "key", "value", "x", "shared", "hidden"):
+            v = call.get(k)
+            if isinstance(v, str) and v:
+                refs.append(v)
+        return refs
+
+    def is_dead_after(fn_list, after_pos, buf_expr):
+        if not isinstance(buf_expr, str) or "block_local_data" not in buf_expr:
+            return False
+        for _, c in fn_list[after_pos + 1:]:
+            if buf_expr in expr_refs(c):
+                return False
+            if c.get("result") == buf_expr or c.get("output") == buf_expr:
+                return True
+        return True
+
+    by_fn: dict[str, list[tuple[int, dict]]] = {}
+    for idx, c in enumerate(calls):
+        fn = owner(c)
+        if fn is not None and c.get("ordinal") is not None:
+            by_fn.setdefault(fn, []).append((idx, c))
+
+    claimed: set[int] = set()
+    for fn, fn_list in by_fn.items():
+        fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
+        n = len(fn_list)
+
+        # Pattern 3: pack0(broadcast) ... pack1(broadcast) -> mul -> add
+        for pos in range(n - 2):
+            i1, c1 = fn_list[pos]
+            i2, c2 = fn_list[pos + 1]
+            i3, c3 = fn_list[pos + 2]
+            if i1 in claimed or i2 in claimed or i3 in claimed:
+                continue
+            if (int(c2["ordinal"]) != int(c1["ordinal"]) + 1 or int(c3["ordinal"]) != int(c2["ordinal"]) + 1):
+                continue
+            if (c1.get("family") != "broadcast_to" or c1.get("variant") != "local" or c1.get("source") is None):
+                continue
+            cap = c1.get("capacity")
+            if not isinstance(cap, int) or cap < 4096 or cap % 32 != 0:
+                continue
+            if (c2.get("family") != "elementwise" or c2.get("variant") != "mul" or c2.get("fusion_lines")
+                    or c2.get("local_capacity") != cap):
+                continue
+            if (c3.get("family") != "elementwise" or c3.get("variant") != "add" or c3.get("fusion_lines")
+                    or c3.get("local_capacity") != cap or c3.get("epilogue_mm_side") is not None):
+                continue
+            b1_res = c1.get("result")
+            if c2.get("lhs") == b1_res:
+                other_op = c2.get("rhs")
+            elif c2.get("rhs") == b1_res:
+                other_op = c2.get("lhs")
+            else:
+                continue
+            c2_res = c2.get("result")
+            if c2_res not in (c3.get("lhs"), c3.get("rhs")) or c3.get("result") == c2_res:
+                continue
+            if c3.get("result") == c1.get("source"):
+                # Allow res == blk only when delta (c2_res) is a disjoint block_local_data scratch buffer.
+                streams_op = c3.get("lhs") if c3.get("rhs") == c2_res else c3.get("rhs")
+                if streams_op == c2_res or (isinstance(streams_op, str) and "block_local_data" in streams_op):
+                    continue
+                def _bld_off(expr: object) -> int | None:
+                    if not isinstance(expr, str) or "block_local_data" not in expr:
+                        return None
+                    m_off = re.search(r"\+\s*(\d+)", expr)
+                    return int(m_off.group(1)) if m_off else 0
+                o2, o3 = _bld_off(c2_res), _bld_off(c3.get("result"))
+                if o2 is None or o3 is None or abs(o2 - o3) < cap:
+                    continue
+            if not is_dead_after(fn_list, pos + 1, b1_res) or not is_dead_after(fn_list, pos + 2, c2_res):
+                continue
+            # Find matching pack0 earlier in the same function
+            p0_pos = None
+            for back in range(pos - 1, -1, -1):
+                ib, cb = fn_list[back]
+                if cb.get("result") == other_op:
+                    if (ib not in claimed and cb.get("family") == "broadcast_to" and cb.get("variant") == "local"
+                            and cb.get("source") is not None and cb.get("capacity") == cap):
+                        p0_pos = back
+                    break
+                if other_op in expr_refs(cb):
+                    break
+            if p0_pos is None or not is_dead_after(fn_list, pos + 1, other_op):
+                continue
+            i0, c0 = fn_list[p0_pos]
+            c0["hc_defer_inj_m1"] = True
+            c1["hc_defer_inj_m2"] = True
+            c2["hc_defer_inj_mul"] = True
+            c3["hc_consume_inj_add"] = True
+            claimed.update((i0, i1, i2, i3))
+
+        # Pattern 2: sigmoid(up) -> mul(norm, gate) -> reduce_sum -> scale
+        for pos in range(n - 3):
+            i0, c0 = fn_list[pos]
+            i1, c1 = fn_list[pos + 1]
+            i2, c2 = fn_list[pos + 2]
+            i3, c3 = fn_list[pos + 3]
+            if i0 in claimed or i1 in claimed or i2 in claimed or i3 in claimed:
+                continue
+            if (int(c1["ordinal"]) != int(c0["ordinal"]) + 1
+                    or int(c2["ordinal"]) != int(c1["ordinal"]) + 1
+                    or int(c3["ordinal"]) != int(c2["ordinal"]) + 1):
+                continue
+            cap = c0.get("local_capacity")
+            if (c0.get("family") != "elementwise" or c0.get("variant") != "sigmoid" or c0.get("fusion_lines")
+                    or not isinstance(cap, int) or cap < 4096 or cap % 32 != 0):
+                continue
+            if (c1.get("family") != "elementwise" or c1.get("variant") != "mul" or c1.get("fusion_lines")
+                    or c1.get("local_capacity") != cap):
+                continue
+            if (c2.get("family") != "reduce_sum" or c2.get("variant") != "local" or c2.get("identity")
+                    or not isinstance(c2.get("rows"), int) or not isinstance(c2.get("capacity"), int)
+                    or c2["capacity"] < 2 or c2["rows"] * c2["capacity"] != cap):
+                continue
+            if (c3.get("family") != "elementwise" or c3.get("variant") != "scale" or c3.get("fusion_lines")
+                    or c3.get("local_capacity") != c2["rows"]):
+                continue
+            if (c0.get("result") not in (c1.get("lhs"), c1.get("rhs"))
+                    or c1.get("result") != c2.get("source")
+                    or c2.get("result") != c3.get("lhs")):
+                continue
+            if (not is_dead_after(fn_list, pos + 1, c0.get("result"))
+                    or not is_dead_after(fn_list, pos + 2, c1.get("result"))
+                    or not is_dead_after(fn_list, pos + 3, c2.get("result"))):
+                continue
+            c0["hc_defer_mix_sig"] = True
+            c1["hc_defer_mix_mul"] = True
+            c2["hc_defer_mix_red"] = True
+            c3["hc_consume_mix_scale"] = True
+            claimed.update((i0, i1, i2, i3))
+
+        # Pattern 1: broadcast_to(tile) -> elementwise/mul
+        for pos in range(n - 1):
+            i0, c0 = fn_list[pos]
+            i1, c1 = fn_list[pos + 1]
+            if i0 in claimed or i1 in claimed:
+                continue
+            if int(c1["ordinal"]) != int(c0["ordinal"]) + 1:
+                continue
+            cap = c0.get("capacity")
+            if (c0.get("family") != "broadcast_to" or c0.get("variant") != "local" or c0.get("source") is None
+                    or not isinstance(cap, int) or cap < 4096 or cap % 32 != 0):
+                continue
+            if (c1.get("family") != "elementwise" or c1.get("variant") != "mul" or c1.get("fusion_lines")
+                    or c1.get("local_capacity") != cap):
+                continue
+            b_res = c0.get("result")
+            if b_res not in (c1.get("lhs"), c1.get("rhs")) or not is_dead_after(fn_list, pos + 1, b_res):
+                continue
+            c0["hc_defer_to_mul"] = True
+            c1["hc_consume_tile_mul"] = True
+            claimed.update((i0, i1))
+
+    descriptor["render_calls"] = calls
+
+
 def _pair_hexagon_matmul_residual(descriptor) -> None:
     """Hexagon: a multi-row HMX block_fp8/simt projection (o_proj, mlp_down,
     gdn_out_proj) immediately followed by an FP32 elementwise/add (residual)
@@ -570,6 +745,7 @@ def _describe_cpp_entry(module, descriptor):
         _pair_hexagon_gate_handoff(descriptor)
         _pair_hexagon_combine_handoff(descriptor)
         _pair_hexagon_matmul_residual(descriptor)
+        _pair_hexagon_hc_fusions(descriptor)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)

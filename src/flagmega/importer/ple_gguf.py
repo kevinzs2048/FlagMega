@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import mmap
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -161,8 +162,31 @@ class PleGgufHostTable:
         if self.n_heads * self.row_dim != self.embed_dim:
             raise ImporterError("PLE embed_dim does not match n_heads * row_dim.")
         self._fh = self.path.open("rb")
+        self._mm: mmap.mmap | None = None
+        self._table: np.ndarray | None = None
+        try:
+            self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+            total_bytes = self.num_rows * self.row_nbytes
+            if self.data_offset + total_bytes <= len(self._mm):
+                self._table = np.frombuffer(
+                    self._mm,
+                    dtype=np.uint8,
+                    count=total_bytes,
+                    offset=self.data_offset,
+                ).reshape(self.num_rows, self.row_nbytes)
+        except (OSError, ValueError):
+            if self._mm is not None:
+                self._mm.close()
+                self._mm = None
+            self._table = None
 
     def _read_rows_raw(self, row_ids: Sequence[int]) -> bytes:
+        if self._table is not None:
+            idx = np.asarray(row_ids, dtype=np.int64)
+            if idx.size > 0 and (int(idx.min()) < 0 or int(idx.max()) >= self.num_rows):
+                bad = int(idx[(idx < 0) | (idx >= self.num_rows)][0])
+                raise ImporterError(f"PLE row index {bad} out of range [0, {self.num_rows}).")
+            return self._table[idx].tobytes()
         buf = bytearray(len(row_ids) * self.row_nbytes)
         mv = memoryview(buf)
         fh = self._fh
@@ -226,6 +250,10 @@ class PleGgufHostTable:
         return self.gather_tokens((int(token),), history, pad_to=1)
 
     def close(self) -> None:
+        self._table = None
+        if getattr(self, "_mm", None) is not None:
+            self._mm.close()
+            self._mm = None
         if getattr(self, "_fh", None) is not None:
             self._fh.close()
             self._fh = None
@@ -251,6 +279,23 @@ class TokenEmbedGgufHostTable:
         self.hidden_size = int(metadata["hidden_size"])
         self.row_nbytes = _row_bytes(self.quant_type, self.hidden_size)
         self._fh = self.path.open("rb")
+        self._mm: mmap.mmap | None = None
+        self._table: np.ndarray | None = None
+        try:
+            self._mm = mmap.mmap(self._fh.fileno(), 0, access=mmap.ACCESS_READ)
+            total_bytes = self.vocab_size * self.row_nbytes
+            if self.data_offset + total_bytes <= len(self._mm):
+                self._table = np.frombuffer(
+                    self._mm,
+                    dtype=np.uint8,
+                    count=total_bytes,
+                    offset=self.data_offset,
+                ).reshape(self.vocab_size, self.row_nbytes)
+        except (OSError, ValueError):
+            if self._mm is not None:
+                self._mm.close()
+                self._mm = None
+            self._table = None
 
     def gather_tokens(self, tokens: Sequence[int], *, pad_to: int | None = None):
         """Gather `[T_out, hidden_size]` FP32 embeddings for a decode token or prefill chunk."""
@@ -262,21 +307,29 @@ class TokenEmbedGgufHostTable:
         total = n_tokens if pad_to is None else int(pad_to)
         if total < n_tokens:
             raise ValueError(f"Token embedding pad_to={total} is smaller than {n_tokens} tokens.")
-        buf = bytearray(n_tokens * self.row_nbytes)
-        mv = memoryview(buf)
-        fh = self._fh
-        base = self.data_offset
-        stride = self.row_nbytes
-        for i, tok in enumerate(tokens):
-            row = int(tok)
-            if not 0 <= row < self.vocab_size:
-                raise ImporterError(f"Token ID {row} out of range [0, {self.vocab_size}).")
-            fh.seek(base + row * stride)
-            chunk = fh.read(stride)
-            if len(chunk) != stride:
-                raise ImporterError(f"Short read from token embedding {self.path} at row {row}.")
-            mv[i * stride:(i + 1) * stride] = chunk
-        arr = _dequantize_rows(bytes(buf), n_tokens, self.hidden_size, self.quant_type)
+        if self._table is not None:
+            idx = np.asarray(tokens, dtype=np.int64)
+            if int(idx.min()) < 0 or int(idx.max()) >= self.vocab_size:
+                bad = int(idx[(idx < 0) | (idx >= self.vocab_size)][0])
+                raise ImporterError(f"Token ID {bad} out of range [0, {self.vocab_size}).")
+            raw = self._table[idx].tobytes()
+        else:
+            buf = bytearray(n_tokens * self.row_nbytes)
+            mv = memoryview(buf)
+            fh = self._fh
+            base = self.data_offset
+            stride = self.row_nbytes
+            for i, tok in enumerate(tokens):
+                row = int(tok)
+                if not 0 <= row < self.vocab_size:
+                    raise ImporterError(f"Token ID {row} out of range [0, {self.vocab_size}).")
+                fh.seek(base + row * stride)
+                chunk = fh.read(stride)
+                if len(chunk) != stride:
+                    raise ImporterError(f"Short read from token embedding {self.path} at row {row}.")
+                mv[i * stride:(i + 1) * stride] = chunk
+            raw = bytes(buf)
+        arr = _dequantize_rows(raw, n_tokens, self.hidden_size, self.quant_type)
         if total > n_tokens:
             padded = np.empty((total, self.hidden_size), dtype=np.float32)
             padded[:n_tokens] = arr
@@ -288,6 +341,10 @@ class TokenEmbedGgufHostTable:
         return self.gather_tokens((int(token),), pad_to=1)
 
     def close(self) -> None:
+        self._table = None
+        if getattr(self, "_mm", None) is not None:
+            self._mm.close()
+            self._mm = None
         if getattr(self, "_fh", None) is not None:
             self._fh.close()
             self._fh = None

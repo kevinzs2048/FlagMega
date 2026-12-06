@@ -1,6 +1,7 @@
 // flagmega-kernel: broadcast_to/local platform=hexagon/v73
 #include <ftt/arch/hexagon/pool.h>
 #include <ftt/arch/hexagon/math_hvx.h>
+#include <ftt/arch/hexagon/hc_fusion.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
 {% for call in render_calls %}
@@ -76,6 +77,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             const float *const src = ftt_source + ftt_src_base;
             float *const dst = ftt_result + ftt_dst_base;
             const ftt::dim_t S = ftt_width, nb = ftt_N / S, nv = S / 32LL;
+{% if call.hc_defer_inj_m1 | default(false) %}
+            if (nb <= ftt::hexagon::hc_max_inj_vals) {
+                memcpy(ftt::hexagon::g_hc_inj_vals, src, size_t(nb) * sizeof(float));
+                ftt::hexagon::g_hc_m1 = {dst, nb, S, ftt_N};
+                return;
+            }
+{% endif %}
             ftt::hexagon::parallel_for(nb, [&](ftt::dim_t b0, ftt::dim_t b1) {
                 for (ftt::dim_t b = b0; b < b1; ++b) {
                     const HVX_Vector sv = ftt::hexagon::hvx_f32(src[b]);
@@ -90,6 +98,18 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             const float *const src = ftt_source + ftt_src_base;
             float *const dst = ftt_result + ftt_dst_base;
             const ftt::dim_t W = ftt_width, nb = ftt_N / W, nv = W / 32LL, R = ftt_rep, st = ftt_src_stride;
+{% if call.hc_defer_to_mul | default(false) %}
+            if (st == 0LL) {
+                ftt::hexagon::g_hc_bcast_mul = {dst, src, W, ftt_N};
+                return;
+            }
+{% endif %}
+{% if call.hc_defer_inj_m2 | default(false) %}
+            if (st == W || ftt_N == R * W) {
+                ftt::hexagon::g_hc_m2 = {dst, src, W, R, st, ftt_N};
+                return;
+            }
+{% endif %}
             ftt::hexagon::parallel_for(nb, [&](ftt::dim_t b0, ftt::dim_t b1) {
                 const uint64_t w_bytes = uint64_t(W) * 4ull;
                 for (ftt::dim_t b = b0; b < b1; ++b) {

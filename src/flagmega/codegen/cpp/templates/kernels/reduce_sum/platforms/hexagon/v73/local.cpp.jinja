@@ -1,6 +1,7 @@
 // flagmega-kernel: reduce_sum/local platform=hexagon/v73
 #include <ftt/arch/hexagon/pool.h>
 #include <ftt/arch/hexagon/math_hvx.h>
+#include <ftt/arch/hexagon/hc_fusion.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
 {% for call in render_calls %}
@@ -40,6 +41,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             const float *const src = ftt_source + ftt_src_base;
             float *const dst = ftt_result + ftt_dst_base;
             const ftt::dim_t D = ftt_D, T = ftt_rows / D, nv = D / 32LL;
+{% if call.hc_defer_mix_red | default(false) %}
+            if (ftt::hexagon::g_hc_mix.stage == 2 && ftt::hexagon::g_hc_mix.weighted == src
+                && ftt::hexagon::g_hc_mix.n_full == T * ftt_K * D) {
+                ftt::hexagon::g_hc_mix.mixed = dst;
+                ftt::hexagon::g_hc_mix.T = T;
+                ftt::hexagon::g_hc_mix.K = ftt_K;
+                ftt::hexagon::g_hc_mix.D = D;
+                ftt::hexagon::g_hc_mix.stage = 3;
+                return;
+            }
+{% endif %}
             ftt::hexagon::parallel_for(T, [&](ftt::dim_t t0, ftt::dim_t t1) {
                 const uint64_t row_bytes = uint64_t(ftt_K * D) * 4ull;
                 for (ftt::dim_t t = t0; t < t1; ++t) {
