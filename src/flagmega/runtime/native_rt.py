@@ -13,7 +13,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-API_VERSION = 2
+API_VERSION = 3
 PLAN_MEASURED, PLAN_PADDING, PLAN_LOGITS = 1, 2, 4
 
 
