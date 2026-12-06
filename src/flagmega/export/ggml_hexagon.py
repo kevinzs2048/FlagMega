@@ -24,6 +24,8 @@ manifest.txt (text, one record per line; a reader refuses records it does not kn
                                                 4 KiB, then the size as 8 bytes little endian (checked at load)
     derived <offset> <bytes> <derived.bin off>  a constant the compiler computed (bytes in derived.bin)
     program <id> <rows> <artifact>              a program of the library: its index and tokens per call
+    flags <feature,...|->                       the launch-flag features the program honors (after its program
+                                                line): skip-head/v1, embedding-panels/v1, valid-rows/v1
     arg <name> <kind> <bytes> <init.bin off|-1> <role>
                                                 its launch arguments in signature order (after the program line);
                                                 kind: input, state, param, result, pool.<storage>; role: a state's
@@ -248,6 +250,8 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
         elif manifest["rdata"]["sha256"] != decode_manifest["rdata"]["sha256"]:
             raise SystemExit(f"{artifact}: its rdata differs from {decode.name}'s (programs of a part share one rdata)")
         records.append(f"program {program} {rows} {artifact.name}")
+        flags = json.loads((artifact / "artifact.json").read_text()).get("codegen", {}).get("hexagon_launch_flags") or []
+        records.append("flags " + (",".join(flags) if flags else "-"))
         for name, kind, raw, nbytes, role in args:
             off = -1
             if raw is not None:

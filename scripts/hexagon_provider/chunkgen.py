@@ -26,15 +26,20 @@ def chunks_of(reloc):
     spans = sorted(layers.values())
     cuts |= {lo for lo, _ in spans} | {spans[-1][1], total}
     cuts = sorted(c for c in cuts if c <= total)
-    return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]], total
+    chunks = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
+    # The head (the programs' rdata argument) holds no weight: empty when a weight starts the image (a prefix
+    # part's token_embd); every reference then goes through a chunk argument.
+    if any(int(o) == 0 and name != "-" for o, _, name in ents):
+        chunks.insert(0, (0, 0))
+    return chunks, total
 
 SIZE = {"float": 4, "unsigned char": 1}
-REF = re.compile(r"reinterpret_cast<(float|unsigned char) \*>\(rdata\) \+ (\d+)LL")
+REF = re.compile(r"reinterpret_cast<(float|unsigned char) \*>\(rdata\)(?: \+ (\d+)LL)?")  # no offset: byte 0
 
 def transform(text, chunks):
     nch = len(chunks) - 1  # chunks after the head
     def sub(m):
-        t, n = m.group(1), int(m.group(2))
+        t, n = m.group(1), int(m.group(2) or 0)
         b = n * SIZE[t]
         k = next(i for i, (lo, hi) in enumerate(chunks) if lo <= b < hi)
         if k == 0:
@@ -51,6 +56,8 @@ def transform(text, chunks):
             bad.append(m.group(0))
     bad += [m.group(0) for m in re.finditer(r"reinterpret_cast<[^>]*\*>\(rdata\)\s*\+\s*[^\d\s]\S*", text)]
     bad += [m.group(0) for m in re.finditer(r"(?<![\w>])rdata\s*[+\[]", text)]
+    if chunks[0][1] == 0:  # an empty head: nothing may still address rdata itself
+        bad += [m.group(0) for m in re.finditer(r"\(rdata\)", text)]
     if bad:
         raise SystemExit(f"unsupported rdata address forms ({len(bad)}), e.g. {bad[:3]}")
     head = "#include <ftt/arch/hexagon/pool.h>\n"

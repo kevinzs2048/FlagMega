@@ -1,6 +1,7 @@
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 #include <ftt/quantized_ops.h>
 #include <ftt/arch/hexagon/q8_0_hvx.h>
+#include <ftt/arch/hexagon/kquant_hvx.h>
 {% for call in render_calls %}
 {% if call.family == "embedding" and call.variant == "decode" %}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
@@ -13,6 +14,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% set ftt_pfx = "kq_" if ftt_kq else "q8_0_" %}
 {% set ftt_targ = ("ftt::quantized::encoding::" ~ ftt_kq ~ ", ") if ftt_kq else "" %}
 {% set ftt_native = call.weight_encoding == "Q8_0" or ftt_kq is not none %}
+{% if ftt_native %}
+    // embedding-panels/v1: the matrix is another session's LM head in its panel layout (see kquant_hvx.h).
+    const bool ftt_shared_panels = ftt::hexagon::embedding_panels_shared();
+{% endif %}
 {% set ftt_rows_par = ftt_native and (call.rows | int) > 1
      and not (call.native_weight_row_offset is defined and call.native_weight_row_offset is not none
               and "local_offsets" in (call.native_weight_row_offset | cppexpr)) %}
@@ -24,14 +29,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% set ftt_row_expr = (call.native_weight_row_offset | cppexpr) if (call.native_weight_row_offset is defined and call.native_weight_row_offset is not none) else "token_id * ftt_row_bytes" %}
     auto ftt_row_offset = [&](ftt::dim_t token_id) -> ftt::dim_t { return {{ ftt_row_expr }}; };
 {% if ftt_kq %}
-    // K-quant rows are read in GGUF layout (decoded per feature, rows in parallel).
-    const bool ftt_panels = false;
-    if (!ftt::hexagon::pin_kq_gguf<ftt::quantized::encoding::{{ ftt_kq }}>(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL))
+    // K-quant rows are read in GGUF layout (decoded per feature, rows in parallel), or whole rows of the shared panels.
+    const bool ftt_panels = ftt_shared_panels;
+    if (ftt_panels && !(ftt_row_offset(0) == 0 && ftt_row_offset(1) == ftt_row_bytes)) __builtin_trap();
+    if (!ftt_panels && !ftt::hexagon::pin_kq_gguf<ftt::quantized::encoding::{{ ftt_kq }}>(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL))
         __builtin_trap();
 {% else %}
     const bool ftt_dense_rows = ftt_row_offset(0) == 0 && ftt_row_offset(1) == ftt_row_bytes;
-    const bool ftt_panels = ftt_dense_rows
-        && ftt::hexagon::prepare_q8_0(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL);
+    if (ftt_shared_panels && !ftt_dense_rows) __builtin_trap();
+    const bool ftt_panels = ftt_shared_panels || (ftt_dense_rows
+        && ftt::hexagon::prepare_q8_0(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL));
     if (!ftt_panels && !ftt::hexagon::pin_q8_0_gguf(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL))
         __builtin_trap();
 {% endif %}
@@ -67,8 +74,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if ftt_rows_par %}
         if (ftt_panels && ftt_row_offset(token_id) != token_id * ftt_row_bytes) __builtin_trap();
 {% elif ftt_kq %}
-        if (!ftt::hexagon::pin_kq_gguf<ftt::quantized::encoding::{{ ftt_kq }}>(
-                reinterpret_cast<const unsigned char *>(ftt_weight), {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL))
+        const unsigned char *ftt_matrix = reinterpret_cast<const unsigned char *>(ftt_weight);
+        const bool ftt_panels = ftt_shared_panels;
+{% set ftt_row_expr = (call.native_weight_row_offset | cppexpr) if (call.native_weight_row_offset is defined and call.native_weight_row_offset is not none) else ("token_id * " ~ ((call.weight_hidden // 256) * call.weight_block_bytes) ~ "LL") %}
+{% if "local_offsets" in ftt_row_expr %}
+        if (ftt_panels) __builtin_trap();  // rows that are not whole GGUF rows: no panel reading
+{% else %}
+        if (ftt_panels && ({{ ftt_row_expr | replace("token_id", "(ftt::dim_t)1") }}) != {{ (call.weight_hidden // 256) * call.weight_block_bytes }}LL)
+            __builtin_trap();
+{% endif %}
+        if (!ftt_panels && !ftt::hexagon::pin_kq_gguf<ftt::quantized::encoding::{{ ftt_kq }}>(
+                ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL))
             __builtin_trap();
 {% elif ftt_hvx %}
         // The matrix may be shared with the LM head, which keeps it in HVX
@@ -77,14 +93,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         const ftt::dim_t ftt_row_bytes = {{ (call.weight_hidden // 32) * call.weight_block_bytes }}LL;
 {% set ftt_row_expr = (call.native_weight_row_offset | cppexpr) if (call.native_weight_row_offset is defined and call.native_weight_row_offset is not none) else "token_id * ftt_row_bytes" %}
 {% if "local_offsets" in ftt_row_expr %}
+        if (ftt_shared_panels) __builtin_trap();
         const bool ftt_panels = false;
 {% else %}
         // Rows are whole GGUF rows of one matrix: offset(token) = token * row bytes
         // (an affine offset, so tokens 0 and 1 decide it for every token).
         auto ftt_row_offset = [&](ftt::dim_t token_id) -> ftt::dim_t { return {{ ftt_row_expr }}; };
         const bool ftt_dense_rows = ftt_row_offset(0) == 0 && ftt_row_offset(1) == ftt_row_bytes;
-        const bool ftt_panels = ftt_dense_rows
-            && ftt::hexagon::prepare_q8_0(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL);
+        if (ftt_shared_panels && !ftt_dense_rows) __builtin_trap();
+        const bool ftt_panels = ftt_shared_panels || (ftt_dense_rows
+            && ftt::hexagon::prepare_q8_0(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL));
         if (ftt_panels && ftt_row_offset(token_id) != token_id * ftt_row_bytes) __builtin_trap();
 {% endif %}
         if (!ftt_panels && !ftt::hexagon::pin_q8_0_gguf(ftt_matrix, {{ call.vocab_size }}LL, {{ call.weight_hidden }}LL))
@@ -95,12 +113,44 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             float *ftt_out_row = reinterpret_cast<float *>(ftt_result) + embedding_row * {{ call.weight_hidden }}LL;
             if (token_id == {{ call.padding_idx }}LL)
                 for (ftt::dim_t f = 0; f < {{ call.weight_hidden }}LL; ++f) ftt_out_row[f] = 0.0f;
+{% if ftt_kq %}
+            else if (!ftt::hexagon::kq_panel_row<ftt::quantized::encoding::{{ ftt_kq }}>(
+                         ftt_matrix, {{ call.weight_hidden }}LL, token_id, ftt_out_row))
+                __builtin_trap();
+{% else %}
             else
                 ftt::hexagon::q8_0_panel_row(ftt_matrix, {{ call.weight_hidden }}LL, token_id, ftt_out_row);
+{% endif %}
             continue;
         }
+{% if ftt_kq %}
+        if (ftt_panels) __builtin_trap();  // panels are read as whole dense float rows only
+{% endif %}
         for (ftt::dim_t local_offsets = 0; local_offsets < {{ call.local_capacity }}LL; ++local_offsets) {
 {% else %}
+{% if ftt_kq %}
+        if (ftt_panels) {  // the shared panels: the whole row at once (dense float rows only)
+            static int ftt_dense_kq1;  // 0 unchecked, 1 dense single-row float output, -1 not
+            if (!ftt_dense_kq1) {
+                bool ok = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                    && {{ call.local_capacity }}LL == {{ call.weight_hidden }}LL;
+                for (ftt::dim_t local_offsets = 0; ok && local_offsets < {{ call.local_capacity }}LL; ++local_offsets)
+                    ok = (local_offsets < ({{ call.active | cppexpr }})) && ({{ call.writer_active | cppexpr }})
+                        && ({{ call.global_feature | cppexpr }}) == local_offsets
+                        && ({{ call.result_offset | cppexpr }}) == embedding_row * {{ call.weight_hidden }}LL + local_offsets;
+                ftt_dense_kq1 = ok ? 1 : -1;
+            }
+            if (ftt_dense_kq1 < 0) __builtin_trap();
+            float *ftt_out_row = reinterpret_cast<float *>(ftt_result) + embedding_row * {{ call.weight_hidden }}LL;
+            if (token_id == {{ call.padding_idx }}LL) {
+                for (ftt::dim_t f = 0; f < {{ call.weight_hidden }}LL; ++f) ftt_out_row[f] = 0.0f;
+            } else if (!ftt::hexagon::kq_panel_row<ftt::quantized::encoding::{{ ftt_kq }}>(
+                           ftt_matrix, {{ call.weight_hidden }}LL, token_id, ftt_out_row)) {
+                __builtin_trap();
+            }
+            continue;
+        }
+{% endif %}
 {% if ftt_hvx %}
         static int ftt_dense_out1;  // 0 unchecked, 1 dense single-row float output, -1 not
         if (!ftt_dense_out1) {

@@ -239,6 +239,13 @@ _HEXAGON_VALID_ROWS_KERNELS = frozenset({
 })
 
 
+def _hexagon_embedding_panels(descriptor) -> bool:
+    """A program whose embeddings all read Q8_0 / Q6_K matrices honors embedding-panels/v1 (launch flag bit 2: the
+    matrix is another session's LM head in its panel layout, kquant_hvx.h)."""
+    embeddings = [call for call in descriptor.get("render_calls", ()) if call["family"] == "embedding"]
+    return bool(embeddings) and all(call.get("weight_encoding") in ("Q8_0", "Q6_K") for call in embeddings)
+
+
 def _hexagon_valid_rows(descriptor) -> bool:
     calls = descriptor.get("render_calls", ())
     return bool(calls) and all(
@@ -637,9 +644,12 @@ def _describe_cpp_entry(module, descriptor):
                              else "hexagon-sequential/v1" if platform == "hexagon" else "corex-sm-bound/v1"),
         "launch_abi_version": 2 if platform == "nvidia" else 1,
         # The launch flags a Hexagon program honors (the program word's high
-        # 16 bits): bit 0 skips the next-token head, bits 4-13 are a prefill
+        # 16 bits): bit 0 skips the next-token head, bit 2 says the embedding's
+        # matrix is another session's LM head panels, bits 4-13 are a prefill
         # call's valid rows (its rows after them padding).
-        **({"hexagon_launch_flags": ["skip-head/v1"] + (["valid-rows/v1"] if _hexagon_valid_rows(descriptor) else [])}
+        **({"hexagon_launch_flags": ["skip-head/v1"]
+            + (["embedding-panels/v1"] if _hexagon_embedding_panels(descriptor) else [])
+            + (["valid-rows/v1"] if _hexagon_valid_rows(descriptor) else [])}
            if platform == "hexagon" else {}),
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",

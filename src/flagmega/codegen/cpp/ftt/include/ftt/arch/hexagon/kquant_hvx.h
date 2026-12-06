@@ -1356,5 +1356,51 @@ template <kq_encoding F> inline void kq_dequantize_entry(const unsigned char *un
     kq_dequantize_units<F>(units, count, target);
 }
 
+// embedding-panels/v1 (launch flag bit 2): the host's word that an embedding's matrix is the LM head of another
+// session on this DSP (a tied token_embd that one host buffer holds for both), which keeps it in its HVX panel
+// layout. A session's layout table only knows its own conversions, so the embedding then reads the panels and
+// neither pins nor converts the matrix.
+constexpr int FTT_EMBEDDING_PANELS_FLAG = (1 << 2);
+inline bool embedding_panels_shared() { return (ftt_hexagon_launch_flags & FTT_EMBEDDING_PANELS_FLAG) != 0; }
+
+// One row of a panel-layout K-quant matrix (kq_repack_unit's inverse), decoded as decode<F> decodes it. Q6_K: units
+// of 512 columns (two blocks per row) of 13440 bytes per panel of 32 rows; per block b at b * 6656:
+// [4 x 1024 B nibbles][4 x 512 B high pairs][512 B int8 scales], the unit's FP16 d per (row, block) at 13312.
+template <kq_encoding F> inline bool kq_panel_row(const unsigned char *base, int64_t k, int64_t row, float *out) {
+    if constexpr (F != kq_encoding::q6_k) {
+        (void)base; (void)k; (void)row; (void)out;
+        return false;
+    } else {
+        using fmt = kq_format<F>;
+        const unsigned char *panel = base + (row / 32) * kq_row_bytes<F>(k) * 32;
+        const int c = static_cast<int>(row % 32);
+        for (int64_t u = 0; u < k / kq_unit_k<F>(); ++u) {
+            const unsigned char *unit = panel + u * fmt::unit_bytes;
+            for (int b = 0; b < 2; ++b) {
+                const unsigned char *blk = unit + b * 6656;
+                _Float16 h;
+                memcpy(&h, unit + 13312 + (2 * c + b) * 2, 2);
+                const float d = static_cast<float>(h);
+                float *dst = out + (2 * u + b) * 256;
+                for (int t = 0; t < 4; ++t) {
+                    for (int j = 0; j < 32; ++j) {
+                        const int p = j / 2, r = j % 2, v = p / 2, lane = (p % 2) * 64 + 2 * c + r;
+                        const unsigned nib = blk[t * 1024 + v * 128 + lane];
+                        const unsigned hi = (blk[4096 + t * 512 + (v / 2) * 128 + lane] >> (4 * (v % 2))) & 15;
+                        const int ca = static_cast<int>((nib & 15) | ((hi & 3) << 4)) - 32;
+                        const int ch = static_cast<int>((nib >> 4) | ((hi >> 2) << 4)) - 32;
+                        const int col_a = 64 * t + j, col_h = 64 * t + 32 + j;
+                        dst[col_a] = (d * static_cast<float>(static_cast<signed char>(blk[6144 + (col_a / 16) * 32 + c])))
+                                     * static_cast<float>(ca);
+                        dst[col_h] = (d * static_cast<float>(static_cast<signed char>(blk[6144 + (col_h / 16) * 32 + c])))
+                                     * static_cast<float>(ch);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+}
+
 } // namespace hexagon
 } // namespace ftt
