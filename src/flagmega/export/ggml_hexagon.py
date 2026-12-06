@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Export a FlagMega Hexagon build for ggml (the ggml-flagos Hexagon provider): one manifest per part.
 
-    python -m flagmega.export.ggml_hexagon --gguf MODEL.gguf --build BUILD --libs LIBDIR --kv-layout llama \
+    python -m flagmega.export.ggml_hexagon --gguf MODEL.gguf --build BUILD [--libs LIBDIR] [--kv-layout llama] \
         [--parts 3] [--prefill-sizes 320,256,64,32,8,2]
 
 BUILD holds the part artifacts decode-s<i> and prefill<N>-s<i>; LIBDIR/prefill<first size>-s<i>/libflagmega_programs.so
@@ -39,6 +39,7 @@ import hashlib
 import json
 import re
 import struct
+import sys
 import zlib
 from pathlib import Path
 
@@ -174,13 +175,14 @@ def program_args(artifact):
     signature = list(binding["signature"])
     pools = {pool["name"]: pool for pool in binding["pools"]}
     entry = module.function_map[module.entry]
-    host, kinds, roles, position, capacity = {}, {}, {}, 0, None
+    host, kinds, roles, position, capacity, blocks = {}, {}, {}, 0, None, None
     for value_type in (_local_type(module.node_map[p].type) for p in entry.parameters):
         if isinstance(value_type, RefType):
             paged = None
             if value_type.name == "paged_attention_kv_cache":
                 config = paged_attention_state_config_from_type(value_type)
                 paged, capacity = create_paged_attention_state(config), int(config.max_sequence_length)
+                blocks = int(config.num_blocks)
             tensors, kind = _state_tensors(value_type, paged), "state"
             for k, (field, _) in enumerate(value_type.fields):
                 roles[signature[position + k]] = f"{value_type.name}.{field}"
@@ -210,7 +212,7 @@ def program_args(artifact):
         raw = t.view(torch.uint8).numpy().tobytes() if t.numel() else b""
         init = raw if kinds[name] in ("state", "param") and any(raw) else None
         args.append((name, kinds[name], init, len(raw), roles.get(name, "-")))
-    return manifest, int(module.metadata.get("tokens_per_call", 1)), args, capacity
+    return manifest, int(module.metadata.get("tokens_per_call", 1)), args, (capacity, blocks)
 
 
 def export_part(gguf, build, libdir, part, sizes, kv_layout):
@@ -231,9 +233,10 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
     lines = [f"flagmega-ggml-manifest {MANIFEST_VERSION}"]
     init, derived = bytearray(), bytearray()
     records = []
-    decode_manifest, capacity = None, None
+    decode_manifest, capacity, blocks = None, None, set()
     for program, (artifact, rows) in enumerate(artifacts):
-        manifest, tokens, args, cap = program_args(artifact)
+        manifest, tokens, args, (cap, nblocks) = program_args(artifact)
+        blocks.add(nblocks)
         if capacity is None:
             capacity = cap
         elif cap is not None and cap != capacity:
@@ -253,6 +256,17 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
             records.append(f"arg {name} {kind} {nbytes} {off} {role}")
     lines.append(f"target {decode_manifest['target']}")
     lines.append(f"artifact {decode_manifest.get('flagmega_artifact_version')} {decode_manifest.get('semantic_hash')}")
+    # One KV block of the whole context is llama.cpp's KV layout ([layer][K/V][cell][kv head][dim]) as FlagMega
+    # compiles it (build.py --kv-layout llama); a paged build is llama's only when its sources were rewritten for it
+    # (FTT_KV_LLAMA_LAYOUT, the PoC's kvgen), which only the caller knows.
+    native = blocks == {1}
+    if kv_layout is None:
+        kv_layout = "llama" if native else "paged"
+    elif kv_layout == "paged" and native:
+        raise SystemExit(f"{decode}: one KV block of the whole context is the llama layout, not paged")
+    elif kv_layout == "llama" and not native:
+        print(f"{decode}: KV in {sorted(blocks)} blocks declared llama: the sources must have been rewritten for it",
+              file=sys.stderr)
     lines.append(f"kv_layout {kv_layout}")
     arch = gguf.kv.get("general.architecture")
     lines.append(f"block_count {gguf.kv[f'{arch}.block_count']}")
@@ -289,8 +303,9 @@ def main(argv=None):
     ap.add_argument("--gguf", required=True)
     ap.add_argument("--build", required=True, type=Path)
     ap.add_argument("--libs", type=Path, default=None)
-    ap.add_argument("--kv-layout", required=True, choices=("llama", "paged"),
-                    help="the KV layout the library was built for (llama: FTT_KV_LLAMA_LAYOUT)")
+    ap.add_argument("--kv-layout", default=None, choices=("llama", "paged"),
+                    help="default: from the build (one KV block: llama); llama on a paged build declares sources "
+                         "rewritten for llama.cpp's layout (FTT_KV_LLAMA_LAYOUT)")
     ap.add_argument("--parts", type=int, default=3)
     ap.add_argument("--prefill-sizes", default="320,256,64,32,8,2")
     args = ap.parse_args(argv)
