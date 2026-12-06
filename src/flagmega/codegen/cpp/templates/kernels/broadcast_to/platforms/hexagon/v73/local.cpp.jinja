@@ -1,0 +1,133 @@
+// flagmega-kernel: broadcast_to/local platform=hexagon/v73
+#include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/math_hvx.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "broadcast_to" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.source is not none %}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+{% if call.capacity % 32 == 0 %}
+    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+        constexpr ftt::dim_t ftt_N = {{ call.capacity }}LL;
+        static int ftt_bmode;  // 0 unchecked, 1 block-splat, 2 tile-repeat, -1 fallback
+        static ftt::dim_t ftt_src_base, ftt_dst_base, ftt_width, ftt_rep, ftt_src_stride;
+        if (!ftt_bmode) {
+            auto src_off = [&](ftt::dim_t _fm_offsets) -> ftt::dim_t { return {{ call.source_offset | cppexpr }}; };
+            auto dst_off = [&](ftt::dim_t _fm_offsets) -> ftt::dim_t { return {{ call.result_offset | cppexpr }}; };
+            bool dense_dst = true;
+            ftt_dst_base = dst_off(0);
+            ftt_src_base = src_off(0);
+            for (ftt::dim_t _fm_offsets = 0; dense_dst && _fm_offsets < ftt_N; ++_fm_offsets)
+                dense_dst = ({{ call.active | cppexpr }}) && ({{ call.writer_active | cppexpr }})
+                    && dst_off(_fm_offsets) == ftt_dst_base + _fm_offsets;
+            int mode = -1;
+            if (dense_dst) {
+                // Mode 1: constant-per-block splat: dst[b*S + j] = src[src_base + b]
+                ftt::dim_t S = 1;
+                while (S < ftt_N && src_off(S) == ftt_src_base) ++S;
+                if (S >= 32LL && (S % 32LL) == 0 && (ftt_N % S) == 0) {
+                    const ftt::dim_t nb = ftt_N / S;
+                    bool ok1 = true;
+                    for (ftt::dim_t b = 0; ok1 && b < nb; ++b) {
+                        const ftt::dim_t expect = ftt_src_base + b;
+                        for (ftt::dim_t j = 0; ok1 && j < S; ++j)
+                            ok1 = (src_off(b * S + j) == expect);
+                    }
+                    if (ok1) {
+                        mode = 1;
+                        ftt_width = S;
+                    }
+                }
+                // Mode 2: repeating contiguous tile: dst[b*W + j] = src[src_base + (b / R) * src_stride + j]
+                if (mode < 0) {
+                    ftt::dim_t W = 1;
+                    while (W < ftt_N && src_off(W) == ftt_src_base + W) ++W;
+                    if (W >= 32LL && (W % 32LL) == 0 && (ftt_N % W) == 0) {
+                        const ftt::dim_t nb = ftt_N / W;
+                        ftt::dim_t R = 1;
+                        while (R < nb && src_off(R * W) == ftt_src_base) ++R;
+                        if ((nb % R) == 0) {
+                            const ftt::dim_t stride = (nb > R) ? (src_off(R * W) - ftt_src_base) : 0LL;
+                            bool ok2 = true;
+                            for (ftt::dim_t b = 0; ok2 && b < nb; ++b) {
+                                const ftt::dim_t sb = ftt_src_base + (b / R) * stride;
+                                for (ftt::dim_t j = 0; ok2 && j < W; ++j)
+                                    ok2 = (src_off(b * W + j) == sb + j);
+                            }
+                            if (ok2) {
+                                mode = 2;
+                                ftt_width = W;
+                                ftt_rep = R;
+                                ftt_src_stride = stride;
+                            }
+                        }
+                    }
+                }
+            }
+            ftt_bmode = mode;
+        }
+        if (ftt_bmode == 1) {
+            const float *const src = ftt_source + ftt_src_base;
+            float *const dst = ftt_result + ftt_dst_base;
+            const ftt::dim_t S = ftt_width, nb = ftt_N / S, nv = S / 32LL;
+            ftt::hexagon::parallel_for(nb, [&](ftt::dim_t b0, ftt::dim_t b1) {
+                for (ftt::dim_t b = b0; b < b1; ++b) {
+                    const HVX_Vector sv = ftt::hexagon::hvx_f32(src[b]);
+                    float *const out = dst + b * S;
+                    for (ftt::dim_t v = 0; v < nv; ++v)
+                        *reinterpret_cast<HVX_UVector *>(out + v * 32LL) = sv;
+                }
+            });
+            return;
+        }
+        if (ftt_bmode == 2) {
+            const float *const src = ftt_source + ftt_src_base;
+            float *const dst = ftt_result + ftt_dst_base;
+            const ftt::dim_t W = ftt_width, nb = ftt_N / W, nv = W / 32LL, R = ftt_rep, st = ftt_src_stride;
+            ftt::hexagon::parallel_for(nb, [&](ftt::dim_t b0, ftt::dim_t b1) {
+                const uint64_t w_bytes = uint64_t(W) * 4ull;
+                for (ftt::dim_t b = b0; b < b1; ++b) {
+                    if (b + 1 < b1 && w_bytes <= 0xffffull) {
+                        const float *const nxt = src + ((b + 1) / R) * st;
+                        Q6_l2fetch_AP(const_cast<float *>(nxt), (w_bytes << 32) | (w_bytes << 16) | 1ull);
+                    }
+                    const float *const in = src + (b / R) * st;
+                    float *const out = dst + b * W;
+                    ftt::dim_t v = 0;
+                    for (; v + 2 <= nv; v += 2) {
+                        const HVX_Vector v0 = *reinterpret_cast<const HVX_UVector *>(in + (v + 0) * 32LL);
+                        const HVX_Vector v1 = *reinterpret_cast<const HVX_UVector *>(in + (v + 1) * 32LL);
+                        *reinterpret_cast<HVX_UVector *>(out + (v + 0) * 32LL) = v0;
+                        *reinterpret_cast<HVX_UVector *>(out + (v + 1) * 32LL) = v1;
+                    }
+                    if (v < nv)
+                        *reinterpret_cast<HVX_UVector *>(out + v * 32LL) = *reinterpret_cast<const HVX_UVector *>(in + v * 32LL);
+                }
+            });
+            return;
+        }
+    }
+{% endif %}
+{% endif %}
+{{ entry.parallel_loop("_fm_offsets", call.capacity) }} {
+        if (!({{ call.active | cppexpr }}) || !({{ call.writer_active | cppexpr }})) {
+            continue;
+        }
+{% if call.source is not none %}
+        const float ftt_value = ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% else %}
+        const float ftt_value = ftt::to_float({{ call.scalar_value | cppexpr }});
+{% endif %}
+        ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_value);
+    }
+{{ entry.parallel_loop_end() }}
+}
+{% endif %}
+{% endfor %}
+{% endif %}

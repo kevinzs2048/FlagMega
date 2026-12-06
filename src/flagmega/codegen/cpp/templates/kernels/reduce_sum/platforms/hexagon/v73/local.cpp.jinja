@@ -1,0 +1,95 @@
+// flagmega-kernel: reduce_sum/local platform=hexagon/v73
+#include <ftt/arch/hexagon/pool.h>
+#include <ftt/arch/hexagon/math_hvx.h>
+{% import "entrypoints/_common.cpp.jinja" as entry with context %}
+{% if render_calls is defined %}
+{% for call in render_calls %}
+{% if call.family == "reduce_sum" and call.variant == "local" %}
+static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.source is not none %}
+    auto *const ftt_source = {{ call.source | cppexpr }};
+{% if not call.identity and call.rows % 32 == 0 and call.capacity >= 2 %}
+    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+        constexpr ftt::dim_t ftt_rows = {{ call.rows }}LL;
+        constexpr ftt::dim_t ftt_K = {{ call.capacity }}LL;
+        static int ftt_rmode;  // 0 unchecked, 1 strided-D HVX reduction, -1 fallback
+        static ftt::dim_t ftt_src_base, ftt_dst_base, ftt_D;
+        if (!ftt_rmode) {
+            auto src_off = [&](ftt::dim_t _fm_row, ftt::dim_t _fm_offsets) -> ftt::dim_t { return {{ call.source_offset | cppexpr }}; };
+            auto dst_off = [&](ftt::dim_t _fm_row) -> ftt::dim_t { return {{ call.result_offset | cppexpr }}; };
+            ftt_dst_base = dst_off(0);
+            ftt_src_base = src_off(0, 0);
+            const ftt::dim_t D = src_off(0, 1) - ftt_src_base;
+            bool ok = (D >= 32LL && (D % 32LL) == 0 && (ftt_rows % D) == 0);
+            for (ftt::dim_t _fm_row = 0; ok && _fm_row < ftt_rows; ++_fm_row) {
+                ok = ({{ call.outer_active | cppexpr }}) && ({{ call.writer_active | cppexpr }})
+                    && dst_off(_fm_row) == ftt_dst_base + _fm_row;
+                const ftt::dim_t t = _fm_row / D, d = _fm_row % D;
+                for (ftt::dim_t _fm_offsets = 0; ok && _fm_offsets < ftt_K; ++_fm_offsets)
+                    ok = ({{ call.active | cppexpr }})
+                        && src_off(_fm_row, _fm_offsets) == ftt_src_base + t * (ftt_K * D) + _fm_offsets * D + d;
+            }
+            ftt_D = D;
+            ftt_rmode = ok ? 1 : -1;
+        }
+        if (ftt_rmode > 0) {
+            const float *const src = ftt_source + ftt_src_base;
+            float *const dst = ftt_result + ftt_dst_base;
+            const ftt::dim_t D = ftt_D, T = ftt_rows / D, nv = D / 32LL;
+            ftt::hexagon::parallel_for(T, [&](ftt::dim_t t0, ftt::dim_t t1) {
+                const uint64_t row_bytes = uint64_t(ftt_K * D) * 4ull;
+                for (ftt::dim_t t = t0; t < t1; ++t) {
+                    if (t + 1 < t1 && row_bytes <= 0xffffull)
+                        Q6_l2fetch_AP(const_cast<float *>(src + (t + 1) * ftt_K * D), (row_bytes << 32) | (row_bytes << 16) | 1ull);
+                    const float *const in = src + t * ftt_K * D;
+                    float *const out = dst + t * D;
+                    for (ftt::dim_t v = 0; v < nv; ++v) {
+                        const ftt::dim_t off = v * 32LL;
+                        HVX_Vector acc = *reinterpret_cast<const HVX_UVector *>(in + off);
+                        for (ftt::dim_t k = 1; k < ftt_K; ++k)
+                            acc = Q6_Vsf_vadd_VsfVsf(acc, *reinterpret_cast<const HVX_UVector *>(in + k * D + off));
+                        *reinterpret_cast<HVX_UVector *>(out + off) = acc;
+                    }
+                }
+            });
+            return;
+        }
+    }
+{% endif %}
+{% endif %}
+{{ entry.parallel_loop("_fm_row", call.rows) }} {
+        if (!({{ call.outer_active | cppexpr }}) || !({{ call.writer_active | cppexpr }})) {
+            continue;
+        }
+{% if call.identity %}
+        const ftt::dim_t _fm_offsets = 0;
+        (void)_fm_offsets;
+{% if call.source is not none %}
+        const float ftt_acc = ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% else %}
+        const float ftt_acc = ftt::to_float({{ call.scalar_value | cppexpr }});
+{% endif %}
+{% else %}
+        float ftt_acc = 0.0f;
+        for (ftt::dim_t _fm_offsets = 0; _fm_offsets < {{ call.capacity }}LL; ++_fm_offsets) {
+            if (!({{ call.active | cppexpr }})) {
+                continue;
+            }
+{% if call.source is not none %}
+            ftt_acc += ftt::to_float(ftt_source[{{ call.source_offset | cppexpr }}]);
+{% else %}
+            ftt_acc += ftt::to_float({{ call.scalar_value | cppexpr }});
+{% endif %}
+        }
+{% endif %}
+        ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_acc);
+    }
+{{ entry.parallel_loop_end() }}
+}
+{% endif %}
+{% endfor %}
+{% endif %}

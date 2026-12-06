@@ -1622,17 +1622,17 @@ struct alignas(64) moe_hmx_dn_queue {
     moe_hmx_dn_item items[moe_hmx_dn_q_sz];
 };
 
-// Full HMX Q4_K MoE prefill: Gate+Up (exact FP32 SiLU*up) + Down (per-worker disjoint panel ownership,
-// VTCM-resident out_rows, dedicated HMX dispatcher on part 0 + 7 dequant workers on parts 1..7).
+// Full HMX MoE prefill: Gate+Up (arbitrary Fg/Fu k-quant + exact FP32 SiLU*up) + Down (arbitrary Fd,
+// per-worker disjoint panel ownership, VTCM-resident out_rows, dedicated HMX dispatcher + 7 dequant workers).
 // Caller may pass an already-acquired hmx_acquire() VTCM buffer (vtcm_in != nullptr) to avoid VTCM ping-pong.
-template <bool I8Layout, kq_encoding Fd = kq_encoding::q4_k>
+template <bool I8Layout, kq_encoding Fg = kq_encoding::q4_k, kq_encoding Fu = kq_encoding::q4_k, kq_encoding Fd = kq_encoding::q4_k>
 __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
     int64_t T, const unsigned char *gate_stack, const unsigned char *up_stack,
     const unsigned char *down_stack, float *const *out_rows,
     int64_t H, int64_t E, int64_t F, int K, unsigned char *vtcm_in = nullptr) {
-    if (pool_parts < 2 || H % 256 != 0 || F % kq_unit_k<Fd>() != 0 || F % 256 != 0) return false;
+    if (pool_parts < 2 || H % kq_unit_k<Fg>() != 0 || H % kq_unit_k<Fu>() != 0 || H % 256 != 0
+        || F % kq_unit_k<Fd>() != 0 || F % 256 != 0) return false;
     constexpr unsigned n_prods = pool_workers;
-    using fmt = kq_format<kq_encoding::q4_k>;
     moe_rows_scratch &s = g_moe_rows;
 
     // Collect active experts
@@ -1662,20 +1662,33 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
 
     // ============ PHASE 1: GATE + UP (fused SiLU(gate) * up -> s.act) ============
     {
+        using gfmt = kq_format<Fg>;
+        using ufmt = kq_format<Fu>;
         const int64_t k_tiles = H / 32;            // 64 for H=2048
-        const int64_t units_panel = H / 256;       // 8 for H=2048
         const int64_t gu_panels = F / 32;          // 16 for F=512
-        // Use 8-unit whole-panel UDMA (36,864 B <= 65,535 B) when H >= 2048 -> halves UDMA descriptors & sync atomics!
-        const int64_t chunk_units = (units_panel >= 8 && (units_panel % 8) == 0 && 8 * fmt::unit_bytes <= 0xffff)
-            ? 8 : (units_panel > 4 ? 4 : units_panel);
-        const int64_t chunks_panel = units_panel / chunk_units;         // 1 chunk/panel for H=2048!
-        const int64_t chunk_tiles = chunk_units * fmt::unit_tiles;      // 64 tiles (or 32)
+        constexpr int64_t lcm_tiles = (gfmt::unit_tiles > ufmt::unit_tiles) ? gfmt::unit_tiles : ufmt::unit_tiles;
+        constexpr int64_t g_lcm_bytes = (lcm_tiles / gfmt::unit_tiles) * gfmt::unit_bytes;
+        constexpr int64_t u_lcm_bytes = (lcm_tiles / ufmt::unit_tiles) * ufmt::unit_bytes;
+        constexpr int64_t max_lcm_bytes = (g_lcm_bytes > u_lcm_bytes) ? g_lcm_bytes : u_lcm_bytes;
+        // Pick largest power-of-2 chunk_tiles <= 64 dividing k_tiles with both gate & up UDMA <= 65,535 B.
+        int64_t chunk_tiles = lcm_tiles;
+        while (chunk_tiles * 2 <= 64 && (k_tiles % (chunk_tiles * 2)) == 0
+               && ((chunk_tiles * 2) / lcm_tiles) * max_lcm_bytes <= 0xffff) {
+            chunk_tiles *= 2;
+        }
+        const int64_t chunks_panel = k_tiles / chunk_tiles;             // 1 for Q4K/Q4K & Q4K/Q6K, 2 for Q6K/Q8_0 (H=2048)
+        if (chunks_panel > 8) { release_vtcm(); return false; }
+        const int64_t g_chunk_units = chunk_tiles / gfmt::unit_tiles;
+        const int64_t u_chunk_units = chunk_tiles / ufmt::unit_tiles;
         const uint32_t chunk_bytes = uint32_t(chunk_tiles * hmx_tile_bytes);
-        const uint32_t udma_unit = uint32_t(chunk_units * fmt::unit_bytes);  // 36,864 B <= 65,535
-        const int64_t gu_row = kq_row_bytes<kq_encoding::q4_k>(H);
+        const uint32_t g_udma_bytes = uint32_t(g_chunk_units * gfmt::unit_bytes);
+        const uint32_t u_udma_bytes = uint32_t(u_chunk_units * ufmt::unit_bytes);
+        const uint32_t udma_unit = ((g_udma_bytes > u_udma_bytes ? g_udma_bytes : u_udma_bytes) + 127u) & ~127u;
+        const int64_t g_row = kq_row_bytes<Fg>(H);
+        const int64_t u_row = kq_row_bytes<Fu>(H);
 
-        const unsigned buffers = (chunk_units >= 8) ? 3u : 6u;
-        const unsigned u_inflight = (chunk_units >= 8) ? 4u : 6u;
+        const unsigned buffers = (chunk_tiles >= 64) ? 3u : 6u;
+        const unsigned u_inflight = (chunk_tiles >= 64 || udma_unit > 24576u) ? 4u : 6u;
         constexpr uint32_t silu_tbl_bytes = 65536u * 4u;                                  // 256 KB exact FP32 silu(fp16) LUT
         constexpr uint32_t silu_gbuf_bytes = ((pool_parts * 4u * 128u) + 2047u) & ~2047u; // 4 KB per-thread ping-pong gather target
         const uint32_t ring_bytes = moe_hmx_gu_ring_sz * 2 * hmx_tile_bytes;  // 128 KB (gate + up tile pairs)
@@ -1829,15 +1842,21 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             moe_hmx_gu_slot rslots[moe_hmx_gu_ring_sz] = {};
             unsigned ready = 0, claim = 0, stored = 0;
 
+            auto chunk_is_up = [&](int64_t g) -> bool {
+                return ((g / chunks_panel) & 1) != 0;
+            };
+            auto chunk_bytes_udma = [&](int64_t g) -> uint32_t {
+                return chunk_is_up(g) ? u_udma_bytes : g_udma_bytes;
+            };
             auto chunk_src = [&](int64_t g) -> const unsigned char * {
                 const int64_t ck = g % chunks_panel;
-                const int64_t p_is_up = (g / chunks_panel) & 1;
+                const bool p_is_up = chunk_is_up(g);
                 const int64_t pair_idx = g / (2 * chunks_panel);
                 const int bi = b0 + int(pair_idx / gu_panels);
                 const int64_t p = pair_idx % gu_panels;
                 const int64_t row = int64_t(active[bi].expert) * F + p * 32;
-                const unsigned char *stk = p_is_up ? up_stack : gate_stack;
-                return stk + row * gu_row + ck * udma_unit;
+                return p_is_up ? (up_stack + row * u_row + ck * u_udma_bytes)
+                               : (gate_stack + row * g_row + ck * g_udma_bytes);
             };
 
             auto help_store = [&](unsigned part) -> bool {
@@ -1996,18 +2015,35 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 unsigned char *stage = vtcm + udma_off + w * u_inflight * udma_unit;
                 const int64_t n_my = int64_t(w) < total_chunks ? (total_chunks - int64_t(w) + n_prods - 1) / n_prods : 0;
                 udma_descriptor *pend[6] = {};
-                for (int64_t i = 0; i < n_my && i < int64_t(u_inflight); ++i)
-                    pend[i] = udma_push(ring, chunk_src(w + i * n_prods), stage + i * udma_unit, udma_unit);
+                for (int64_t i = 0; i < n_my && i < int64_t(u_inflight); ++i) {
+                    const int64_t gi = w + i * n_prods;
+                    pend[i] = udma_push(ring, chunk_src(gi), stage + i * udma_unit, chunk_bytes_udma(gi));
+                }
                 for (int64_t i = 0; i < n_my; ++i) {
                     const unsigned idx = unsigned(i);
                     while (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers)
                         if (!help_store(part)) hmx2_spin();
                     unsigned char *buf = stage + (i % u_inflight) * udma_unit;
                     udma_wait(pend[i % u_inflight]);
-                    moe_dequant_q4k_units_hmx<I8Layout>(
-                        buf, chunk_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes);
-                    if (i + u_inflight < n_my)
-                        pend[i % u_inflight] = udma_push(ring, chunk_src(w + (i + u_inflight) * n_prods), buf, udma_unit);
+                    const int64_t gi = w + i * n_prods;
+                    unsigned char *wt_dst = vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes;
+                    if (!chunk_is_up(gi)) {
+                        if constexpr (Fg == kq_encoding::q4_k) {
+                            moe_dequant_q4k_units_hmx<I8Layout>(buf, g_chunk_units, wt_dst);
+                        } else {
+                            kq_dequantize_units<Fg>(buf, g_chunk_units, wt_dst);
+                        }
+                    } else {
+                        if constexpr (Fu == kq_encoding::q4_k) {
+                            moe_dequant_q4k_units_hmx<I8Layout>(buf, u_chunk_units, wt_dst);
+                        } else {
+                            kq_dequantize_units<Fu>(buf, u_chunk_units, wt_dst);
+                        }
+                    }
+                    if (i + u_inflight < n_my) {
+                        const int64_t gn = w + (i + u_inflight) * n_prods;
+                        pend[i % u_inflight] = udma_push(ring, chunk_src(gn), buf, chunk_bytes_udma(gn));
+                    }
                     __atomic_store_n(&prods[w].produced, idx + 1, __ATOMIC_RELEASE);
                 }
                 while (__atomic_load_n(&stored, __ATOMIC_ACQUIRE) < unsigned(total_out_tasks))
@@ -2687,7 +2723,8 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
     if (!moe_prepare<Fg, I8>(gate_stack, E * F, H) || !moe_prepare<Fu, I8>(up_stack, E * F, H) || !moe_prepare<Fd, I8>(down_stack, E * H, F))
         __builtin_trap();
 #if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_MOE_NO_HMX)
-    const bool try_hmx = (Fg == kq_encoding::q4_k && Fu == kq_encoding::q4_k && T >= 32 && H % 256 == 0 && F % kq_unit_k<Fd>() == 0 && F % 256 == 0 && pool_parts >= 2);
+    const bool try_hmx = (T >= 32 && H % kq_unit_k<Fg>() == 0 && H % kq_unit_k<Fu>() == 0
+                          && H % 256 == 0 && F % kq_unit_k<Fd>() == 0 && F % 256 == 0 && pool_parts >= 2);
 #else
     const bool try_hmx = false;
 #endif
@@ -2757,27 +2794,25 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         for (int64_t sl = 0; sl < T * K; ++sl) s.expert_slots[fill[s.slot_expert[sl]]++] = int32_t(sl);
     }
 #if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_MOE_NO_HMX)
-    if constexpr (Fg == kq_encoding::q4_k && Fu == kq_encoding::q4_k) {
-        if (hmx_vtcm) {
+    if (hmx_vtcm) {
 #if defined(FTT_HEXAGON_Q4K_VRMPY)
-            constexpr bool i8_layout = true;
+        constexpr bool i8_layout = true;
 #else
-            constexpr bool i8_layout = I8;
+        constexpr bool i8_layout = I8;
 #endif
-            const bool ok = moe_hmx_q4k_prefill<i8_layout, Fd>(T, gate_stack, up_stack, down_stack, out_rows, H, E, F, K, hmx_vtcm);
-            hmx_release();
-            if (ok) return;
-            vtcm = q8_0_vtcm();
-            if (!vtcm) __builtin_trap();
-            struct qx_job { int64_t t, h; } qxj{T, H};
-            parallel_parts([](void *opaque, unsigned part, unsigned parts) {
-                const auto &j = *static_cast<const qx_job *>(opaque);
-                moe_rows_scratch &s = g_moe_rows;
-                const float *const x_base = s.x_in();
-                for (int64_t t = j.t * part / parts; t < j.t * (part + 1) / parts; ++t)
-                    moe_quantize_for<Fg, I8>(x_base + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32), s.x_sums + t * (j.h / 32));
-            }, &qxj);
-        }
+        const bool ok = moe_hmx_q4k_prefill<i8_layout, Fg, Fu, Fd>(T, gate_stack, up_stack, down_stack, out_rows, H, E, F, K, hmx_vtcm);
+        hmx_release();
+        if (ok) return;
+        vtcm = q8_0_vtcm();
+        if (!vtcm) __builtin_trap();
+        struct qx_job { int64_t t, h; } qxj{T, H};
+        parallel_parts([](void *opaque, unsigned part, unsigned parts) {
+            const auto &j = *static_cast<const qx_job *>(opaque);
+            moe_rows_scratch &s = g_moe_rows;
+            const float *const x_base = s.x_in();
+            for (int64_t t = j.t * part / parts; t < j.t * (part + 1) / parts; ++t)
+                moe_quantize_for<Fg, I8>(x_base + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32), s.x_sums + t * (j.h / 32));
+        }, &qxj);
     }
 #endif
     // Gate/up panel list (gate then up of each panel), split over the parts by rows reduced, pairs kept whole.

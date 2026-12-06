@@ -33,6 +33,7 @@ from types import SimpleNamespace
 from .sampling import SamplingConfig, sample_logits
 
 _MEMCPY_POOL: ThreadPoolExecutor | None = None
+_PRESTAGE_POOL: ThreadPoolExecutor | None = None
 
 
 def _fast_memmove(dst_addr: int, src_addr: int, nbytes: int) -> None:
@@ -376,13 +377,31 @@ def _wire_session_chains(chain):
     return runs
 
 
+def _is_skippable_suffix(part, is_last_run: bool, flags: int) -> bool:
+    return (
+        is_last_run
+        and (int(flags) & 1) != 0
+        and part.metadata.get("model_part") == "suffix"
+        and int(part.metadata.get("num_hidden_layers", -1)) == 0
+    )
+
+
 def _run_pipeline_chain(runs, first, flags=0, valid=None, ple_rows=None):
     """Execute a chain of HexagonPart runs, using session.launch_chain for multi-part runs."""
+    global _PRESTAGE_POOL
     value = first
     rest = ()
-    for run in runs:
+    n_runs = len(runs)
+    for run_idx, run in enumerate(runs):
         if len(run) == 1:
-            value, *rest = run[0].run(value, flags, valid=valid, ple_rows=ple_rows)
+            part = run[0]
+            if _is_skippable_suffix(part, run_idx == n_runs - 1, flags):
+                part.dsp_us = 0.0
+                part.host_us = 0.0
+                outputs = [part.views[name] for name in part.results]
+                value, *rest = outputs
+                continue
+            value, *rest = part.run(value, flags, valid=valid, ple_rows=ple_rows)
             continue
         p0 = run[0]
         if not getattr(p0, "_aliased_input", False):
@@ -400,7 +419,27 @@ def _run_pipeline_chain(runs, first, flags=0, valid=None, ple_rows=None):
             if "last_row" in p.views:
                 p.views["last_row"].fill_((rows if valid is None else int(valid)) - 1)
             segments.append((p.arguments, p.program | (p_flags << 16)))
-        status, dsp_us, host_us = p0.session.launch_chain(segments)
+        # Overlap CPU memcpy of the next overflow part while the DSP runs this non-overflow chain!
+        prestage_fut = None
+        if run_idx + 1 < n_runs and len(runs[run_idx + 1]) == 1:
+            nxt = runs[run_idx + 1][0]
+            slot = getattr(nxt, "_overflow_slot", None)
+            if (
+                slot is not None
+                and slot["resident"] != nxt._overflow_id
+                and (nxt._overflow_id, nxt.program) in slot["warmed_programs"]
+                and not _is_skippable_suffix(nxt, run_idx + 1 == n_runs - 1, flags)
+                and os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_DIRECT", "1") == "1"
+                and nxt._overflow_nbytes >= (64 << 20)
+            ):
+                if _PRESTAGE_POOL is None:
+                    _PRESTAGE_POOL = ThreadPoolExecutor(max_workers=1)
+                prestage_fut = _PRESTAGE_POOL.submit(nxt._stage_overflow_in)
+        try:
+            status, dsp_us, host_us = p0.session.launch_chain(segments)
+        finally:
+            if prestage_fut is not None:
+                prestage_fut.result()
         if status:
             raise RuntimeError(f"Hexagon chained entry returned {status}.")
         for p in run:
