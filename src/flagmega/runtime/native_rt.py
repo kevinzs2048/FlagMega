@@ -13,7 +13,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-API_VERSION = 1
+API_VERSION = 2
 PLAN_MEASURED, PLAN_PADDING, PLAN_LOGITS = 1, 2, 4
 
 
@@ -39,7 +39,20 @@ def library():
     lib.fmr_plan_prefill.restype = ctypes.c_int
     lib.fmr_plan_prefill.argtypes = (ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_int, ctypes.c_double,
                                      ctypes.c_uint, ctypes.c_void_p, ctypes.c_int)
+    lib.fmr_kv_set_length.restype = ctypes.c_int
+    lib.fmr_kv_set_length.argtypes = (ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                      ctypes.c_void_p)
     return lib
+
+
+def kv_set_length(length, block_size, block_table):
+    """The paged KV cache's position fields after `length` tokens: (seq_lens, slot_mapping) (fmr_kv_set_length)."""
+    table = (ctypes.c_int32 * max(1, len(block_table)))(*[int(b) for b in block_table])
+    seq_lens, slot = ctypes.c_int32(), ctypes.c_int64()
+    if library().fmr_kv_set_length(int(length), int(block_size), table, len(block_table), ctypes.byref(seq_lens),
+                                   ctypes.byref(slot)) != 0:
+        raise ValueError(f"no KV position {length} in {len(block_table)} blocks of {block_size}")
+    return seq_lens.value, slot.value
 
 
 def plan_prefill(n, room, programs, decode_cost=0.0, *, measured=False, padding=False, logits=False):

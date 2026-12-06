@@ -43,3 +43,26 @@ def test_measured_costs_pick_the_cheaper_plan(plan):
 
 def test_one_token_is_a_decode_step(plan):
     assert plan(1, 8192, [(s, 0.0) for s in SIZES], padding=True, logits=True) == [(None, 1)]
+
+
+def test_kv_set_length_llama_layout():
+    # one block of the whole capacity (llama.cpp's layout): the slot is the position
+    for length in (0, 1, 255, 4096, 18431):
+        assert native_rt.kv_set_length(length, 18432, [0]) == (length, length)
+    assert native_rt.kv_set_length(18432, 18432, [0]) == (18432, 18432)  # full: no next slot
+
+
+def test_kv_set_length_paged():
+    assert native_rt.kv_set_length(0, 256, [3, 1, 2]) == (0, 768)
+    assert native_rt.kv_set_length(257, 256, [3, 1, 2]) == (257, 257)
+    assert native_rt.kv_set_length(600, 256, [3, 1, 2]) == (600, 600)
+    assert native_rt.kv_set_length(513, 256, [3, 1, 0]) == (513, 1)
+
+
+def test_kv_set_length_refuses():
+    for args in ((-1, 256, [0]), (257, 256, [0]), (0, 256, [-1]), (10, 0, [0])):
+        try:
+            native_rt.kv_set_length(*args)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {args}")

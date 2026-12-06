@@ -4,5 +4,5 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=${1:-$HERE/libflagmega_rt.so}
-${CC:-cc} -O2 -std=c11 -Wall -Wextra -Werror -fPIC -shared "$HERE/flagmega_rt_plan.c" -lm -o "$OUT"
+${CC:-cc} -O2 -std=c11 -Wall -Wextra -Werror -fPIC -shared "$HERE/flagmega_rt_plan.c" "$HERE/flagmega_rt_kv.c" -lm -o "$OUT"
 echo "built $OUT"
