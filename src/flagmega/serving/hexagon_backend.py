@@ -377,6 +377,132 @@ def _wire_session_chains(chain):
     return runs
 
 
+class HostQwen4SuffixPart:
+    """Host ARM64 NEON execution of a 0-layer Qwen4 output_hc + Q8_0 lm_head suffix artifact.
+
+    Uses zero MCDM dmabuf and zero overflow staging: loads the artifact's rdata.bin once
+    into regular host RAM and runs exact FP32 output_hc + 15-bit int16_block32 Q8_0 GEMV
+    via ``flagmega_host_head.dll`` (~9-13 ms on 12-core ARM64)."""
+
+    _dll_cache = None
+
+    @classmethod
+    def _load_dll(cls):
+        if cls._dll_cache is not None:
+            return cls._dll_cache
+        candidates = []
+        env_path = os.environ.get("FLAGMEGA_HEXAGON_HOST_HEAD_LIBRARY")
+        if env_path:
+            candidates.append(Path(env_path))
+        host_lib = os.environ.get("FLAGMEGA_HEXAGON_HOST_LIBRARY")
+        if host_lib:
+            candidates.append(Path(host_lib).parent / "flagmega_host_head.dll")
+        for cand in candidates:
+            if cand.is_file():
+                dll = ctypes.CDLL(str(cand), winmode=0) if os.name == "nt" else ctypes.CDLL(str(cand))
+                dll.flagmega_qwen4_host_suffix.argtypes = [
+                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_float,
+                ]
+                dll.flagmega_qwen4_host_suffix.restype = ctypes.c_int32
+                cls._dll_cache = dll
+                return dll
+        raise FileNotFoundError(
+            f"flagmega_host_head.dll not found in {[str(c) for c in candidates]}. "
+            "Set FLAGMEGA_HEXAGON_HOST_HEAD_LIBRARY or build flagmega_host_head_win.cpp."
+        )
+
+    def __init__(self, index, artifact, *, shared_weights=None):
+        import numpy as np
+        import torch
+
+        self.index = index
+        self.artifact = Path(artifact)
+        self.manifest = json.loads((self.artifact / "artifact.json").read_text())
+        self.metadata = self.manifest["metadata"]
+        self.session = None
+        self.program = -1
+        self.capacity = None
+        self.first_name = "hidden"
+        self.results = ["logits", "next_token"]
+        self.dsp_us = 0.0
+        self.host_us = 0.0
+
+        self.hc_count = int(self.metadata["hc_count"])
+        self.hidden = int(self.metadata["hidden_size"])
+        self.hc_width = int(self.metadata["hc_width"])
+        self.vocab = int(self.metadata["vocab_size"])
+        self.eps = 1e-6
+
+        if shared_weights is not None:
+            self._rdata = shared_weights._rdata
+            self._offsets = shared_weights._offsets
+            self.hc_low_rank = shared_weights.hc_low_rank
+        else:
+            rdata_idx = json.loads((self.artifact / self.manifest["rdata"]["index"]).read_text())
+            entries = rdata_idx["entries"]
+            off_norm = off_down = off_up = off_lm = None
+            low_rank = 256
+            for e in entries:
+                buf_name = e["buffer"]
+                if "output_hc_down" in buf_name:
+                    off_down = int(e["offset"])
+                    low_rank = int(e["shape"][0]) * 32
+                elif "output_hc_up" in buf_name:
+                    off_up = int(e["offset"])
+                elif "w_lm_head_weight" in buf_name or "w_model_embed_tokens_weight" in buf_name:
+                    off_lm = int(e["offset"])
+                elif int(e["nbytes"]) == self.hc_width * 4 and off_norm is None:
+                    off_norm = int(e["offset"])
+            if None in (off_norm, off_down, off_up, off_lm):
+                raise RuntimeError(f"Could not locate Qwen4 output_hc/lm_head rdata entries in {self.artifact}")
+            self._rdata = np.fromfile(self.artifact / self.manifest["rdata"]["image"], dtype=np.uint8)
+            self._offsets = (off_norm, off_down, off_up, off_lm)
+            self.hc_low_rank = low_rank
+
+        self._dll = self._load_dll()
+        self._logits_np = np.zeros((1, self.vocab), dtype=np.float32)
+        self._token_np = np.zeros((1,), dtype=np.int32)
+        self._logits_t = torch.from_numpy(self._logits_np)
+        self._token_t = torch.from_numpy(self._token_np)
+        self.views = {"logits": self._logits_t, "next_token": self._token_t}
+
+    def run(self, first, flags=0, valid=None, ple_rows=None):
+        if (int(flags) & 1) != 0:
+            self.dsp_us = 0.0
+            self.host_us = 0.0
+            return [self._logits_t, self._token_t]
+        t0 = time.perf_counter()
+        rows = int(self.metadata.get("tokens_per_call", 1))
+        row_idx = (rows if valid is None else int(valid)) - 1
+        row_t = first.reshape(rows, self.hc_width)[row_idx].contiguous()
+        base = int(self._rdata.ctypes.data)
+        off_norm, off_down, off_up, off_lm = self._offsets
+        top1 = self._dll.flagmega_qwen4_host_suffix(
+            int(row_t.data_ptr()),
+            base + off_norm,
+            base + off_down,
+            base + off_up,
+            base + off_lm,
+            int(self._logits_np.ctypes.data),
+            self.hc_count,
+            self.hidden,
+            self.hc_low_rank,
+            self.vocab,
+            self.eps,
+        )
+        self._token_np[0] = int(top1)
+        self.dsp_us = 0.0
+        self.host_us = (time.perf_counter() - t0) * 1e6
+        return [self._logits_t, self._token_t]
+
+    def reset(self):
+        return None
+
+    def close(self):
+        return None
+
+
 def _is_skippable_suffix(part, is_last_run: bool, flags: int) -> bool:
     return (
         is_last_run
@@ -456,7 +582,7 @@ class HexagonPipelineBackend:
     """The serving backend interface (append/sample/rewind/reset/info/close) on cDSP sessions."""
 
     def __init__(self, parts, *, prefill=(), session_groups=None, sampling=SamplingConfig(), ple_checkpoint=None,
-                 host_embedding_checkpoint=None, overflow_parts=()):
+                 host_embedding_checkpoint=None, overflow_parts=(), host_suffix=None):
         """``parts``: pipelined artifact directories in order, or (artifact, library)
         pairs; ``prefill``: optional prefill chunk artifacts, one per part, or
         several such sets (one chunk size each). ``session_groups``: optional
@@ -537,7 +663,22 @@ class HexagonPipelineBackend:
                     # stays completely unfragmented for the largest part (e.g. 1.55 GB Q6_K/MoE parts).
                     rdata_bufs = {}
                     rdata_preloaded = False
-                    overflow_set = {int(i) for i in (overflow_parts or ())}
+                    use_host_suffix = (
+                        bool(host_suffix)
+                        if host_suffix is not None
+                        else os.environ.get("FLAGMEGA_HEXAGON_HOST_SUFFIX", "0") == "1"
+                    )
+                    host_suffix_set = set()
+                    if use_host_suffix:
+                        for idx in g_indices:
+                            m_hs = json.loads((parsed_parts[idx][0] / "artifact.json").read_text())["metadata"]
+                            if (
+                                m_hs.get("model_type") == "qwen4_moe"
+                                and m_hs.get("model_part") == "suffix"
+                                and int(m_hs.get("num_hidden_layers", -1)) == 0
+                            ):
+                                host_suffix_set.add(idx)
+                    overflow_set = {int(i) for i in (overflow_parts or ())} - host_suffix_set
                     group_ov = [idx for idx in g_indices if idx in overflow_set]
                     ov_slot = None
                     ov_hosts = {}
@@ -567,7 +708,7 @@ class HexagonPipelineBackend:
                                     rdata_bufs[idx] = slot_buf
                     if os.environ.get("FLAGMEGA_HEXAGON_DELAYED_MMAP") != "1":
                         for idx in g_indices:
-                            if idx in overflow_set:
+                            if idx in overflow_set or idx in host_suffix_set:
                                 continue
                             artifact = parsed_parts[idx][0]
                             manifest = json.loads((artifact / "artifact.json").read_text())
@@ -577,7 +718,7 @@ class HexagonPipelineBackend:
                     else:
                         rdata_preloaded = True
                         for idx in g_indices:
-                            if idx in overflow_set:
+                            if idx in overflow_set or idx in host_suffix_set:
                                 continue
                             artifact = parsed_parts[idx][0]
                             manifest = json.loads((artifact / "artifact.json").read_text())
@@ -593,6 +734,8 @@ class HexagonPipelineBackend:
                     if os.environ.get("FLAGMEGA_HEXAGON_DELAYED_MMAP") == "1":
                         max_scratch = {}
                         for idx in g_indices:
+                            if idx in host_suffix_set:
+                                continue
                             arts = [parsed_parts[idx][0]] + [Path(s[idx]) for s in sets]
                             for art in arts:
                                 m = json.loads((art / "artifact.json").read_text())
@@ -609,6 +752,11 @@ class HexagonPipelineBackend:
                     shared_dummy_paged = {}
                     for local_i, idx in enumerate(g_indices):
                         artifact = parsed_parts[idx][0]
+                        if idx in host_suffix_set:
+                            built_parts[idx] = HostQwen4SuffixPart(idx, artifact)
+                            group_pos[idx] = (len(g_indices), local_i)
+                            group_shared_pools[idx] = shared_pools
+                            continue
                         is_ov = idx in ov_hosts
                         built_parts[idx] = HexagonPart(
                             idx, artifact, None, program=local_i, session=sess,
@@ -627,6 +775,9 @@ class HexagonPipelineBackend:
                 for number, artifacts in enumerate(sets):
                     chain = []
                     for index, artifact in enumerate(artifacts):
+                        if isinstance(self.parts[index], HostQwen4SuffixPart):
+                            chain.append(HostQwen4SuffixPart(index, artifact, shared_weights=self.parts[index]))
+                            continue
                         g_size, local_i = group_pos[index]
                         prog = (1 + number) * g_size + local_i
                         part = HexagonPart(
@@ -686,7 +837,7 @@ class HexagonPipelineBackend:
         self._decode_runs = _wire_session_chains(self.parts)
         self._prefill_runs = {size: _wire_session_chains(chain) for size, chain in self.prefill_sets.items()}
         # Single-session pipeline owns the DSP: set KEEP_VTCM (bit 1) to avoid ~120 us/tok VTCM acquire+release.
-        unique_sessions = len({id(p.session) for p in self.parts})
+        unique_sessions = len({id(p.session) for p in self.parts if p.session is not None})
         self._keep_vtcm_flag = 2 if unique_sessions == 1 else 0
         # A prompt's last piece runs padded in a larger chunk only when every
         # prefill program honors the valid-rows launch flag.
@@ -718,7 +869,11 @@ class HexagonPipelineBackend:
         self._lazy_logits_parts = set()
         if os.environ.get("FLAGMEGA_HEXAGON_LAZY_LOGITS", "1") == "1":
             for tail_part in [self.parts[-1], *(c[-1] for c in self.prefill_sets.values())]:
-                if len(tail_part.results) >= 2 and getattr(tail_part.session._host, "fmh_sync_range", None) is not None:
+                if (
+                    tail_part.session is not None
+                    and len(tail_part.results) >= 2
+                    and getattr(tail_part.session._host, "fmh_sync_range", None) is not None
+                ):
                     tail_part.session.set_host_access(tail_part.buffer(tail_part.results[0]), False)
                     self._lazy_logits_parts.add(id(tail_part))
         self._ple_table = None
@@ -932,7 +1087,7 @@ class HexagonPipelineBackend:
     def info(self):
         import torch
         self._require_open()
-        unique_sessions = len({id(p.session) for p in self.parts})
+        unique_sessions = len({id(p.session) for p in self.parts if p.session is not None})
         return {"backend": "flagmega", "device": "hexagon-v73",
                 "prefill": (f"chunks of {', '.join(map(str, self.prefill_sets))}" if self.prefill_sets
                             else "compiled_token_scan"),
