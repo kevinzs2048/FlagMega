@@ -43,6 +43,16 @@ def transform(text, chunks):
         assert off % SIZE[t] == 0
         return f"reinterpret_cast<{t} *>(ftt_rdata_chunk[{k - 1}] + {off}LL)"
     text, nref = REF.subn(sub, text)
+    # Any other address arithmetic on rdata (another cast type, a runtime offset, indexing) would still point into
+    # the head chunk: refuse the source rather than emit a library that reads the wrong bytes.
+    bad = []
+    for m in re.finditer(r"reinterpret_cast<([^>]*?) ?\*>\(rdata\)\s*\+\s*(\d+)LL", text):
+        if m.group(1) not in SIZE or int(m.group(2)) * SIZE[m.group(1)] >= chunks[0][1]:
+            bad.append(m.group(0))
+    bad += [m.group(0) for m in re.finditer(r"reinterpret_cast<[^>]*\*>\(rdata\)\s*\+\s*[^\d\s]\S*", text)]
+    bad += [m.group(0) for m in re.finditer(r"(?<![\w>])rdata\s*[+\[]", text)]
+    if bad:
+        raise SystemExit(f"unsupported rdata address forms ({len(bad)}), e.g. {bad[:3]}")
     head = "#include <ftt/arch/hexagon/pool.h>\n"
     assert text.count(head) >= 1
     text = text.replace(head, head + f"static unsigned char *ftt_rdata_chunk[{nch}];\n", 1)

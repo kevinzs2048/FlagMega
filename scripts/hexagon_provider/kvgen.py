@@ -29,7 +29,8 @@ for i in range(3):
             return f"((((attention_layer_id * 2LL) * {blocks}LL + physical_block)\n                      * 256LL"
         t, n2 = pat2.subn(s2, t)
         t, n3 = re.subn(r"\+ 256LL \* 4LL\s*\* 256LL;", f"+ {blocks}LL * 256LL * 4LL * 256LL;", t)
-        assert (n1, n2, n3) == (7, 2, 1), (p, n1, n2, n3)
+        k = n3  # one copy per attention function variant (mixed-quant builds have several)
+        assert k >= 1 and (n1, n2, n3) == (7 * k, 2 * k, k), (p, n1, n2, n3)
         t = "#define FTT_KV_LLAMA_LAYOUT 1\n" + t
         q = d / p.parent.name / p.name
         q.parent.mkdir(parents=True, exist_ok=True)
