@@ -27,15 +27,25 @@ template <int HeadDim, int BlockSize, int KvHeads, int Layers, int Blocks, int M
 struct attention_geometry {
     static_assert(HeadDim % 64 == 0, "head_dim must fill FP16 HVX vectors");
     static constexpr int vectors = HeadDim / 64;
+#if defined(FTT_KV_LLAMA_LAYOUT)
+    // llama.cpp layout: per layer a K tensor then a V tensor of all cells ([layer][K/V][block][cell][kv][d]).
+    static constexpr int64_t value_offset = int64_t(Blocks) * BlockSize * KvHeads * HeadDim;
+#else
     static constexpr int64_t value_offset = int64_t(BlockSize) * KvHeads * HeadDim;
+#endif
 
     // The key row of `token` (clamped physical block, as the template clamps it).
     static const _Float16 *key(const _Float16 *cache, const int *block_table, int64_t layer, int64_t kv_head,
                                int64_t token) {
         int64_t physical = block_table[token / BlockSize];
         physical = physical < 0 ? 0 : (physical > Blocks - 1 ? Blocks - 1 : physical);
+#if defined(FTT_KV_LLAMA_LAYOUT)
+        return cache + ((((layer * 2) * Blocks + physical) * BlockSize + token % BlockSize) * KvHeads + kv_head)
+                           * HeadDim;
+#else
         return cache + ((((physical * Layers + layer) * 2) * BlockSize + token % BlockSize) * KvHeads + kv_head)
                            * HeadDim;
+#endif
     }
 
     // L2 prefetch of the key (value: + value_offset) rows of tokens [token, token + count) within token's block:
