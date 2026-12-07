@@ -21,7 +21,7 @@ from pathlib import Path
 SIZES = "320,288,256,224,192,160,128,96,64,32,16,8,4,2"
 
 
-def build_one(gguf, layers, out, role, prefill, num_blocks, block_size=256):
+def build_one(gguf, layers, out, role, prefill, num_blocks, block_size=256, all_logits=False):
     """One artifact: import the layer range, compile for hexagon-v73, write the executable artifact."""
     from flagmega.artifacts import write_artifact
     from flagmega.compiler import Compiler
@@ -32,8 +32,9 @@ def build_one(gguf, layers, out, role, prefill, num_blocks, block_size=256):
     options = dict(layers=layers, num_blocks=num_blocks, block_size=block_size, part=role,
                    numerics="hexagon-v73-prefill-fp16-softmax" if prefill else "hexagon-v73-decode")
     if prefill:
-        # A prefill chunk ends in its last row's logits, so a prompt never needs a decode step.
-        options.update(execution_phase="prefill", num_tokens=prefill, last_logits=role == "suffix")
+        # A prefill chunk ends in its last row's logits, so a prompt never needs a decode step (all_logits: every
+        # row's, for perplexity runs; the last row is then the chunk's last row of that output).
+        options.update(execution_phase="prefill", num_tokens=prefill, last_logits=role == "suffix" and not all_logits)
     module = Qwen35DenseImporter(checkpoint, **options).import_module()
     compiled = Compiler(CompileOptions(target="hexagon-v73", bufferize_opt_level="fast")).compile(module).module
     write_artifact(compiled, out, target="hexagon-v73", checkpoint=checkpoint, emit_executable=True,
@@ -61,13 +62,15 @@ def main():
                              "llama.cpp's KV tensors ([layer][K/V][cell][kv head][dim]), so a ggml host owns the KV")
     parser.add_argument("--jobs", type=int, default=2,
                         help="artifacts compiled at once (each holds one rdata image, up to 1.8 GB, until linked)")
+    parser.add_argument("--all-logits", action="store_true",
+                        help="prefill chunks of the last part return every row's logits (perplexity), not the last row's")
     parser.add_argument("--one", nargs=6, metavar=("LAYERS", "OUT", "ROLE", "PREFILL", "NUM_BLOCKS", "BLOCK_SIZE"),
                         help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.one:
         layers, out, role, prefill, blocks, block_size = args.one
         build_one(args.gguf, tuple(int(x) for x in layers.split(":")), Path(out), role, int(prefill), int(blocks),
-                  int(block_size))
+                  int(block_size), args.all_logits)
         return 0
 
     blocks, block_size = (1, 256 * args.num_blocks) if args.kv_layout == "llama" else (args.num_blocks, 256)
@@ -101,7 +104,8 @@ def main():
         with open(f"{out}.log", "w") as log:
             code = subprocess.call([sys.executable, __file__, "--gguf", str(args.gguf), "--out", str(args.out),
                                     "--one", ":".join(map(str, layers)), str(out), role, str(prefill),
-                                    str(blocks), str(block_size)], stdout=log, stderr=subprocess.STDOUT)
+                                    str(blocks), str(block_size)] + (["--all-logits"] if args.all_logits else []),
+                                   stdout=log, stderr=subprocess.STDOUT)
         if code == 0:
             share(out)
         print(f"{out.name}: {'ok' if code == 0 else f'FAILED (exit {code}, see {out}.log)'} "

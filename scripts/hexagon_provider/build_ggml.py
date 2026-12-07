@@ -39,6 +39,8 @@ def main():
     ap.add_argument("--context", type=int, default=18432, help="KV cells per sequence (a multiple of 256)")
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--from-step", type=int, default=1, choices=(1, 2))
+    ap.add_argument("--all-logits", action="store_true",
+                    help="the last part's prefill chunks return every row's logits (llama-perplexity); use small sizes")
     args = ap.parse_args()
     if args.context % 256:
         raise SystemExit("--context must be a multiple of 256")
@@ -51,7 +53,8 @@ def main():
         t = step("1. FlagMega artifacts")
         subprocess.run([sys.executable, str(BUILD), "--gguf", str(gguf), "--out", str(out), "--parts", args.parts,
                         "--prefill-sizes", args.prefill_sizes, "--num-blocks", str(args.context // 256),
-                        "--kv-layout", "llama", "--jobs", str(args.jobs)], check=True)
+                        "--kv-layout", "llama", "--jobs", str(args.jobs)] + (["--all-logits"] if args.all_logits else []),
+                       check=True)
         print(f"   {time.time() - t:.0f} s", flush=True)
 
     from flagmega.export.ggml_hexagon import GgufFile, declared_names, library_chunks, main as export_main, \
