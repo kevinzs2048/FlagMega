@@ -548,6 +548,9 @@ class GGUFCheckpoint:
     """
 
     _QWEN_PREFIX = "model.language_model."
+    # Packed builds reference the GGUF in place (absolute path + SHA-256 in the rdata index) instead of copying it into
+    # every artifact: the file is read-only model data that ggml loads anyway.
+    references_sources = True
     _QUANTIZED = frozenset({
         "Q4_0",
         "Q4_1",

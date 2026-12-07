@@ -760,6 +760,8 @@ def _pack_rdata_cached(
             for path in (image, index_path, staging / "cache.json"):
                 path.chmod(0o444)
             for source in index.get("sources", []):
+                if "external" in source:
+                    continue
                 path = staging / source["path"]
                 before = _verified_snapshot_identity(path, source["sha256"], require_existing=readonly_source is not None)
                 path.chmod(0o444)
@@ -795,6 +797,8 @@ def _pack_rdata_cached(
         _clone_file(entry / "rdata.bin", destination / "rdata.bin")
     _clone_file(entry / "rdata.index.json", destination / "rdata.index.json")
     for source in index.get("sources", []):
+        if "external" in source:
+            continue
         target = destination / source["path"]
         target.parent.mkdir(parents=True, exist_ok=True)
         original = entry / source["path"]

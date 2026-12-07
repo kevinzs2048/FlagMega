@@ -79,16 +79,18 @@ def test_gguf_preserves_packed_storage_and_scalar_semantics(checkpoint):
     assert torch.all(checkpoint.load_tensor("blk.0.attn_norm.weight") == 1.25)
 
 
-def test_gguf_compile_copies_quantized_ranges_without_materializing(checkpoint, tmp_path):
+def test_gguf_compile_references_quantized_ranges_without_materializing(checkpoint, tmp_path):
     imported = Qwen35Layer0Importer(checkpoint).import_module()
     assert imported.node_map["gated_delta_net"].attrs["value_head_order"] == "tiled"
     module = Compiler(CompileOptions(target="nvidia-sm120")).compile(imported).module
     assets = tmp_path / "assets"
     index = pack_rdata(module, checkpoint, assets)
     # GGUFCheckpoint has source_file_digest: the index records each weight's GGUF byte range (v5) and the runtime
-    # fuses those ranges from the source snapshot, whose digest is the GGUF's.
+    # fuses those ranges from the GGUF itself, referenced by absolute path and digest (no copy in the artifact).
     assert index["schema"] == "flagmega.rdata-index/v5"
-    assert [source["sha256"] for source in index["sources"]] == [checkpoint.source_file_digest(checkpoint.path)]
+    assert index["sources"] == [{"external": str(checkpoint.path.resolve()), "nbytes": checkpoint.path.stat().st_size,
+                                 "sha256": checkpoint.source_file_digest(checkpoint.path)}]
+    assert not (assets / "sources").exists()
     from flagmega.runtime.source_rdata import load_source_rdata
     pool = load_source_rdata(assets, index, module, chip=0, device="cpu").numpy().tobytes()
     programs = {program["buffer"]: program for program in index["programs"]}
@@ -108,6 +110,17 @@ def test_gguf_compile_copies_quantized_ranges_without_materializing(checkpoint, 
             copied += 1
     assert copied == 9
     assert Sm120Capability.from_data(Sm120Capability().to_data()) == Sm120Capability()
+    # The reference is checked at load: a changed or moved GGUF is refused, never read.
+    from flagmega.artifacts.rdata import verify_rdata
+    verify_rdata(assets, module=module)
+    data = bytearray(checkpoint.path.read_bytes())
+    data[-1] ^= 1
+    checkpoint.path.write_bytes(bytes(data))
+    with pytest.raises(ArtifactError, match="source hash mismatch"):
+        verify_rdata(assets, module=module)
+    checkpoint.path.rename(checkpoint.path.with_suffix(".moved"))
+    with pytest.raises(ArtifactError, match="missing"):
+        verify_rdata(assets, module=module)
 
 
 def test_gguf_scalar_ranges_only_for_untransformed_values(checkpoint):

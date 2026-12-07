@@ -637,7 +637,33 @@ def prepare_programs(module, checkpoint, buffers, destination, *, readonly_sourc
         program = build_program(buffer, recipe.node_map, buffer.weight_key, getter)
         if program is not None:
             programs.append(program)
+    if getattr(checkpoint, "references_sources", False):
+        return _reference_programs(programs, checkpoint)
     return _snapshot_programs(programs, checkpoint, destination, require_reflink=require_reflink)
+
+
+def _number_sources(programs, paths):
+    source_indices = {path: index for index, path in enumerate(paths)}
+    for program in programs:
+        for operand in program["operands"]:
+            operand["source"] = source_indices[operand.pop("path")]
+
+
+def _reference_programs(programs, checkpoint):
+    """Record the checkpoint files by absolute path and digest instead of snapshotting them into the artifact."""
+    paths = sorted({operand["path"] for p in programs for operand in p["operands"]})
+    sources = []
+    for name in paths:
+        source = Path(name).resolve()
+        stat = source.stat()
+        before = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+        digest = checkpoint.source_file_digest(Path(name))
+        stat = source.stat()
+        if before != (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns):
+            raise ArtifactError(f"Source {source} changed while recording its digest.")
+        sources.append({"external": str(source), "nbytes": before[2], "sha256": digest})
+    _number_sources(programs, paths)
+    return programs, sources
 
 
 def _snapshot_programs(programs, checkpoint, destination, *, require_reflink=False):
@@ -680,11 +706,26 @@ def _snapshot_programs(programs, checkpoint, destination, *, require_reflink=Fal
                 raise ArtifactError(f"Readonly source snapshot changed while publishing: {path}.")
             remember_snapshot_digest(path, source["sha256"], relocated)
             sources.append(source)
-    source_indices = {path: index for index, path in enumerate(paths)}
-    for program in programs:
-        for operand in program["operands"]:
-            operand["source"] = source_indices[operand.pop("path")]
+    _number_sources(programs, paths)
     return programs, sources
+
+
+def source_file(root, source):
+    """Path of one rdata source. A source is a snapshot inside the artifact ("path", relative to its assets) or, for a
+    checkpoint referenced in place (GGUFCheckpoint.references_sources), the checkpoint file itself ("external", an
+    absolute path). Both record the file's SHA-256 and size; loading checks them, so a moved or changed file fails."""
+    if not isinstance(source, Mapping):
+        raise ArtifactError("Rdata source descriptor is invalid.")
+    external = source.get("external")
+    if external is not None:
+        if "path" in source or not isinstance(external, str) or not os.path.isabs(external):
+            raise ArtifactError("Rdata external source must name one absolute file and no snapshot.")
+        return Path(external)
+    return resolve_artifact_path(root, str(source.get("path", "")))
+
+
+def source_name(source):
+    return source.get("external") or source.get("path")
 
 
 def component_layouts(buffer, chip):
@@ -745,7 +786,7 @@ def validate_source_layout(root, index, module, *, segment, verify_bytes, reuse_
     for source in sources:
         if not isinstance(source, dict) or not _valid_digest(source.get("sha256")):
             raise ArtifactError("Rdata source digest is invalid.")
-        path = resolve_artifact_path(root, str(source.get("path", "")))
+        path = source_file(root, source)
         if not path.is_file() or path.stat().st_size != source.get("nbytes") or path in paths:
             raise ArtifactError("Rdata source snapshot is missing, duplicated or has an invalid size.")
         paths.append(path)
@@ -835,7 +876,7 @@ def validate_source_layout(root, index, module, *, segment, verify_bytes, reuse_
             actual = (verified_source_digest(path, source["sha256"], hash_file)
                       if reuse_source_proofs else hash_file(path))
             if actual != source["sha256"]:
-                raise ArtifactError(f"Rdata source hash mismatch: {source['path']}.")
+                raise ArtifactError(f"Rdata source hash mismatch: {source_name(source)}.")
         with ThreadPoolExecutor(max_workers=min(32, max(1, len(sources)))) as workers:
             list(workers.map(audit, zip(paths, sources, strict=True)))
         from flagmega.artifacts.rdata import _verify_chunk_hashes

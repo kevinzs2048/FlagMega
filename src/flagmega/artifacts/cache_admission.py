@@ -79,13 +79,14 @@ def rebind_rdata_cache_entry(module, checkpoint, cache_dir, historical_key_data)
             raise ArtifactError(f"Missing or changed verified checkpoint proof for {name}.")
         source_identities[path] = before
     paths = [original/"rdata.bin", original/"rdata.index.json"]
-    paths.extend(resolve_artifact_path(original, s["path"]) for s in index["sources"])
+    snapshot_sources = [s for s in index["sources"] if "external" not in s]
+    paths.extend(resolve_artifact_path(original, s["path"]) for s in snapshot_sources)
     identities = {p:file_identity(p) for p in paths}
     if any(p.stat().st_mode & 0o222 for p in paths):
         raise ArtifactError("Cache admission requires immutable input files.")
     def missing_snapshot_proof(path):
         raise ArtifactError(f"Cache snapshot needs an independent byte audit: {path}.")
-    for snapshot in index["sources"]:
+    for snapshot in snapshot_sources:
         path = resolve_artifact_path(original, snapshot["path"])
         verified_source_digest(path, snapshot["sha256"], missing_snapshot_proof)
 
@@ -102,7 +103,7 @@ def rebind_rdata_cache_entry(module, checkpoint, cache_dir, historical_key_data)
     try:
         # Use the ordinary publisher's independent reflinks and snapshot proof
         # transfer. The original cache's inode and ctime remain unchanged.
-        snapshots = {resolve_artifact_path(original, s["path"]):s["sha256"] for s in index["sources"]}
+        snapshots = {resolve_artifact_path(original, s["path"]):s["sha256"] for s in snapshot_sources}
         for path in paths:
             target = staging / path.relative_to(original)
             target.parent.mkdir(parents=True, exist_ok=True)
