@@ -275,11 +275,12 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
     lines += records
     out = decode / "assets" / "ggml"
     out.mkdir(parents=True, exist_ok=True)
-    (out / "init.bin").write_bytes(bytes(init))
-    (out / "derived.bin").write_bytes(bytes(derived))
-    tmp = out / "manifest.txt.tmp"
-    tmp.write_text("\n".join(lines) + "\n")
-    tmp.replace(out / "manifest.txt")
+    # Each file replaced, never rewritten in place: a build copied with hard links (cp -al) shares these inodes.
+    for name, data in (("init.bin", bytes(init)), ("derived.bin", bytes(derived)),
+                       ("manifest.txt", ("\n".join(lines) + "\n").encode())):
+        tmp = out / (name + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(out / name)
     n_w = sum(1 for _, _, name in named if name is not None)
     print(f"{out}/manifest.txt: {len(artifacts)} programs, {n_w} weights, {len(named) - n_w} derived "
           f"({len(derived)} B), {len(chunks)} chunks, library {crc:08x}")
