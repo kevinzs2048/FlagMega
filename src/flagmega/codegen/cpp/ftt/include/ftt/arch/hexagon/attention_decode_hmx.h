@@ -484,8 +484,8 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
     }
     const bool prescaled = true;
     const float eff_scale = 1.0f;
-#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    // v79/v81 fast path: HVX-vectorized Q^T packing via vdeal + transpose32 with per-head overflow-safe pre-scaling.
+#if (defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)) || !defined(FTT_ATTN_DEC_SCALAR_QT)
+    // HVX-vectorized Q^T packing via vdeal + transpose32 with per-head overflow-safe pre-scaling.
     const HVX_Vector vz = Q6_V_vzero();
     for (unsigned kv = 0; kv < kv_heads; ++kv)
         for (unsigned m = 0; m < DT / 2; ++m) {
