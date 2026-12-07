@@ -37,14 +37,42 @@ _PRESTAGE_POOL: ThreadPoolExecutor | None = None
 _PLE_PREFETCH_POOL: ThreadPoolExecutor | None = None
 
 
+_NT_COPY_FN = None
+_NT_COPY_PROBED = False
+
+
+def _get_nt_copy_fn():
+    """Return ctypes callable `flagmega_fast_copy_nt(dst, src, nbytes, workers)` if available."""
+    global _NT_COPY_FN, _NT_COPY_PROBED
+    if _NT_COPY_PROBED:
+        return _NT_COPY_FN
+    _NT_COPY_PROBED = True
+    try:
+        dll = HostQwen4SuffixPart._dll_cache
+        if dll is None:
+            dll = HostQwen4SuffixPart._load_dll()
+        fn = getattr(dll, "flagmega_fast_copy_nt", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            fn.restype = None
+            _NT_COPY_FN = fn
+    except Exception:
+        _NT_COPY_FN = None
+    return _NT_COPY_FN
+
+
 def _fast_memmove(dst_addr: int, src_addr: int, nbytes: int, *, max_workers: int | None = None) -> None:
-    """Multi-threaded memcpy for large overflow rdata staging (>= 64 MiB)."""
+    """Multi-threaded non-temporal memcpy for large overflow rdata staging (>= 64 MiB)."""
     if nbytes < (64 << 20):
         ctypes.memmove(dst_addr, src_addr, nbytes)
         return
     global _MEMCPY_POOL
     default_w = min(8, os.cpu_count() or 4)
     workers = default_w if max_workers is None else max(1, min(default_w, int(max_workers)))
+    nt_copy = _get_nt_copy_fn() if os.environ.get("FLAGMEGA_HEXAGON_NT_COPY", "1") != "0" else None
+    if nt_copy is not None:
+        nt_copy(dst_addr, src_addr, nbytes, workers)
+        return
     if workers <= 1:
         ctypes.memmove(dst_addr, src_addr, nbytes)
         return
@@ -267,10 +295,14 @@ class HexagonPart:
     def buffer(self, name):
         return self.arguments[self._signature.index(name)][0]
 
-    def _stage_overflow_in(self, *, max_workers=None):
+    def _stage_overflow_in(self, *, max_workers=None, from_bg: bool = False):
         slot = getattr(self, "_overflow_slot", None)
         if slot is None:
             return
+        if not from_bg:
+            fut = slot.pop("inflight", None)
+            if fut is not None:
+                fut.result()
         if slot["resident"] != self._overflow_id:
             buf = slot["buffer"]
             nbytes = self._overflow_nbytes
@@ -315,6 +347,11 @@ class HexagonPart:
         return [self.views[name] for name in self.results]
 
     def reset(self):
+        slot = getattr(self, "_overflow_slot", None)
+        if slot is not None:
+            fut = slot.pop("inflight", None)
+            if fut is not None:
+                fut.result()
         buffers = {name: buffer for (buffer, _), name in zip(self.arguments, self._signature)}
         for name, value in self._initial.items():
             self.session.set_host_access(buffers[name], True)
@@ -322,6 +359,11 @@ class HexagonPart:
             self.session.set_host_access(buffers[name], False)
 
     def close(self):
+        slot = getattr(self, "_overflow_slot", None)
+        if slot is not None:
+            fut = slot.pop("inflight", None)
+            if fut is not None:
+                fut.result()
         if self._owns_session:
             self.session.close()
 
@@ -517,12 +559,41 @@ def _is_skippable_suffix(part, is_last_run: bool, flags: int) -> bool:
     )
 
 
+def _maybe_start_prestage(target_part, is_last_run: bool, flags: int):
+    """Kick off async background prestaging into target_part's shared overflow slot."""
+    global _PRESTAGE_POOL
+    slot = getattr(target_part, "_overflow_slot", None)
+    if (
+        slot is None
+        or slot.get("inflight") is not None
+        or slot["resident"] == target_part._overflow_id
+        or (target_part._overflow_id, target_part.program) not in slot["warmed_programs"]
+        or _is_skippable_suffix(target_part, is_last_run, flags)
+        or os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_DIRECT", "1") != "1"
+        or os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_PRESTAGE", "1") == "0"
+        or target_part._overflow_nbytes < (64 << 20)
+    ):
+        return None
+    if _PRESTAGE_POOL is None:
+        _PRESTAGE_POOL = ThreadPoolExecutor(max_workers=1)
+    pw_env = os.environ.get("FLAGMEGA_HEXAGON_PRESTAGE_WORKERS", "").strip()
+    pw = int(pw_env) if pw_env else None
+    fut = _PRESTAGE_POOL.submit(target_part._stage_overflow_in, max_workers=pw, from_bg=True)
+    slot["inflight"] = fut
+    return fut
+
+
 def _run_pipeline_chain(runs, first, flags=0, valid=None, ple_rows=None):
     """Execute a chain of HexagonPart runs, using session.launch_chain for multi-part runs."""
-    global _PRESTAGE_POOL
     value = first
     rest = ()
     n_runs = len(runs)
+    ov_indices = [
+        i for i, r in enumerate(runs)
+        if len(r) == 1 and getattr(r[0], "_overflow_slot", None) is not None
+    ]
+    first_ov = runs[ov_indices[0]][0] if len(ov_indices) >= 2 else None
+    last_ov_idx = ov_indices[-1] if len(ov_indices) >= 2 else -1
     for run_idx, run in enumerate(runs):
         if len(run) == 1:
             part = run[0]
@@ -533,6 +604,12 @@ def _run_pipeline_chain(runs, first, flags=0, valid=None, ple_rows=None):
                 value, *rest = outputs
                 continue
             value, *rest = part.run(value, flags, valid=valid, ple_rows=ple_rows)
+            # On non-final prefill chunks (flags & 1: host suffix skipped), start prestaging the
+            # first overflow part right after the last overflow part finishes (overlaps p17 + next
+            # chunk's Chain 1 with zero CPU suffix contention!). On decode, let HostQwen4SuffixPart
+            # use 100% of CPU DRAM bandwidth solo, then prestage during Chain 1 / Chain 2.
+            if run_idx == last_ov_idx and first_ov is not None and (int(flags) & 1) != 0:
+                _maybe_start_prestage(first_ov, False, flags)
             continue
         p0 = run[0]
         if not getattr(p0, "_aliased_input", False):
@@ -551,29 +628,9 @@ def _run_pipeline_chain(runs, first, flags=0, valid=None, ple_rows=None):
                 p.views["last_row"].fill_((rows if valid is None else int(valid)) - 1)
             segments.append((p.arguments, p.program | (p_flags << 16)))
         # Overlap CPU memcpy of the next overflow part while the DSP runs this non-overflow chain!
-        prestage_fut = None
         if run_idx + 1 < n_runs and len(runs[run_idx + 1]) == 1:
-            nxt = runs[run_idx + 1][0]
-            slot = getattr(nxt, "_overflow_slot", None)
-            if (
-                slot is not None
-                and slot["resident"] != nxt._overflow_id
-                and (nxt._overflow_id, nxt.program) in slot["warmed_programs"]
-                and not _is_skippable_suffix(nxt, run_idx + 1 == n_runs - 1, flags)
-                and os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_DIRECT", "1") == "1"
-                and os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_PRESTAGE", "1") != "0"
-                and nxt._overflow_nbytes >= (64 << 20)
-            ):
-                if _PRESTAGE_POOL is None:
-                    _PRESTAGE_POOL = ThreadPoolExecutor(max_workers=1)
-                pw_env = os.environ.get("FLAGMEGA_HEXAGON_PRESTAGE_WORKERS", "").strip()
-                pw = int(pw_env) if pw_env else None
-                prestage_fut = _PRESTAGE_POOL.submit(nxt._stage_overflow_in, max_workers=pw)
-        try:
-            status, dsp_us, host_us = p0.session.launch_chain(segments)
-        finally:
-            if prestage_fut is not None:
-                prestage_fut.result()
+            _maybe_start_prestage(runs[run_idx + 1][0], run_idx + 1 == n_runs - 1, flags)
+        status, dsp_us, host_us = p0.session.launch_chain(segments)
         if status:
             raise RuntimeError(f"Hexagon chained entry returned {status}.")
         for p in run:
