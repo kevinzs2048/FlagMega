@@ -106,7 +106,7 @@ inline bool hc_try_tile_mul(const float *lhs, const float *rhs, float *res, int6
                         const HVX_Vector a0 = *reinterpret_cast<const HVX_UVector *>(xp + 32 * v);
                         sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(a0, a0));
                     }
-                    sq = hvx_sum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1)));
+                    sq = hmx_hsum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1)));
                 } else {
                     sq = stats[r];
                 }
@@ -375,7 +375,7 @@ inline bool hc_try_inj_add(const float *lhs, const float *rhs, float *res, int64
                         *reinterpret_cast<HVX_UVector *>(dp + 32 * v) = v0;
                         sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(v0, v0));
                     }
-                    g_row_stats[row] = hvx_sum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1)));
+                    g_row_stats[row] = hmx_hsum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1)));
                 } else {
                     for (int64_t v = 0; v < nv; ++v) {
                         const HVX_Vector v0 = Q6_Vsf_vadd_VsfVsf(
