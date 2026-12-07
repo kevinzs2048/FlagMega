@@ -3,6 +3,8 @@
 # program's original arguments). `rdata` itself keeps only the head region [0, first layer). Chunk rule = provider's
 # (flagos-hexagon.cpp rdata_chunks): head, one chunk per layer [lo_l, lo_{l+1}), last layer [lo, hi), tail [hi, total).
 #   chunkgen.py SRC_PREFIX DST_PREFIX RELOC_PREFIX     e.g. det/v73 det/ck det/reloc  (parts s0..s2)
+# The library built from DST_PREFIX-s<i> takes exactly these chunks: copy chunks-s<i>.txt beside it as chunks.txt
+# (<lib dir>/prefill<N>-s<i>/chunks.txt); export.ggml_hexagon writes that list into the manifest.
 import re, sys, shutil
 from pathlib import Path
 

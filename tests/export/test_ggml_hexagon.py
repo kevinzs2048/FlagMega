@@ -1,6 +1,7 @@
 # Copyright 2025- FlagOS Contributors
 # SPDX-License-Identifier: Apache-2.0
-"""export.ggml_hexagon: the GGUF read through gguf-py, rdata entries named by their bytes, outputs replaced."""
+"""export.ggml_hexagon: the GGUF read through gguf-py, rdata entries named by declared ranges or bytes, outputs
+replaced."""
 
 import os
 
@@ -9,7 +10,8 @@ import pytest
 
 gguf = pytest.importorskip("gguf")
 
-from flagmega.export.ggml_hexagon import GgufFile, name_entries, write_outputs  # noqa: E402
+from flagmega.export.ggml_hexagon import (GgufFile, declared_names, name_entries, read_chunks,  # noqa: E402
+                                          write_outputs)
 
 SHAPES = {"token_embd.weight": (64, 8), "blk.0.attn_norm.weight": (8, ), "blk.1.ffn_up.weight": (24, 8),
           "output_norm.weight": (3, )}
@@ -64,6 +66,46 @@ def test_entries_named_by_bytes(model, tmp_path):
     # same size, other bytes: a derived constant, not the tensor
     image.write_bytes(bytes(len(embd)))
     assert name_entries(g, [(0, len(embd))], image) == [None]
+
+
+def _v5_index(g, sha, programs):
+    """A v5-shaped index: entry k at offset 4096 * k; programs[k] = (tensor name, byte offset into it, nbytes)."""
+    entries, progs = [], []
+    for k, (name, skip, n) in enumerate(programs):
+        entries.append({"buffer": f"b{k}", "key": f"w{k}", "offset": 4096 * k, "nbytes": n})
+        progs.append({"buffer": f"b{k}", "transforms": [], "ranges": [[4096 * k, n]],
+                      "operands": [{"source": 0, "offset": g.tensors[name][0] + skip, "nbytes": n}]})
+    entries.append({"buffer": "d", "key": "derived", "offset": 4096 * len(programs), "nbytes": 16})
+    return {"sources": [{"sha256": sha, "nbytes": g.path.stat().st_size}], "entries": entries, "programs": progs}
+
+
+def test_entries_named_by_declared_ranges(model):
+    import hashlib
+    g = GgufFile(model)
+    assert g.sha256() == hashlib.sha256(model.read_bytes()).hexdigest()
+    whole = [(name, 0, g.nbytes[name]) for name in ("token_embd.weight", "blk.1.ffn_up.weight")]
+    assert declared_names(g, _v5_index(g, g.sha256(), whole), "t") == {0: "token_embd.weight",
+                                                                       4096: "blk.1.ffn_up.weight"}
+    with pytest.raises(SystemExit, match="another GGUF"):
+        declared_names(g, _v5_index(g, "0" * 64, whole), "t")
+    with pytest.raises(SystemExit, match="not a whole tensor"):
+        declared_names(g, _v5_index(g, g.sha256(), [("blk.1.ffn_up.weight", 0, 64)]), "t")
+    with pytest.raises(SystemExit, match="not a whole tensor"):
+        declared_names(g, _v5_index(g, g.sha256(), [("token_embd.weight", 4, g.nbytes["token_embd.weight"] - 4)]), "t")
+    transformed = _v5_index(g, g.sha256(), whole)
+    transformed["programs"][0]["transforms"] = [{"shape": [1], "source_strides": [1]}]
+    with pytest.raises(SystemExit, match="untransformed"):
+        declared_names(g, transformed, "t")
+
+
+def test_recorded_chunks(tmp_path):
+    path = tmp_path / "chunks.txt"
+    path.write_text("0 0\n0 4096\n4096 12288\n")
+    assert read_chunks(path, 12288) == [(0, 0), (0, 4096), (4096, 12288)]
+    for text in ("0 4096\n8192 12288\n", "0 4096\n", "4096 12288\n", "0 4096 1\n4096 12288\n", ""):
+        path.write_text(text)
+        with pytest.raises(SystemExit, match="not contiguous"):
+            read_chunks(path, 12288)
 
 
 def test_outputs_replaced_not_rewritten(tmp_path):

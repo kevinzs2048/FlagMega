@@ -85,21 +85,65 @@ def test_gguf_compile_copies_quantized_ranges_without_materializing(checkpoint, 
     module = Compiler(CompileOptions(target="nvidia-sm120")).compile(imported).module
     assets = tmp_path / "assets"
     index = pack_rdata(module, checkpoint, assets)
+    # GGUFCheckpoint has source_file_digest: the index records each weight's GGUF byte range (v5) and the runtime
+    # fuses those ranges from the source snapshot, whose digest is the GGUF's.
+    assert index["schema"] == "flagmega.rdata-index/v5"
+    assert [source["sha256"] for source in index["sources"]] == [checkpoint.source_file_digest(checkpoint.path)]
+    from flagmega.runtime.source_rdata import load_source_rdata
+    pool = load_source_rdata(assets, index, module, chip=0, device="cpu").numpy().tobytes()
+    programs = {program["buffer"]: program for program in index["programs"]}
     copied = 0
-    with checkpoint.path.open("rb") as original, (assets / "rdata.bin").open("rb") as packed:
+    with checkpoint.path.open("rb") as original:
         for recipe in module.constant_recipes:
             weights = [node for node in recipe.nodes if node.op == "builtin.weight"]
             if len(weights) != 1 or checkpoint.quantization_of(weights[0].attrs["key"]) is None:
                 continue
             span = checkpoint.tensor_byte_range(weights[0].attrs["key"])
             entry = next(value for value in index["entries"] if value["key"] == recipe.outputs[0])
+            operands = programs[entry["buffer"]]["operands"]
+            assert [(o["offset"], o["nbytes"]) for o in operands] == [(span.offset, span.nbytes)]
             original.seek(span.offset)
-            packed.seek(entry["offset"])
-            assert packed.read(span.nbytes) == original.read(span.nbytes)
+            assert pool[entry["offset"]:entry["offset"] + span.nbytes] == original.read(span.nbytes)
             assert entry["nbytes"] == span.nbytes
             copied += 1
     assert copied == 9
     assert Sm120Capability.from_data(Sm120Capability().to_data()) == Sm120Capability()
+
+
+def test_gguf_scalar_ranges_only_for_untransformed_values(checkpoint):
+    prefix = "model.language_model.layers.0."
+    raw = checkpoint._raw
+    # load_tensor returns these GGUF bytes unchanged: their range is the value.
+    for key, name in ((prefix + "linear_attn.conv1d.weight", "blk.0.ssm_conv1d.weight"),
+                      (prefix + "linear_attn.dt_bias", "blk.0.ssm_dt.bias"),
+                      (prefix + "linear_attn.norm.weight", "blk.0.ssm_norm.weight"),
+                      ("blk.0.attn_norm.weight", "blk.0.attn_norm.weight"),
+                      ("blk.0.ssm_a", "blk.0.ssm_a")):
+        span = checkpoint.tensor_byte_range(key)
+        assert (span.offset, span.nbytes, span.quant_type) == (int(raw[name].data_offset), int(raw[name].n_bytes), None)
+        assert checkpoint.load_tensor(key).numpy().tobytes() == bytes(raw[name].data)
+    # A_log = log(-ssm_a), RMS weights = GGUF multiplier - 1: no range, packing evaluates them.
+    for key in (prefix + "linear_attn.A_log", prefix + "input_layernorm.weight",
+                prefix + "post_attention_layernorm.weight"):
+        assert checkpoint.tensor_byte_range(key) is None
+    assert checkpoint.tensor_byte_range(prefix + "mlp.gate_proj.weight_scale_inv") is None
+
+
+def test_gguf_source_digest(checkpoint, tmp_path):
+    import hashlib
+    import os
+    assert checkpoint.verified_source_digest(checkpoint.path) is None
+    expected = hashlib.sha256(checkpoint.path.read_bytes()).hexdigest()
+    assert checkpoint.source_file_digest(checkpoint.path) == expected
+    assert checkpoint.verified_source_digest(checkpoint.path) == expected
+    other = tmp_path / "other.gguf"
+    other.write_bytes(b"x")
+    with pytest.raises(ImporterError, match="not this GGUF checkpoint"):
+        checkpoint.source_file_digest(other)
+    assert checkpoint.verified_source_digest(other) is None
+    stat = checkpoint.path.stat()
+    os.utime(checkpoint.path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1))  # a new version of the file
+    assert checkpoint.verified_source_digest(checkpoint.path) is None
 
 
 def test_plain_checkpoint_byte_range_still_requires_exact_allocation(tmp_path):

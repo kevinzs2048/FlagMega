@@ -690,16 +690,13 @@ class GGUFCheckpoint:
         values = np.asarray(tensor.data)
         if str(tensor.tensor_type.name) == "BF16":
             values = (values.astype(np.uint32) << 16).view(np.float32)
-        if key in self._aliases and self._config["model_type"] not in ("qwen3", "minicpm5_moe"):
-            # GGML stores the actual decay coefficient and RMS multiplier;
-            # HF's semantic graph expects A_log and a zero-centred norm weight.
-            # These tiny F32 parameters are unrelated to quantized matrices.
-            if key.endswith("linear_attn.A_log"):
-                if not np.all(values < 0):
-                    raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
-                values = np.log(-values)
-            elif key.endswith("norm.weight") and not key.endswith("linear_attn.norm.weight"):
-                values = values - 1.0
+        transform = self._semantic_transform(key)
+        if transform == "log_neg":
+            if not np.all(values < 0):
+                raise ImporterError(f"GGUF SSM decay {key!r} must be strictly negative.")
+            values = np.log(-values)
+        elif transform == "minus_one":
+            values = values - 1.0
         # Scalar metadata is the only GGUF payload materialized by the loader;
         # copy the read-only memmap before handing it to PyTorch so callers do
         # not receive a tensor whose writes have undefined behavior.
@@ -713,12 +710,74 @@ class GGUFCheckpoint:
         }[info.dtype]
         return result.to(device=device, dtype=dtype)
 
-    def tensor_byte_range(self, key: str) -> TensorByteRange | None:
-        info = self.tensor_info(key)
-        if info.quant_type is None:
+    # Scalar storage types whose GGUF bytes are load_tensor's bytes (no widening).
+    _RAW_SCALAR = {"F32": 4, "F16": 2, "I32": 4, "I64": 8}
+
+    def _semantic_transform(self, key: str) -> str | None:
+        """The value transform load_tensor applies to a scalar tensor, None if it returns the GGUF values.
+
+        GGML stores the actual decay coefficient and RMS multiplier; HF's
+        semantic graph expects A_log and a zero-centred norm weight. Only the
+        HF-named aliases of hybrid models are transformed.
+        """
+        if key not in self._aliases or self._config["model_type"] in ("qwen3", "minicpm5_moe"):
             return None
+        if key.endswith("linear_attn.A_log"):
+            return "log_neg"
+        if key.endswith("norm.weight") and not key.endswith("linear_attn.norm.weight"):
+            return "minus_one"
+        return None
+
+    def tensor_byte_range(self, key: str) -> TensorByteRange | None:
+        """The GGUF bytes of a tensor whose value is exactly those bytes.
+
+        Packed quantized blocks, or a scalar tensor load_tensor returns
+        unconverted and untransformed. None otherwise (virtual scales,
+        widened types, A_log / norm weights), so packing evaluates those.
+        """
+        if key in self._virtual_scales:
+            return None
+        info = self.tensor_info(key)
         tensor = self._raw[self._aliases.get(key, key)]
-        return TensorByteRange(self.path, int(tensor.data_offset), int(tensor.n_bytes), info.quant_type)
+        if info.quant_type is not None:
+            return TensorByteRange(self.path, int(tensor.data_offset), int(tensor.n_bytes), info.quant_type)
+        itemsize = self._RAW_SCALAR.get(str(tensor.tensor_type.name))
+        if (itemsize is None or self._semantic_transform(key) is not None
+                or int(tensor.n_bytes) != itemsize * int(tensor.n_elements)):
+            return None
+        return TensorByteRange(self.path, int(tensor.data_offset), int(tensor.n_bytes))
+
+    @staticmethod
+    def _identity(stat) -> tuple[int, ...]:
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    def verified_source_digest(self, path: str | Path) -> str | None:
+        """This file's digest if already computed for its unchanged version, without payload I/O."""
+        cached = getattr(self, "_source_digest", None)
+        if Path(path).resolve() != self.path or cached is None or cached[0] != self._identity(self.path.stat()):
+            return None
+        return cached[1]
+
+    def source_file_digest(self, path: str | Path) -> str:
+        """SHA-256 of the GGUF file (the only source of its byte ranges), once per file version.
+
+        Like DirectoryCheckpoint's: with it and tensor_byte_range, packing
+        records each weight's source byte range (rdata index v5).
+        """
+        if Path(path).resolve() != self.path:
+            raise ImporterError(f"Digest source {path} is not this GGUF checkpoint ({self.path}).")
+        before = self._identity(self.path.stat())
+        cached = getattr(self, "_source_digest", None)
+        if cached is not None and cached[0] == before:
+            return cached[1]
+        digest = hashlib.sha256()
+        with self.path.open("rb") as stream:
+            while chunk := stream.read(8 * 1024 * 1024):
+                digest.update(chunk)
+        if self._identity(self.path.stat()) != before:
+            raise ImporterError(f"GGUF checkpoint {self.path} changed during its digest.")
+        self._source_digest = (before, digest.hexdigest())
+        return self._source_digest[1]
 
     def cache_identity(self, keys: Iterable[str]) -> Mapping[str, Any]:
         stat = self.path.stat()

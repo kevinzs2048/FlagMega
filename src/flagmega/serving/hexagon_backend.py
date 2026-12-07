@@ -30,6 +30,34 @@ from types import SimpleNamespace
 
 from .sampling import SamplingConfig, sample_logits
 
+SOURCE_LAYOUT = "sha256-source-layout/v1"
+
+
+def read_rdata(artifact, manifest, view, module=None):
+    """Write an artifact's readonly pool into view (host-mapped uint8 bytes).
+
+    A source-layout index (rdata index v5: a GGUF or safetensors build records
+    its weights as checkpoint byte ranges and leaves them as holes in the
+    image) is fused from the artifact's source snapshots, verified first, as
+    FlagMega's other runtimes load it (runtime/source_rdata.load_source_rdata).
+    """
+    from flagmega.artifacts import read_rdata_index
+    assets = Path(artifact) / "assets"
+    if read_rdata_index(assets).get("digest_kind") != SOURCE_LAYOUT:
+        with open(Path(artifact) / manifest["rdata"]["image"], "rb") as image:
+            image.readinto(memoryview(view.numpy()))
+        return
+    from flagmega.artifacts import load_artifact, verify_rdata
+    from flagmega.runtime.source_rdata import load_source_rdata
+    if module is None:
+        _, module = load_artifact(artifact, verify_rdata_payload=False)
+    index = verify_rdata(assets, module=module, segment=0, reuse_source_proofs=True)
+    size = int(index["segment_nbytes"])
+    if int(index.get("chip_count", 1)) != 1 or size > view.numel():
+        raise ValueError(f"{artifact}: its rdata ({size} bytes, {index.get('chip_count')} chips) does not fit "
+                         f"the {view.numel()}-byte pool")
+    load_source_rdata(assets, index, module, chip=0, device="cpu", pool=view.narrow(0, 0, size))
+
 
 def _state_tensors(ref_type, paged_state=None):
     """Host tensors for one RefType entry parameter, in field order.
@@ -150,8 +178,16 @@ class HexagonPart:
             if digest[0] is not None and digest == owner_digest:
                 shared_states._prefix_rdata.add(digest)
             elif digest[0] is None or digest not in shared_states._prefix_rdata:
-                with open(artifact / manifest["rdata"]["image"], "rb") as image:
-                    mine = image.read()
+                from flagmega.artifacts import read_rdata_index
+                index = read_rdata_index(artifact / "assets")
+                if index.get("digest_kind") == SOURCE_LAYOUT:
+                    import torch
+                    fused = torch.zeros(int(index["segment_nbytes"]), dtype=torch.uint8)
+                    read_rdata(artifact, manifest, fused, module)
+                    mine = fused.numpy().tobytes()
+                else:
+                    with open(artifact / manifest["rdata"]["image"], "rb") as image:
+                        mine = image.read()
                 if len(mine) > owner.numel() or mine != owner[:len(mine)].numpy().tobytes():
                     raise ValueError(f"{artifact}: its rdata is not a prefix of the shared part's.")
                 shared_states._prefix_rdata.add(digest)
@@ -185,8 +221,7 @@ class HexagonPart:
                     view = buffer.tensor()
                     if pool["storage"] == "rdata":
                         if not rdata_preloaded:
-                            with open(artifact / manifest["rdata"]["image"], "rb") as image:
-                                image.readinto(memoryview(view.numpy()))
+                            read_rdata(artifact, manifest, view, module)
                     elif shared_pools is None or pool["storage"] not in shared_pools:
                         view.zero_()
                 self.views[name] = view
@@ -416,8 +451,7 @@ class HexagonPipelineBackend:
                             pools = {p["name"]: p for p in manifest["codegen"]["runtime_binding"]["pools"]}
                             if "rdata" in pools:
                                 buf = sess.allocate(int(pools["rdata"]["nbytes"]))
-                                with open(artifact / manifest["rdata"]["image"], "rb") as image:
-                                    image.readinto(memoryview(buf.tensor().numpy()))
+                                read_rdata(artifact, manifest, buf.tensor())
                                 sess.set_host_access(buf, False)
                                 rdata_bufs[idx] = buf
                     # Share sequential scratch pools (workspace, block_local_data) across all parts in the same session!

@@ -20,6 +20,7 @@ manifest.txt (text, one record per line; a reader refuses records it does not kn
     library <crc32> <bytes> <basename>          zlib CRC-32 of the whole library file
     rdata <bytes>                               the rdata pool (padded to 4 KiB)
     chunk <lo> <hi>                             the rdata pieces the library takes as launch arguments, in order
+                                                (chunks.txt beside the library: the list it was built with)
     weight <name> <offset> <bytes> <crc32>      a GGUF tensor's raw bytes at rdata offset; CRC-32 of its first and last
                                                 4 KiB, then the size as 8 bytes little endian (checked at load)
     derived <offset> <bytes> <derived.bin off>  a constant the compiler computed (bytes in derived.bin)
@@ -30,9 +31,10 @@ manifest.txt (text, one record per line; a reader refuses records it does not kn
                                                 its launch arguments in signature order (after the program line);
                                                 kind: input, state, param, result, pool.<storage>; role: a state's
                                                 <state type>.<field> (e.g. paged_attention_kv_cache.seq_lens), else -
-The weights' names come from matching each rdata entry's bytes with the GGUF's tensors (FlagMega keeps GGUF blocks
-raw): until the Hexagon C++ target records source byte ranges in its rdata index (artifacts/source_layout.py), this
-is how an entry is tied to its tensor; an entry that matches no tensor is a derived constant.
+The weights' names come from the rdata index: a build packed from a GGUFCheckpoint records, per weight, the GGUF byte
+range it is (index v5 programs, artifacts/source_layout.py, with the GGUF's SHA-256); every other entry is a derived
+constant. An index without programs (v3, older builds) is named by matching each entry's bytes with the GGUF's
+tensors instead.
 """
 from __future__ import annotations
 
@@ -63,10 +65,22 @@ class GgufFile:
         self.align = int(self.reader.alignment)
         size = self.path.stat().st_size
         starts = sorted(int(t.data_offset) for t in self.reader.tensors) + [size]
-        self.tensors = {}
+        self.tensors, self.nbytes = {}, {}
         for t in self.reader.tensors:
             off = int(t.data_offset)
             self.tensors[t.name] = (off, next(s for s in starts if s > off) - off)
+            self.nbytes[t.name] = int(t.n_bytes)
+        self._sha256 = None
+
+    def sha256(self):
+        """The file's SHA-256 (what FlagMega records for a source it packed from), computed once."""
+        if self._sha256 is None:
+            h = hashlib.sha256()
+            with open(self.path, "rb") as f:
+                while block := f.read(8 << 20):
+                    h.update(block)
+            self._sha256 = h.hexdigest()
+        return self._sha256
 
     def value(self, key, default=None):
         field = self.reader.get_field(key)
@@ -94,10 +108,64 @@ def file_crc(path):
 
 
 def rdata_entries(artifact):
-    """(offset, nbytes) of the artifact's rdata entries, sorted; and the image path."""
+    """(offset, nbytes) of the artifact's rdata entries, sorted; the image path; and the index."""
     index = json.loads((artifact / "assets" / "rdata.index.json").read_text())
     entries = sorted((int(e["offset"]), int(e["nbytes"])) for e in index["entries"])
-    return entries, artifact / "assets" / "rdata.bin"
+    return entries, artifact / "assets" / "rdata.bin", index
+
+
+_IMAGE_SHA = {}
+
+
+def rdata_identity(artifact, manifest):
+    """What the programs of a part must share: the rdata pool's bytes. A v3 index's digest is the image's; a v5
+    index's digest also covers the compiler's buffer names, which differ between a part's programs, so its identity
+    is the layout (entries, program destinations and source ranges) plus the image's own SHA-256 (derived bytes)."""
+    if manifest["rdata"].get("digest_kind") != "sha256-source-layout/v1":
+        return manifest["rdata"]["sha256"]
+    index = json.loads((artifact / "assets" / "rdata.index.json").read_text())
+    image = artifact / "assets" / "rdata.bin"
+    st = image.stat()
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    if key not in _IMAGE_SHA:
+        h = hashlib.sha256()
+        with open(image, "rb") as f:
+            while block := f.read(8 << 20):
+                h.update(block)
+        _IMAGE_SHA[key] = h.hexdigest()
+    sources = index["sources"]
+    entries = tuple(sorted((int(e["offset"]), int(e["nbytes"])) for e in index["entries"]))
+    programs = tuple(sorted((tuple(tuple(r) for r in p.get("ranges", [])),
+                             tuple((sources[o["source"]]["sha256"], int(o["offset"]), int(o["nbytes"]))
+                                   for o in p["operands"]),
+                             json.dumps(p["transforms"], sort_keys=True)) for p in index["programs"]))
+    return entries, programs, _IMAGE_SHA[key]
+
+
+def declared_names(gguf, index, where):
+    """rdata offset -> GGUF tensor name for every weight the index declares (v5 programs). Each program must be one
+    whole GGUF tensor, untransformed, of this GGUF: the provider places llama.cpp's tensor at that offset as is."""
+    sources = index["sources"]
+    by_offset = {off: name for name, (off, _) in gguf.tensors.items()}
+    entries = {e["buffer"]: e for e in index["entries"]}
+    names = {}
+    for program in index["programs"]:
+        entry = entries.get(program["buffer"])
+        operands = program["operands"]
+        if entry is None or len(operands) != 1 or program["transforms"]:
+            raise SystemExit(f"{where}: rdata program for {program['buffer']} is not one untransformed source range")
+        o = operands[0]
+        if sources[o["source"]]["sha256"] != gguf.sha256():
+            raise SystemExit(f"{where}: built from another GGUF (source sha256 {sources[o['source']]['sha256']}, "
+                             f"{gguf.path} is {gguf.sha256()})")
+        name = by_offset.get(int(o["offset"]))
+        if name is None or gguf.nbytes[name] != int(o["nbytes"]) or int(entry["nbytes"]) != int(o["nbytes"]):
+            raise SystemExit(f"{where}: rdata entry {entry['key']} is GGUF bytes [{o['offset']}, +{o['nbytes']}), "
+                             "not a whole tensor")
+        if sum(n for _, n in program.get("ranges", [])) != int(entry["nbytes"]):
+            raise SystemExit(f"{where}: rdata program for {entry['key']} does not cover its entry")
+        names[int(entry["offset"])] = name
+    return names
 
 
 def name_entries(gguf, entries, image):
@@ -142,6 +210,15 @@ def chunks_of(named, total):
     # prefix part's token_embd).
     if any(off == 0 and name is not None for off, _, name in named):
         chunks.insert(0, (0, 0))
+    return chunks
+
+
+def read_chunks(path, total):
+    """A recorded chunk list (lines "lo hi"): contiguous from 0 to the padded rdata end (total)."""
+    chunks = [tuple(int(v) for v in line.split()) for line in Path(path).read_text().splitlines() if line.strip()]
+    if (not chunks or any(len(c) != 2 or c[0] > c[1] for c in chunks) or chunks[0][0] != 0
+            or chunks[-1][1] != total or any(a[1] != b[0] for a, b in zip(chunks, chunks[1:]))):
+        raise SystemExit(f"{path}: not contiguous chunks of the {total}-byte rdata")
     return chunks
 
 
@@ -214,11 +291,25 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
     artifacts = [(decode, 1)] + [(build / f"prefill{n}-s{part}", n) for n in sizes]
     library = libdir / f"prefill{sizes[0]}-s{part}" / "libflagmega_programs.so" if sizes else \
         libdir / f"decode-s{part}" / "libflagmega_programs.so"
-    entries, image = rdata_entries(decode)
+    entries, image, index = rdata_entries(decode)
     total = (max(o + n for o, n in entries) + 4095) & ~4095
-    names = name_entries(gguf, entries, image)
+    if "programs" in index:
+        declared = declared_names(gguf, index, decode)
+        names = [declared.get(o) for o, _ in entries]
+    else:
+        print(f"{decode}: rdata index without source programs (v3): naming its entries by their bytes", file=sys.stderr)
+        names = name_entries(gguf, entries, image)
     named = [(o, n, name) for (o, n), name in zip(entries, names)]
-    chunks = chunks_of(named, total)
+    # The chunks are compiled into the library (scripts/hexagon_provider/chunkgen.py rewrites its rdata references):
+    # the list it was built with, chunks.txt beside it, is authoritative. Computing it again here only matches when
+    # the weights are named exactly as chunkgen named them.
+    recorded = library.parent / "chunks.txt"
+    if recorded.is_file():
+        chunks = read_chunks(recorded, total)
+    else:
+        print(f"{library.parent}: no chunks.txt beside the library: chunks computed from the weights' names (they "
+              "must be the ones chunkgen built the library with)", file=sys.stderr)
+        chunks = chunks_of(named, total)
     for lo, hi in chunks:
         for o, n, name in named:
             if name is not None and o < hi and o + n > lo and not (lo <= o and o + n <= hi):
@@ -238,8 +329,8 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
         if tokens != rows:
             raise SystemExit(f"{artifact}: {tokens} tokens per call, expected {rows}")
         if decode_manifest is None:
-            decode_manifest = manifest
-        elif manifest["rdata"]["sha256"] != decode_manifest["rdata"]["sha256"]:
+            decode_manifest, decode_rdata = manifest, rdata_identity(artifact, manifest)
+        elif rdata_identity(artifact, manifest) != decode_rdata:
             raise SystemExit(f"{artifact}: its rdata differs from {decode.name}'s (programs of a part share one rdata)")
         records.append(f"program {program} {rows} {artifact.name}")
         flags = json.loads((artifact / "artifact.json").read_text()).get("codegen", {}).get("hexagon_launch_flags") or []
