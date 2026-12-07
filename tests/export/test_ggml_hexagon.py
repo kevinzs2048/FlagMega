@@ -10,7 +10,7 @@ import pytest
 
 gguf = pytest.importorskip("gguf")
 
-from flagmega.export.ggml_hexagon import (GgufFile, declared_names, name_entries, read_chunks,  # noqa: E402
+from flagmega.export.ggml_hexagon import (GgufFile, declared_names, library_chunks, name_entries, read_chunks,  # noqa: E402
                                           write_outputs)
 
 SHAPES = {"token_embd.weight": (64, 8), "blk.0.attn_norm.weight": (8, ), "blk.1.ffn_up.weight": (24, 8),
@@ -106,6 +106,26 @@ def test_recorded_chunks(tmp_path):
         path.write_text(text)
         with pytest.raises(SystemExit, match="not contiguous"):
             read_chunks(path, 12288)
+
+
+def _table(chunks):
+    words = [0x314B4E5548434D46, len(chunks)] + [v for c in chunks for v in c]
+    words.append(~sum(words) & (1 << 64) - 1)
+    return b"".join(w.to_bytes(8, "little") for w in words)
+
+
+def test_library_chunk_table(tmp_path):
+    lib = tmp_path / "libflagmega_programs.so"
+    chunks = [(0, 0), (0, 4096), (4096, 12288)]
+    lib.write_bytes(b"\x7fELF" + b"x" * 13 + _table(chunks) + b"y" * 5 + _table(chunks))  # unaligned, twice
+    assert library_chunks(lib) == chunks
+    broken = bytearray(_table(chunks))
+    broken[-1] ^= 1  # the magic without a valid table after it: not a table
+    lib.write_bytes(b"ELF" + bytes(broken))
+    assert library_chunks(lib) is None
+    lib.write_bytes(_table(chunks) + _table([(0, 12288)]))
+    with pytest.raises(SystemExit, match="different rdata chunk tables"):
+        library_chunks(lib)
 
 
 def test_outputs_replaced_not_rewritten(tmp_path):

@@ -132,7 +132,8 @@ int            fmr_program_has_flag(const fmr_manifest * m, int program, const c
 int            fmr_manifest_arg(const fmr_manifest * m, int program, int j, fmr_arg * out);
 /* A weight's sampled CRC: zlib CRC-32 of its first and last 4 KiB, then its size as 8 bytes little endian. */
 uint32_t       fmr_weight_crc(const void * bytes, uint64_t nbytes);
-/* 0 if the file at path is the library the part was exported with (CRC-32 and size), else -1 (err says why) */
+/* 0 if the file at path is the library the part was exported with (CRC-32 and size) and, when it carries chunkgen's
+ * rdata chunk table, takes the manifest's chunks; else -1 (err says why) */
 int            fmr_manifest_check_library(const fmr_manifest * m, const char * path, char * err, size_t err_size);
 
 #ifdef __cplusplus

@@ -3,8 +3,11 @@
 # program's original arguments). `rdata` itself keeps only the head region [0, first layer). Chunk rule = provider's
 # (flagos-hexagon.cpp rdata_chunks): head, one chunk per layer [lo_l, lo_{l+1}), last layer [lo, hi), tail [hi, total).
 #   chunkgen.py SRC_PREFIX DST_PREFIX RELOC_PREFIX     e.g. det/v73 det/ck det/reloc  (parts s0..s2)
-# The library built from DST_PREFIX-s<i> takes exactly these chunks: copy chunks-s<i>.txt beside it as chunks.txt
-# (<lib dir>/prefill<N>-s<i>/chunks.txt); export.ggml_hexagon writes that list into the manifest.
+#   chunkgen.py table CHUNKS.txt SRC_DIR...           add the table below to sources chunked before it existed
+# The library built from DST_PREFIX-s<i> takes exactly these chunks, and carries them: every source gets
+# flagmega_rdata_chunk_table (chunk_table below). export.ggml_hexagon writes the library's table into the manifest,
+# and FlagMega's runtime (fmr_manifest_check_library, the provider's library check) refuses a manifest with other
+# chunks. chunks-s<i>.txt is the same list for reading.
 import re, sys, shutil
 from pathlib import Path
 
@@ -34,6 +37,23 @@ def chunks_of(reloc):
     if any(int(o) == 0 and name != "-" for o, _, name in ents):
         chunks.insert(0, (0, 0))
     return chunks, total
+
+# 64-bit words, little endian on Hexagon: magic, n, lo_0, hi_0, ..., then ~(sum of the words before it). Mirrors
+# FMR_CHUNK_TABLE_MAGIC (runtime/native/flagmega_rt_manifest.c) and export.ggml_hexagon.library_chunks.
+TABLE_MAGIC = 0x314B4E5548434D46  # "FMCHUNK1"
+TABLE_SYMBOL = "flagmega_rdata_chunk_table"
+
+def chunk_table(chunks):
+    words = [TABLE_MAGIC, len(chunks)] + [v for c in chunks for v in c]
+    words.append(~sum(words) & (1 << 64) - 1)
+    return ("// The rdata chunks this library's code addresses (chunkgen): checked against the manifest at load.\n"
+            f'extern "C" __attribute__((weak, used, visibility("default"))) const unsigned long long {TABLE_SYMBOL}'
+            f"[{len(words)}] = {{{', '.join(f'{w}ULL' for w in words)}}};\n")
+
+def add_table(text, chunks):
+    if TABLE_SYMBOL in text:
+        raise SystemExit("the source carries a chunk table already")
+    return text + "\n" + chunk_table(chunks)
 
 SIZE = {"float": 4, "unsigned char": 1}
 REF = re.compile(r"reinterpret_cast<(float|unsigned char) \*>\(rdata\)(?: \+ (\d+)LL)?")  # no offset: byte 0
@@ -79,7 +99,22 @@ def transform(text, chunks):
                       f"extern \"C\" int flagmega_argument_count() {{ return {total_args}; }}")]:
         assert text.count(old) == 1, old
         text = text.replace(old, new)
-    return text, nref
+    return add_table(text, chunks), nref
+
+def read_chunks(path):
+    chunks = [tuple(int(v) for v in line.split()) for line in open(path) if line.strip()]
+    assert chunks and chunks[0][0] == 0 and all(a[1] == b[0] for a, b in zip(chunks, chunks[1:])), path
+    return chunks
+
+if sys.argv[1] == "table":
+    chunks = read_chunks(sys.argv[2])
+    for d in sys.argv[3:]:
+        for p in sorted(Path(d).glob("*/generated_kernels.cpp")):
+            text = p.read_text()
+            assert "ftt_rdata_chunk[" in text, f"{p} is not chunked"
+            p.write_text(add_table(text, chunks))
+            print(f"  {p}: {len(chunks)} chunks")
+    sys.exit(0)
 
 src, dst, rel = sys.argv[1:4]
 for i in range(3):

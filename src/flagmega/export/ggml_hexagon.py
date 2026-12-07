@@ -20,7 +20,8 @@ manifest.txt (text, one record per line; a reader refuses records it does not kn
     library <crc32> <bytes> <basename>          zlib CRC-32 of the whole library file
     rdata <bytes>                               the rdata pool (padded to 4 KiB)
     chunk <lo> <hi>                             the rdata pieces the library takes as launch arguments, in order
-                                                (chunks.txt beside the library: the list it was built with)
+                                                (the chunk table chunkgen compiled into the library; for a library
+                                                without one, chunks.txt beside it)
     weight <name> <offset> <bytes> <crc32>      a GGUF tensor's raw bytes at rdata offset; CRC-32 of its first and last
                                                 4 KiB, then the size as 8 bytes little endian (checked at load)
     derived <offset> <bytes> <derived.bin off>  a constant the compiler computed (bytes in derived.bin)
@@ -222,6 +223,28 @@ def read_chunks(path, total):
     return chunks
 
 
+CHUNK_TABLE_MAGIC = 0x314B4E5548434D46  # "FMCHUNK1": scripts/hexagon_provider/chunkgen.py chunk_table
+
+
+def library_chunks(library):
+    """The rdata chunk table chunkgen compiled into the library (64-bit little-endian words: magic, n, lo/hi pairs,
+    ~sum), or None for a library built without one. The runtime's library check reads the same table (flagmega_rt
+    check_chunk_tables)."""
+    data = Path(library).read_bytes()
+    magic = CHUNK_TABLE_MAGIC.to_bytes(8, "little")
+    tables, at = set(), data.find(magic)
+    while at >= 0:
+        word = lambda i: int.from_bytes(data[at + 8 * i:at + 8 * i + 8], "little")
+        n = word(1) if at + 24 <= len(data) else 0
+        if 0 < n <= 4096 and (len(data) - at) // 8 >= 3 + 2 * n and \
+                word(2 + 2 * n) == ~sum(word(i) for i in range(2 + 2 * n)) & (1 << 64) - 1:
+            tables.add(tuple((word(2 + 2 * i), word(3 + 2 * i)) for i in range(n)))
+        at = data.find(magic, at + 1)
+    if len(tables) > 1:
+        raise SystemExit(f"{library}: {len(tables)} different rdata chunk tables")
+    return list(tables.pop()) if tables else None
+
+
 def program_args(artifact):
     """The launch arguments of an artifact in signature order: (name, kind, raw initial bytes or None, nbytes), as
     FlagMega's own Hexagon backend constructs them (serving/hexagon_backend.HexagonPart)."""
@@ -301,10 +324,18 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
         names = name_entries(gguf, entries, image)
     named = [(o, n, name) for (o, n), name in zip(entries, names)]
     # The chunks are compiled into the library (scripts/hexagon_provider/chunkgen.py rewrites its rdata references):
-    # the list it was built with, chunks.txt beside it, is authoritative. Computing it again here only matches when
-    # the weights are named exactly as chunkgen named them.
+    # the table it carries is authoritative (the runtime refuses a manifest with other chunks), then the list it was
+    # built with, chunks.txt beside it (libraries chunked before the table). Computing it again here only matches
+    # when the weights are named exactly as chunkgen named them.
     recorded = library.parent / "chunks.txt"
-    if recorded.is_file():
+    table = library_chunks(library)
+    if table is not None:
+        chunks = table
+        if chunks[0][0] != 0 or chunks[-1][1] != total or any(a[1] != b[0] for a, b in zip(chunks, chunks[1:])):
+            raise SystemExit(f"{library}: its chunk table does not cover the {total}-byte rdata")
+        if recorded.is_file() and read_chunks(recorded, total) != chunks:
+            raise SystemExit(f"{recorded} differs from the chunk table compiled into {library}")
+    elif recorded.is_file():
         chunks = read_chunks(recorded, total)
     else:
         print(f"{library.parent}: no chunks.txt beside the library: chunks computed from the weights' names (they "

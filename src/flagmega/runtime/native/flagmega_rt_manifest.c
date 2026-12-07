@@ -659,31 +659,94 @@ uint32_t fmr_weight_crc(const void * bytes, uint64_t nbytes) {
     return crc32_update(crc, le, 8);
 }
 
+/* The rdata chunk table chunkgen compiles into a chunked library (scripts/hexagon_provider/chunkgen.py): 64-bit little
+ * endian words FMR_CHUNK_TABLE_MAGIC, n, lo_0, hi_0, ..., lo_{n-1}, hi_{n-1}, then ~(the sum of the words before it).
+ * The library's code addresses its weights as offsets in these chunks, so a manifest with other chunks would place
+ * llama.cpp's tensors where the DSP does not read them. A library without a table (built before it) is not checked. */
+#define FMR_CHUNK_TABLE_MAGIC 0x314B4E5548434D46ull /* "FMCHUNK1" */
+#define FMR_CHUNK_TABLE_MAX   4096
+
+static uint64_t le64(const unsigned char * p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}
+
+/* the number of tables found, each equal to the manifest's chunks; -1 (err says which) for one that is not */
+static int check_chunk_tables(const fmr_manifest * m, const char * path, const unsigned char * b, size_t size,
+                              char * err, size_t err_size) {
+    int found = 0;
+    for (size_t at = 0; at + 24 <= size; ++at) {
+        if (b[at] != 0x46 || le64(b + at) != FMR_CHUNK_TABLE_MAGIC) {
+            continue;
+        }
+        const uint64_t n = le64(b + at + 8);
+        if (n == 0 || n > FMR_CHUNK_TABLE_MAX || (size - at) / 8 < 3 + 2 * n) {
+            continue;
+        }
+        uint64_t sum = 0;
+        for (uint64_t w = 0; w < 2 + 2 * n; ++w) {
+            sum += le64(b + at + 8 * w);
+        }
+        if (le64(b + at + 8 * (2 + 2 * n)) != ~sum) {
+            continue;  /* the magic's bytes by chance, not a table */
+        }
+        if ((int) n != m->n_cuts - 1) {
+            set_err(err, err_size, "%s was built for %" PRIu64 " rdata chunks, the manifest has %d", path, n,
+                    m->n_cuts - 1);
+            return -1;
+        }
+        for (int i = 0; i < (int) n; ++i) {
+            const uint64_t lo = le64(b + at + 16 + 16 * (size_t) i), hi = le64(b + at + 24 + 16 * (size_t) i);
+            if (lo != m->cuts[i] || hi != m->cuts[i + 1]) {
+                set_err(err, err_size, "%s was built for rdata chunk %d = [%" PRIu64 ", %" PRIu64 "), the manifest "
+                        "has [%" PRIu64 ", %" PRIu64 ")", path, i, lo, hi, m->cuts[i], m->cuts[i + 1]);
+                return -1;
+            }
+        }
+        ++found;
+        at += 8 * (2 + 2 * n);
+    }
+    return found;
+}
+
 int fmr_manifest_check_library(const fmr_manifest * m, const char * path, char * err, size_t err_size) {
     FILE * f = fopen(path, "rb");
     if (f == NULL) {
         set_err(err, err_size, "%s unreadable", path);
         return -1;
     }
-    unsigned char * block = malloc((size_t) 1 << 20);
-    if (block == NULL) {
-        fclose(f);
-        set_err(err, err_size, "out of memory");
-        return -1;
-    }
-    uint32_t crc  = 0;
-    uint64_t size = 0;
-    for (size_t n; (n = fread(block, 1, (size_t) 1 << 20, f)) > 0;) {
-        crc = crc32_update(crc, block, n);
+    unsigned char * data = NULL;
+    size_t          size = 0, cap = 0;
+    for (;;) {
+        if (size == cap) {
+            unsigned char * grown = realloc(data, cap = cap ? 2 * cap : (size_t) 8 << 20);
+            if (grown == NULL) {
+                free(data);
+                fclose(f);
+                set_err(err, err_size, "out of memory");
+                return -1;
+            }
+            data = grown;
+        }
+        const size_t n = fread(data + size, 1, cap - size, f);
+        if (n == 0) {
+            break;
+        }
         size += n;
     }
-    free(block);
     fclose(f);
-    if (crc != m->library_crc || size != m->library_bytes) {
-        set_err(err, err_size, "%s (CRC %08" PRIx32 ", %" PRIu64 " bytes) is not the library the part was exported "
+    const uint32_t crc = crc32_update(0, data, size);
+    if (crc != m->library_crc || (uint64_t) size != m->library_bytes) {
+        set_err(err, err_size, "%s (CRC %08" PRIx32 ", %zu bytes) is not the library the part was exported "
                 "with (%s, CRC %08" PRIx32 ", %" PRIu64 " bytes)", path, crc, size, m->library_name, m->library_crc,
                 m->library_bytes);
+        free(data);
         return -1;
     }
-    return 0;
+    const int tables = check_chunk_tables(m, path, data, size, err, err_size);
+    free(data);
+    return tables < 0 ? -1 : 0;
 }

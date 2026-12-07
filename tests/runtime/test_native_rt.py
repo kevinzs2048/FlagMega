@@ -192,6 +192,31 @@ def test_manifest_reads_every_record(rt, tmp_path):
     rt.fmr_manifest_close(m)
 
 
+def _table(chunks):
+    words = [0x314B4E5548434D46, len(chunks)] + [v for c in chunks for v in c]
+    words.append(~sum(words) & (1 << 64) - 1)
+    return b"".join(w.to_bytes(8, "little") for w in words)
+
+
+@pytest.mark.parametrize("table, ok", [
+    (None, True),                                                  # a library without a table: not checked
+    ([(0, 0), (0, 8192), (8192, 12288)], True),                    # the manifest's chunks
+    ([(0, 8192), (8192, 12288)], False),                           # other count
+    ([(0, 0), (0, 4096), (4096, 12288)], False),                   # same count, other cuts
+])
+def test_library_chunk_table(rt, tmp_path, table, ok):
+    lib = b"\x7fELF" + b"z" * 11 + (b"" if table is None else _table(table)) + b"tail"
+    _export(tmp_path, lib_bytes=lib)
+    m, err = _open(rt, tmp_path)
+    assert m, err
+    buf = ctypes.create_string_buffer(512)
+    assert rt.fmr_manifest_check_library(m, str(tmp_path / "libflagmega_programs.so").encode(), buf, 512) == \
+        (0 if ok else -1), buf.value
+    if not ok:
+        assert b"was built for" in buf.value
+    rt.fmr_manifest_close(m)
+
+
 @pytest.mark.parametrize("edit, why", [
     (lambda l: ["flagmega-ggml-manifest 3"] + l[1:], "version-2"),
     (lambda l: l + ["shiny 1"], "unknown record"),
