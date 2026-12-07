@@ -723,12 +723,13 @@ def source_file(root, source):
         path = Path(external)
         if not path.exists():
             # A build made on another host (x86 with the Hexagon tools) runs where the checkpoint has another
-            # directory: FLAGMEGA_SOURCE_PATH lists where to look for a file of the same name. Its size and SHA-256
-            # are checked as for the recorded path.
+            # directory: FLAGMEGA_SOURCE_PATH lists where to look for a file of the same name and size. Its SHA-256
+            # is checked as for the recorded path.
             for directory in os.environ.get("FLAGMEGA_SOURCE_PATH", "").split(os.pathsep):
-                if directory and (Path(directory) / path.name).is_file():
-                    return Path(directory) / path.name
-        return path
+                candidate = Path(directory) / path.name if directory else None
+                if candidate is not None and candidate.is_file() and candidate.stat().st_size == source.get("nbytes"):
+                    return candidate.resolve()
+        return path.resolve()
     return resolve_artifact_path(root, str(source.get("path", "")))
 
 

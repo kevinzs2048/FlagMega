@@ -127,7 +127,7 @@ def rdata_identity(artifact, manifest):
     index = json.loads((artifact / "assets" / "rdata.index.json").read_text())
     image = artifact / "assets" / "rdata.bin"
     st = image.stat()
-    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     if key not in _IMAGE_SHA:
         h = hashlib.sha256()
         with open(image, "rb") as f:
@@ -149,7 +149,9 @@ def declared_names(gguf, index, where):
     sources = index["sources"]
     by_offset = {off: name for name, (off, _) in gguf.tensors.items()}
     entries = {e["buffer"]: e for e in index["entries"]}
-    names = {}
+    if len(entries) != len(index["entries"]):
+        raise SystemExit(f"{where}: an rdata buffer has two entries")
+    names, seen = {}, set()
     for program in index["programs"]:
         entry = entries.get(program["buffer"])
         operands = program["operands"]
@@ -163,8 +165,11 @@ def declared_names(gguf, index, where):
         if name is None or gguf.nbytes[name] != int(o["nbytes"]) or int(entry["nbytes"]) != int(o["nbytes"]):
             raise SystemExit(f"{where}: rdata entry {entry['key']} is GGUF bytes [{o['offset']}, +{o['nbytes']}), "
                              "not a whole tensor")
-        if sum(n for _, n in program.get("ranges", [])) != int(entry["nbytes"]):
-            raise SystemExit(f"{where}: rdata program for {entry['key']} does not cover its entry")
+        if [list(r) for r in program.get("ranges", [])] != [[int(entry["offset"]), int(entry["nbytes"])]]:
+            raise SystemExit(f"{where}: rdata program for {entry['key']} does not write exactly its entry")
+        if name in seen:  # the provider places one ggml tensor at one offset
+            raise SystemExit(f"{where}: GGUF tensor {name} declared for two rdata entries")
+        seen.add(name)
         names[int(entry["offset"])] = name
     return names
 

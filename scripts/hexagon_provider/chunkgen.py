@@ -45,6 +45,8 @@ TABLE_MAGIC = 0x314B4E5548434D46  # "FMCHUNK1"
 TABLE_SYMBOL = "flagmega_rdata_chunk_table"
 
 def chunk_table(chunks):
+    if not 0 < len(chunks) <= 4096:  # FMR_CHUNK_TABLE_MAX: a longer table would read as none (an unchecked library)
+        raise SystemExit(f"{len(chunks)} chunks: the chunk table holds 1 to 4096")
     words = [TABLE_MAGIC, len(chunks)] + [v for c in chunks for v in c]
     words.append(~sum(words) & (1 << 64) - 1)
     return ("// The rdata chunks this library's code addresses (chunkgen): checked against the manifest at load.\n"
@@ -112,7 +114,10 @@ if sys.argv[1] == "table":
     for d in sys.argv[3:]:
         for p in sorted(Path(d).glob("*/generated_kernels.cpp")):
             text = p.read_text()
-            assert "ftt_rdata_chunk[" in text, f"{p} is not chunked"
+            # The table must describe the chunks this source was rewritten for: as many chunk arguments.
+            m = re.search(r"static unsigned char \*ftt_rdata_chunk\[(\d+)\];", text)
+            if m is None or int(m.group(1)) != len(chunks) - 1:
+                raise SystemExit(f"{p}: chunked for {m and int(m.group(1)) + 1} chunks, {sys.argv[2]} has {len(chunks)}")
             p.write_text(add_table(text, chunks))
             print(f"  {p}: {len(chunks)} chunks")
     sys.exit(0)

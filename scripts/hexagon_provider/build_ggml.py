@@ -7,7 +7,8 @@ weights and the KV cache):
    KV layout (one block of the whole context). A GGUF build records its weights as GGUF byte ranges (rdata index v5).
 2. The rdata entries named from those declarations (OUT/.ggml/reloc-s<i>.txt), never by matching bytes.
 3. chunkgen.py: the sources rewritten for the provider's rdata chunks, with the chunk table compiled in.
-4. The part libraries rebuilt from them (OUT/prefill<first size>-s<i>/libflagmega_programs.so).
+4. The part libraries built from them: OUT/.ggml/lib/prefill<first size>-s<i>/libflagmega_programs.so (build.py's
+   own libraries, without chunks, stay for FlagMega's HexagonPipelineBackend).
 5. export.ggml_hexagon: OUT/decode-s<i>/assets/ggml/ (the manifest takes the chunks from the libraries' tables).
 
 Steps 2-5 run alone on an existing step-1 build with --from-step 2. Needs the Hexagon SDK and Tools (as build.py)
@@ -71,19 +72,23 @@ def main():
             f.writelines(f"{o} {n} {names.get(o) or '-'}\n" for o, n in entries)
         src = work / f"src-s{i}"
         src.mkdir(exist_ok=True)
-        for p in programs:
+        for p in programs:  # always this build's sources (OUT may have been copied or moved since)
             link = src / p
-            if not link.is_symlink():
-                link.symlink_to(out / f"{p}-s{i}")
+            if link.is_symlink() or link.exists():
+                link.unlink()
+            link.symlink_to(out / f"{p}-s{i}")
         print(f"   s{i}: {len(entries)} entries, {len(names)} GGUF tensors", flush=True)
 
     step("3. chunkgen (provider rdata chunks + chunk table)")
     subprocess.run([sys.executable, str(HERE / "chunkgen.py"), str(work / "src"), str(work / "ck"),
                     str(work / "reloc"), str(nparts)], cwd=work, check=True)
 
-    t = step("4. part libraries")
+    # Beside build.py's own libraries (FlagMega's HexagonPipelineBackend loads those: no chunk arguments).
+    t = step("4. part libraries (OUT/.ggml/lib)")
+    libdir = work / "lib"
     for i in range(nparts):
-        target = out / f"{programs[1] if sizes else 'decode'}-s{i}" / "libflagmega_programs.so"
+        target = libdir / f"{programs[1] if sizes else 'decode'}-s{i}" / "libflagmega_programs.so"
+        target.parent.mkdir(parents=True, exist_ok=True)
         lib = build_hexagon_program_library([str(work / f"ck-s{i}" / p / "generated_kernels.cpp") for p in programs],
                                             str(target))
         chunks = library_chunks(lib)
@@ -93,8 +98,8 @@ def main():
     print(f"   {time.time() - t:.0f} s", flush=True)
 
     step("5. ggml export")
-    export_main(["--gguf", str(gguf), "--build", str(out), "--kv-layout", "llama", "--parts", str(nparts),
-                 "--prefill-sizes", args.prefill_sizes])
+    export_main(["--gguf", str(gguf), "--build", str(out), "--libs", str(libdir), "--kv-layout", "llama",
+                 "--parts", str(nparts), "--prefill-sizes", args.prefill_sizes])
     print("BUILD_GGML_DONE", flush=True)
 
 

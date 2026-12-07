@@ -3,6 +3,7 @@
 """GGUF aliases, native storage, and safetensors coexistence contracts."""
 
 import io
+import os
 from types import SimpleNamespace
 
 import numpy as np
@@ -122,10 +123,14 @@ def test_gguf_compile_references_quantized_ranges_without_materializing(checkpoi
     with pytest.raises(ArtifactError, match="missing"):
         verify_rdata(assets, module=module)
     # On another host: FLAGMEGA_SOURCE_PATH finds a file of the same name, still checked by size and digest.
-    elsewhere = tmp_path / "elsewhere"
+    # A same-name file of another size in an earlier directory is passed over; a symlinked directory resolves.
+    elsewhere, decoy = tmp_path / "elsewhere", tmp_path / "decoy"
     elsewhere.mkdir()
+    decoy.mkdir()
+    (decoy / checkpoint.path.name).write_bytes(b"not the model")
     checkpoint.path.with_suffix(".moved").rename(elsewhere / checkpoint.path.name)
-    monkeypatch.setenv("FLAGMEGA_SOURCE_PATH", str(elsewhere))
+    (tmp_path / "models").symlink_to(elsewhere)
+    monkeypatch.setenv("FLAGMEGA_SOURCE_PATH", os.pathsep.join([str(decoy), str(tmp_path / "models")]))
     with pytest.raises(ArtifactError, match="source hash mismatch"):
         verify_rdata(assets, module=module)  # still the changed bytes
     data[-1] ^= 1

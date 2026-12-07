@@ -96,6 +96,12 @@ def test_entries_named_by_declared_ranges(model):
     transformed["programs"][0]["transforms"] = [{"shape": [1], "source_strides": [1]}]
     with pytest.raises(SystemExit, match="untransformed"):
         declared_names(g, transformed, "t")
+    elsewhere = _v5_index(g, g.sha256(), whole)
+    elsewhere["programs"][1]["ranges"] = [[0, g.nbytes["blk.1.ffn_up.weight"]]]  # right size, another entry's offset
+    with pytest.raises(SystemExit, match="exactly its entry"):
+        declared_names(g, elsewhere, "t")
+    with pytest.raises(SystemExit, match="two rdata entries"):
+        declared_names(g, _v5_index(g, g.sha256(), whole + [whole[1]]), "t")
 
 
 def test_recorded_chunks(tmp_path):
