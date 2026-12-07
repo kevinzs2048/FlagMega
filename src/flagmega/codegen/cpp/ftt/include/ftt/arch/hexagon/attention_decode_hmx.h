@@ -70,7 +70,92 @@ template <int HeadDim, unsigned CH, class KeyRow> struct job {
     const layout<CH> *l;
     int64_t chunk, chunks;
     unsigned s_ready;
+    // Ring staging (v73): each chunk's K and V rows of a KV head in one 2D UDMA transfer each, into raw slot c % 2,
+    // issued two chunks ahead by the part owning the head (kv % parts), so the transfers run under the other phases.
+    bool ring = false;
+    bool bypass = false;  // ring transfers past L2 (the call wrote the data cache back first)
+    uint32_t raw = 0, raw_slot = 0;
 };
+
+constexpr unsigned RING_HEADS = 8;  // KV heads per part at most (2 transfers each, 2 chunks in flight: 32 ring slots)
+struct ring_pending {
+    udma_descriptor *d[2][RING_HEADS][2];
+};
+alignas(128) inline ring_pending g_ring_pending[pool_parts];
+
+inline udma_descriptor *stage_rows_n(udma_ring &r, const void *src, void *dst, unsigned row_bytes, unsigned src_stride,
+                                     unsigned nrows, bool bypass) {
+    if (!r.tail) r.tail = &r.descriptors[udma_ring_size - 1];
+    udma_descriptor *x = &r.descriptors[r.next++ % udma_ring_size];
+    memset(x, 0, sizeof(*x));
+    x->desc_size = 1;  // 2D; past L2 only when the data cache was written back (KV rows are written by HVX stores)
+    x->src_bypass = bypass ? 1 : 0;
+    x->src = src;
+    x->dst = dst;
+    x->row_size = row_bytes;
+    x->nrows = nrows;
+    x->src_stride = src_stride;
+    x->dst_stride = row_bytes;
+    __asm__ __volatile__(" release(%0):at" : : "r"(x));
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(r.tail), "r"(x));
+    r.tail = x;
+    return x;
+}
+
+// Chunk c's rows of the part's KV heads: one K and one V transfer per head into raw slot c % 2.
+template <int HeadDim, unsigned CH, class KeyRow>
+inline void ring_issue(const job<HeadDim, CH, KeyRow> &j, int64_t c, unsigned part, unsigned parts) {
+    if (c >= j.chunks) return;
+    constexpr unsigned row_bytes = HeadDim * 2;
+    const int64_t c0 = c * CH, rows = j.length - c0 < int64_t(CH) ? j.length - c0 : int64_t(CH);
+    udma_ring &ring = attention_prefill::g_attn_rings[part];
+    for (unsigned kv = part, k = 0; kv < j.kv_heads; kv += parts, ++k) {
+        const auto *r0 = reinterpret_cast<const char *>(j.key_row(kv, c0));
+        const unsigned stride = rows > 1 ? unsigned(reinterpret_cast<const char *>(j.key_row(kv, c0 + 1)) - r0) : row_bytes;
+        uint8_t *dst = j.work + j.raw + unsigned(c % 2) * j.raw_slot + kv * 2 * CH * row_bytes;
+        g_ring_pending[part].d[c % 2][k][0] = stage_rows_n(ring, r0, dst, row_bytes, stride, unsigned(rows), j.bypass);
+        g_ring_pending[part].d[c % 2][k][1] =
+            stage_rows_n(ring, r0 + j.value_offset * 2, dst + CH * row_bytes, row_bytes, stride, unsigned(rows), j.bypass);
+    }
+}
+
+// Chunk c's rows of the part's KV heads (raw slot c % 2) into tile slot c % 2, as stage_chunk writes them.
+template <int HeadDim, unsigned CH, class KeyRow>
+inline void ring_shuffle(const job<HeadDim, CH, KeyRow> &j, int64_t c, unsigned part, unsigned parts) {
+    constexpr unsigned NG = CH / 32;
+    constexpr unsigned V = HeadDim / 64, DT = HeadDim / 32, row_bytes = HeadDim * 2;
+    const layout<CH> &L = *j.l;
+    const unsigned slot = unsigned(c % 2);
+    const int64_t c0 = c * CH;
+    for (unsigned kv = part, k = 0; kv < j.kv_heads; kv += parts, ++k) {
+        udma_wait(g_ring_pending[part].d[slot][k][0]);
+        udma_wait(g_ring_pending[part].d[slot][k][1]);
+        uint8_t *rk = j.work + j.raw + slot * j.raw_slot + kv * 2 * CH * row_bytes, *rv = rk + CH * row_bytes;
+        for (unsigned g = 0; g < NG; ++g) {
+            const int64_t t0 = c0 + 32 * g;
+            if (t0 >= j.length) break;
+            uint8_t *kb = rk + g * 32 * row_bytes, *vb = rv + g * 32 * row_bytes;
+            if (t0 + 32 > j.length)  // rows past the context: zero, no NaN in the products
+                for (int64_t t = j.length - t0; t < 32; ++t)
+                    for (unsigned m = 0; m < V; ++m) {
+                        reinterpret_cast<HVX_Vector *>(kb + t * row_bytes)[m] = Q6_V_vzero();
+                        reinterpret_cast<HVX_Vector *>(vb + t * row_bytes)[m] = Q6_V_vzero();
+                    }
+            uint8_t *kd = j.work + L.kbuf + slot * L.kslot + (kv * NG + g) * DT * TILE;
+            uint8_t *vd = j.work + L.vbuf + slot * L.vslot + kv * DT * NG * TILE;
+            const HVX_Vector *kr = reinterpret_cast<const HVX_Vector *>(kb), *vr = reinterpret_cast<const HVX_Vector *>(vb);
+            for (unsigned p = 0; p < 16; ++p)
+                for (unsigned m = 0; m < V; ++m) {
+                    const HVX_VectorPair wk = Q6_W_vshuff_VVR(kr[(2 * p + 1) * V + m], kr[2 * p * V + m], -2);
+                    const HVX_VectorPair wv = Q6_W_vshuff_VVR(vr[(2 * p + 1) * V + m], vr[2 * p * V + m], -2);
+                    reinterpret_cast<HVX_Vector *>(kd + (2 * m) * TILE)[p] = Q6_V_lo_W(wk);
+                    reinterpret_cast<HVX_Vector *>(kd + (2 * m + 1) * TILE)[p] = Q6_V_hi_W(wk);
+                    reinterpret_cast<HVX_Vector *>(vd + ((2 * m) * NG + g) * TILE)[p] = Q6_V_lo_W(wv);
+                    reinterpret_cast<HVX_Vector *>(vd + ((2 * m + 1) * NG + g) * TILE)[p] = Q6_V_hi_W(wv);
+                }
+        }
+    }
+}
 
 // Per pool part: UDMA transfers of the next chunk's first items issued at the end of the previous staging, so they
 // run while the HMX products and the softmax do (chunk1: their chunk + 1, 0 none). Trivial and zero-initialized: the
@@ -212,7 +297,12 @@ template <int HeadDim, unsigned CH, class KeyRow> inline void phase_a(void *opaq
     const auto &j = *static_cast<const job<HeadDim, CH, KeyRow> *>(opaque);
     constexpr unsigned NG = CH / 32;
     const layout<CH> &L = *j.l;
-    if (j.chunk + 1 < j.chunks) stage_chunk<HeadDim, CH>(j, j.chunk + 1, j.chunk + 2 < j.chunks ? j.chunk + 2 : -1, part, parts);
+    if (j.ring) {  // issue chunk + 2 (and chunk 0 at the start), then chunk + 1 into its tiles
+        if (j.chunk < 0) ring_issue<HeadDim, CH>(j, 0, part, parts);
+        ring_issue<HeadDim, CH>(j, j.chunk + 2, part, parts);
+        if (j.chunk + 1 < j.chunks) ring_shuffle<HeadDim, CH>(j, j.chunk + 1, part, parts);
+    } else if (j.chunk + 1 < j.chunks)
+        stage_chunk<HeadDim, CH>(j, j.chunk + 1, j.chunk + 2 < j.chunks ? j.chunk + 2 : -1, part, parts);
     if (j.chunk < 0) return;
     const unsigned items = j.kv_heads * NG;
     for (unsigned it = items * part / parts; it < items * (part + 1) / parts; ++it) {
@@ -445,6 +535,30 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
     };
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(stage0) *>(o))(p, ps); }, &stage0);
 #else
+#if !defined(FTT_ATTN_DEC_NO_RING)
+    {  // ring staging when two raw chunk slots fit beside the layout and every chunk's rows are evenly strided
+        const uint32_t raw_slot = uint32_t(kv_heads) * 2u * CH * HeadDim * 2u;
+        bool ring = ad::TILE + config + L.end + 2 * raw_slot <= hmx_vtcm_bytes && unsigned(kv_heads) <= ad::RING_HEADS * pool_parts;
+        for (unsigned kv = 0; ring && kv < unsigned(kv_heads); ++kv)
+            for (int64_t c = 0; ring && c < chunks; ++c) {
+                const int64_t c0 = c * CH, rows = length - c0 < int64_t(CH) ? length - c0 : int64_t(CH);
+                if (rows < 2) continue;
+                const auto *r0 = reinterpret_cast<const char *>(key_row(kv, c0));
+                const int64_t stride = reinterpret_cast<const char *>(key_row(kv, c0 + 1)) - r0;
+                ring = stride >= int64_t(HeadDim * 2) && stride <= 0xffff &&
+                       reinterpret_cast<const char *>(key_row(kv, c0 + rows - 1)) == r0 + (rows - 1) * stride;
+            }
+        j.ring = ring;
+#if !defined(FTT_ATTN_DEC_NO_BYPASS)
+        // The KV rows are written by HVX stores (qkv_rope_with_cache, the prefill programs) and nothing writes them
+        // back: one write-back of L1 and L2 now, then every row in memory is current and the transfers may bypass L2
+        // (2D L2-coherent transfers of 512-byte rows ran at about half the bypassed rate).
+        if (ring) j.bypass = qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE) == QURT_EOK;
+#endif
+        j.raw = L.end;
+        j.raw_slot = raw_slot;
+    }
+#endif
     parallel_parts(ad::phase_a<HeadDim, CH, KeyRow>, &j);  // stage chunk 0
 #endif
 #if defined(FTT_ATTN_DEC_PROFILE)
