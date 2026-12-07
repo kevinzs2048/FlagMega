@@ -159,7 +159,12 @@ def chunks_of(named, total):
     spans = sorted(layers.values())
     cuts |= {lo for lo, _ in spans} | {spans[-1][1], total}
     cuts = sorted(c for c in cuts if c <= total)
-    return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
+    chunks = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
+    # The first chunk is the programs' rdata argument and holds no weight: empty when a weight starts the image (a
+    # prefix part's token_embd).
+    if any(off == 0 and name is not None for off, _, name in named):
+        chunks.insert(0, (0, 0))
+    return chunks
 
 
 def program_args(artifact):
