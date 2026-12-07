@@ -200,6 +200,15 @@ def program_args(artifact):
     return manifest, int(module.metadata.get("tokens_per_call", 1)), args, (capacity, blocks)
 
 
+def write_outputs(out, files):
+    """Write each file to a .tmp and rename it over the old one, never in place: a build copied with hard links
+    (cp -al) shares these inodes with the original."""
+    for name, data in files.items():
+        tmp = out / (name + ".tmp")
+        tmp.write_bytes(data)
+        tmp.replace(out / name)
+
+
 def export_part(gguf, build, libdir, part, sizes, kv_layout):
     decode = build / f"decode-s{part}"
     artifacts = [(decode, 1)] + [(build / f"prefill{n}-s{part}", n) for n in sizes]
@@ -275,12 +284,8 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
     lines += records
     out = decode / "assets" / "ggml"
     out.mkdir(parents=True, exist_ok=True)
-    # Each file replaced, never rewritten in place: a build copied with hard links (cp -al) shares these inodes.
-    for name, data in (("init.bin", bytes(init)), ("derived.bin", bytes(derived)),
-                       ("manifest.txt", ("\n".join(lines) + "\n").encode())):
-        tmp = out / (name + ".tmp")
-        tmp.write_bytes(data)
-        tmp.replace(out / name)
+    write_outputs(out, {"init.bin": bytes(init), "derived.bin": bytes(derived),
+                        "manifest.txt": ("\n".join(lines) + "\n").encode()})
     n_w = sum(1 for _, _, name in named if name is not None)
     print(f"{out}/manifest.txt: {len(artifacts)} programs, {n_w} weights, {len(named) - n_w} derived "
           f"({len(derived)} B), {len(chunks)} chunks, library {crc:08x}")
