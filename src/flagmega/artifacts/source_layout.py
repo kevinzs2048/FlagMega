@@ -720,7 +720,15 @@ def source_file(root, source):
     if external is not None:
         if "path" in source or not isinstance(external, str) or not os.path.isabs(external):
             raise ArtifactError("Rdata external source must name one absolute file and no snapshot.")
-        return Path(external)
+        path = Path(external)
+        if not path.exists():
+            # A build made on another host (x86 with the Hexagon tools) runs where the checkpoint has another
+            # directory: FLAGMEGA_SOURCE_PATH lists where to look for a file of the same name. Its size and SHA-256
+            # are checked as for the recorded path.
+            for directory in os.environ.get("FLAGMEGA_SOURCE_PATH", "").split(os.pathsep):
+                if directory and (Path(directory) / path.name).is_file():
+                    return Path(directory) / path.name
+        return path
     return resolve_artifact_path(root, str(source.get("path", "")))
 
 

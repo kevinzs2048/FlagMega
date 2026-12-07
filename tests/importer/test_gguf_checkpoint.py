@@ -79,7 +79,7 @@ def test_gguf_preserves_packed_storage_and_scalar_semantics(checkpoint):
     assert torch.all(checkpoint.load_tensor("blk.0.attn_norm.weight") == 1.25)
 
 
-def test_gguf_compile_references_quantized_ranges_without_materializing(checkpoint, tmp_path):
+def test_gguf_compile_references_quantized_ranges_without_materializing(checkpoint, tmp_path, monkeypatch):
     imported = Qwen35Layer0Importer(checkpoint).import_module()
     assert imported.node_map["gated_delta_net"].attrs["value_head_order"] == "tiled"
     module = Compiler(CompileOptions(target="nvidia-sm120")).compile(imported).module
@@ -121,6 +121,16 @@ def test_gguf_compile_references_quantized_ranges_without_materializing(checkpoi
     checkpoint.path.rename(checkpoint.path.with_suffix(".moved"))
     with pytest.raises(ArtifactError, match="missing"):
         verify_rdata(assets, module=module)
+    # On another host: FLAGMEGA_SOURCE_PATH finds a file of the same name, still checked by size and digest.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    checkpoint.path.with_suffix(".moved").rename(elsewhere / checkpoint.path.name)
+    monkeypatch.setenv("FLAGMEGA_SOURCE_PATH", str(elsewhere))
+    with pytest.raises(ArtifactError, match="source hash mismatch"):
+        verify_rdata(assets, module=module)  # still the changed bytes
+    data[-1] ^= 1
+    (elsewhere / checkpoint.path.name).write_bytes(bytes(data))
+    verify_rdata(assets, module=module)
 
 
 def test_gguf_scalar_ranges_only_for_untransformed_values(checkpoint):

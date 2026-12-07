@@ -2,7 +2,8 @@
 # falls in a layer (or the tail) region goes through ftt_rdata_chunk[k] (one launch argument per chunk, after the
 # program's original arguments). `rdata` itself keeps only the head region [0, first layer). Chunk rule = provider's
 # (flagos-hexagon.cpp rdata_chunks): head, one chunk per layer [lo_l, lo_{l+1}), last layer [lo, hi), tail [hi, total).
-#   chunkgen.py SRC_PREFIX DST_PREFIX RELOC_PREFIX     e.g. det/v73 det/ck det/reloc  (parts s0..s2)
+#   chunkgen.py SRC_PREFIX DST_PREFIX RELOC_PREFIX [PARTS]   e.g. det/v73 det/ck det/reloc  (parts s0..s<PARTS-1>, 3)
+#   (RELOC_PREFIX-s<i>.txt: "offset nbytes name|-" per rdata entry; build_ggml.py writes it from the v5 declarations)
 #   chunkgen.py table CHUNKS.txt SRC_DIR...           add the table below to sources chunked before it existed
 # The library built from DST_PREFIX-s<i> takes exactly these chunks, and carries them: every source gets
 # flagmega_rdata_chunk_table (chunk_table below). export.ggml_hexagon writes the library's table into the manifest,
@@ -117,7 +118,7 @@ if sys.argv[1] == "table":
     sys.exit(0)
 
 src, dst, rel = sys.argv[1:4]
-for i in range(3):
+for i in range(int(sys.argv[4]) if len(sys.argv) > 4 else 3):
     chunks, total = chunks_of(f"{rel}-s{i}.txt")
     with open(f"chunks-s{i}.txt", "w") as f:
         f.writelines(f"{lo} {hi}\n" for lo, hi in chunks)
