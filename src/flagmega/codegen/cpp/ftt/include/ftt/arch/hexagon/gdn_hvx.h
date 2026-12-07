@@ -1294,7 +1294,8 @@ inline float gdn_f32_dot(const W *w_row, const X *x, int64_t K) {
 }
 
 // Exact FP32 HVX batched gate projection for prefill chunks (T x K activations against H_v x K FP32 b/a weights):
-// each thread owns a contiguous head slice and tiles 4 tokens at a time so w_b/w_a stay L1-resident across all T tokens.
+// parallelizes over 4-token blocks and tiles K in 512-float L1D-hot slices across all heads so x is read ONCE
+// from DDR (2 MB instead of 64 MB for 32 heads) while wb/wa stay shared in L2 across all threads.
 template <int64_t K, int64_t T, class RowAt, class W>
 inline bool gdn_f32_gate_rows_pair(RowAt x_at, const W *wb, const W *wa, int64_t heads, float *out_b, float *out_a) {
     using X = std::remove_cv_t<std::remove_pointer_t<decltype(x_at(0))>>;
@@ -1302,48 +1303,72 @@ inline bool gdn_f32_gate_rows_pair(RowAt x_at, const W *wb, const W *wa, int64_t
         return false;
     } else {
         const int64_t n_tb = (T + 3) / 4;
-        const int64_t work = heads * n_tb;
-        parallel_for(work, [&](int64_t begin, int64_t end) {
-            for (int64_t idx = begin; idx < end; ++idx) {
-                const int64_t h = idx / n_tb;
-                const int64_t tb = idx % n_tb;
+        parallel_for(n_tb, [&](int64_t tb0, int64_t tb1) {
+            constexpr int64_t k_tile = 512;
+            for (int64_t tb = tb0; tb < tb1; ++tb) {
                 const int64_t t0 = tb * 4;
                 const int cnt = int(T - t0 < 4 ? T - t0 : 4);
-                const float *const wr_b = wb + h * K;
-                const float *const wr_a = wa + h * K;
                 const float *x0 = x_at(t0);
                 const float *x1 = cnt > 1 ? x_at(t0 + 1) : x0;
                 const float *x2 = cnt > 2 ? x_at(t0 + 2) : x0;
                 const float *x3 = cnt > 3 ? x_at(t0 + 3) : x0;
-                HVX_Vector ab0 = Q6_V_vzero(), ab1 = Q6_V_vzero(), ab2 = Q6_V_vzero(), ab3 = Q6_V_vzero();
-                HVX_Vector aa0 = Q6_V_vzero(), aa1 = Q6_V_vzero(), aa2 = Q6_V_vzero(), aa3 = Q6_V_vzero();
-                for (int64_t k = 0; k < K; k += 32) {
-                    const HVX_Vector wvb = *reinterpret_cast<const HVX_UVector *>(wr_b + k);
-                    const HVX_Vector wva = *reinterpret_cast<const HVX_UVector *>(wr_a + k);
-                    const HVX_Vector vx0 = *reinterpret_cast<const HVX_UVector *>(x0 + k);
-                    const HVX_Vector vx1 = *reinterpret_cast<const HVX_UVector *>(x1 + k);
-                    const HVX_Vector vx2 = *reinterpret_cast<const HVX_UVector *>(x2 + k);
-                    const HVX_Vector vx3 = *reinterpret_cast<const HVX_UVector *>(x3 + k);
-                    ab0 = Q6_Vqf32_vadd_Vqf32Vqf32(ab0, Q6_Vqf32_vmpy_VsfVsf(wvb, vx0));
-                    ab1 = Q6_Vqf32_vadd_Vqf32Vqf32(ab1, Q6_Vqf32_vmpy_VsfVsf(wvb, vx1));
-                    ab2 = Q6_Vqf32_vadd_Vqf32Vqf32(ab2, Q6_Vqf32_vmpy_VsfVsf(wvb, vx2));
-                    ab3 = Q6_Vqf32_vadd_Vqf32Vqf32(ab3, Q6_Vqf32_vmpy_VsfVsf(wvb, vx3));
-                    aa0 = Q6_Vqf32_vadd_Vqf32Vqf32(aa0, Q6_Vqf32_vmpy_VsfVsf(wva, vx0));
-                    aa1 = Q6_Vqf32_vadd_Vqf32Vqf32(aa1, Q6_Vqf32_vmpy_VsfVsf(wva, vx1));
-                    aa2 = Q6_Vqf32_vadd_Vqf32Vqf32(aa2, Q6_Vqf32_vmpy_VsfVsf(wva, vx2));
-                    aa3 = Q6_Vqf32_vadd_Vqf32Vqf32(aa3, Q6_Vqf32_vmpy_VsfVsf(wva, vx3));
-                }
-                const float rb[4] = {
-                    hvx_sum_sf(Q6_Vsf_equals_Vqf32(ab0)), hvx_sum_sf(Q6_Vsf_equals_Vqf32(ab1)),
-                    hvx_sum_sf(Q6_Vsf_equals_Vqf32(ab2)), hvx_sum_sf(Q6_Vsf_equals_Vqf32(ab3)),
-                };
-                const float ra[4] = {
-                    hvx_sum_sf(Q6_Vsf_equals_Vqf32(aa0)), hvx_sum_sf(Q6_Vsf_equals_Vqf32(aa1)),
-                    hvx_sum_sf(Q6_Vsf_equals_Vqf32(aa2)), hvx_sum_sf(Q6_Vsf_equals_Vqf32(aa3)),
-                };
                 for (int c = 0; c < cnt; ++c) {
-                    out_b[(t0 + c) * heads + h] = rb[c];
-                    out_a[(t0 + c) * heads + h] = ra[c];
+                    float *ob = out_b + (t0 + c) * heads;
+                    float *oa = out_a + (t0 + c) * heads;
+                    for (int64_t h = 0; h < heads; ++h) {
+                        ob[h] = 0.0f;
+                        oa[h] = 0.0f;
+                    }
+                }
+                for (int64_t kb = 0; kb < K; kb += k_tile) {
+                    const int64_t ke = (kb + k_tile < K) ? (kb + k_tile) : K;
+                    const uint64_t slice_bytes = uint64_t(ke - kb) * 4ull;
+                    if (slice_bytes <= 0xffffull) {
+                        const uint64_t fcfg = (slice_bytes << 32) | (slice_bytes << 16) | 1ull;
+                        Q6_l2fetch_AP(const_cast<float *>(x0 + kb), fcfg);
+                        if (cnt > 1) Q6_l2fetch_AP(const_cast<float *>(x1 + kb), fcfg);
+                        if (cnt > 2) Q6_l2fetch_AP(const_cast<float *>(x2 + kb), fcfg);
+                        if (cnt > 3) Q6_l2fetch_AP(const_cast<float *>(x3 + kb), fcfg);
+                    }
+                    for (int64_t h = 0; h < heads; ++h) {
+                        if (h + 1 < heads && slice_bytes <= 0xffffull) {
+                            const uint64_t fcfg = (slice_bytes << 32) | (slice_bytes << 16) | 1ull;
+                            Q6_l2fetch_AP(const_cast<float *>(wb + (h + 1) * K + kb), fcfg);
+                            Q6_l2fetch_AP(const_cast<float *>(wa + (h + 1) * K + kb), fcfg);
+                        }
+                        const float *const wr_b = wb + h * K;
+                        const float *const wr_a = wa + h * K;
+                        HVX_Vector ab0 = Q6_V_vzero(), ab1 = Q6_V_vzero(), ab2 = Q6_V_vzero(), ab3 = Q6_V_vzero();
+                        HVX_Vector aa0 = Q6_V_vzero(), aa1 = Q6_V_vzero(), aa2 = Q6_V_vzero(), aa3 = Q6_V_vzero();
+                        for (int64_t k = kb; k < ke; k += 32) {
+                            const HVX_Vector wvb = *reinterpret_cast<const HVX_UVector *>(wr_b + k);
+                            const HVX_Vector wva = *reinterpret_cast<const HVX_UVector *>(wr_a + k);
+                            const HVX_Vector vx0 = *reinterpret_cast<const HVX_UVector *>(x0 + k);
+                            const HVX_Vector vx1 = *reinterpret_cast<const HVX_UVector *>(x1 + k);
+                            const HVX_Vector vx2 = *reinterpret_cast<const HVX_UVector *>(x2 + k);
+                            const HVX_Vector vx3 = *reinterpret_cast<const HVX_UVector *>(x3 + k);
+                            ab0 = Q6_Vqf32_vadd_Vqf32Vqf32(ab0, Q6_Vqf32_vmpy_VsfVsf(wvb, vx0));
+                            ab1 = Q6_Vqf32_vadd_Vqf32Vqf32(ab1, Q6_Vqf32_vmpy_VsfVsf(wvb, vx1));
+                            ab2 = Q6_Vqf32_vadd_Vqf32Vqf32(ab2, Q6_Vqf32_vmpy_VsfVsf(wvb, vx2));
+                            ab3 = Q6_Vqf32_vadd_Vqf32Vqf32(ab3, Q6_Vqf32_vmpy_VsfVsf(wvb, vx3));
+                            aa0 = Q6_Vqf32_vadd_Vqf32Vqf32(aa0, Q6_Vqf32_vmpy_VsfVsf(wva, vx0));
+                            aa1 = Q6_Vqf32_vadd_Vqf32Vqf32(aa1, Q6_Vqf32_vmpy_VsfVsf(wva, vx1));
+                            aa2 = Q6_Vqf32_vadd_Vqf32Vqf32(aa2, Q6_Vqf32_vmpy_VsfVsf(wva, vx2));
+                            aa3 = Q6_Vqf32_vadd_Vqf32Vqf32(aa3, Q6_Vqf32_vmpy_VsfVsf(wva, vx3));
+                        }
+                        const float rb[4] = {
+                            hvx_sum_sf(Q6_Vsf_equals_Vqf32(ab0)), hvx_sum_sf(Q6_Vsf_equals_Vqf32(ab1)),
+                            hvx_sum_sf(Q6_Vsf_equals_Vqf32(ab2)), hvx_sum_sf(Q6_Vsf_equals_Vqf32(ab3)),
+                        };
+                        const float ra[4] = {
+                            hvx_sum_sf(Q6_Vsf_equals_Vqf32(aa0)), hvx_sum_sf(Q6_Vsf_equals_Vqf32(aa1)),
+                            hvx_sum_sf(Q6_Vsf_equals_Vqf32(aa2)), hvx_sum_sf(Q6_Vsf_equals_Vqf32(aa3)),
+                        };
+                        for (int c = 0; c < cnt; ++c) {
+                            out_b[(t0 + c) * heads + h] += rb[c];
+                            out_a[(t0 + c) * heads + h] += ra[c];
+                        }
+                    }
                 }
             }
         });

@@ -1,5 +1,6 @@
 #include <ftt/arch/hexagon/norm_hvx.h>
 #include <ftt/arch/hexagon/hmx_q8_0.h>
+#include <ftt/arch/hexagon/hc_fusion.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "norm_apply" and call.variant == "local" %}
@@ -46,6 +47,34 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             auto *const ftt_scale = {{ call.scale | cppexpr }};
             auto *const ftt_bias = {{ call.bias | cppexpr }};
             auto *const ftt_result = {{ call.result | cppexpr }};
+{% if call.hc_defer_norm_to_tile_mul | default(false) and not call.use_mean %}
+            if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>
+                          && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_scale)>>, float>
+                          && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_bias)>>, float>
+                          && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_stats)>>, float>
+                          && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                          && (ftt_n % 32 == 0)) {
+                static int ftt_hc_na_lin;
+                if (!ftt_hc_na_lin) {
+                    bool ok_lin = true;
+                    for (ftt::dim_t r = 0; ok_lin && r < {{ ftt_rows }}LL; ++r)
+                        ok_lin = (ftt_square_at(r * ftt_n) == r);
+                    ftt_hc_na_lin = ok_lin ? 1 : -1;
+                }
+                if (ftt_hc_na_lin > 0) {
+                    const bool need_stats = (ftt::hexagon::g_hc_norm_stats.stats_dst == ftt_stats
+                                             && ftt::hexagon::g_hc_norm_stats.src == ftt_source
+                                             && ftt::hexagon::g_hc_norm_stats.rows == {{ ftt_rows }}LL
+                                             && ftt::hexagon::g_hc_norm_stats.cols == ftt_n);
+                    ftt::hexagon::g_hc_norm_stats.stats_dst = nullptr;
+                    ftt::hexagon::g_hc_norm_apply = {
+                        ftt_source, ftt_scale, ftt_bias, ftt_stats, ftt_result,
+                        {{ ftt_rows }}LL, ftt_n, {{ call.epsilon }}f, need_stats
+                    };
+                    return;
+                }
+            }
+{% endif %}
             bool ftt_ok = true;
             auto ftt_row_apply = [&](ftt::dim_t ftt_row) {
 {% if call.use_mean %}

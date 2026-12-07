@@ -1,4 +1,5 @@
 #include <ftt/arch/hexagon/gdn_hvx.h>
+#include <ftt/arch/hexagon/hc_fusion.h>
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "norm_stats" and call.variant == "local" %}
@@ -65,6 +66,24 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             auto *const ftt_source = {{ call.source | cppexpr }};
             auto *const ftt_result = {{ call.result | cppexpr }};
             if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>) {
+{% if call.hc_defer_norm_stats | default(false) and not call.use_mean %}
+                if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+                    static int ftt_hc_ns_lin;
+                    if (!ftt_hc_ns_lin) {
+                        bool ok_lin = (ftt_row_stride == {{ call.reduction_capacity }}LL);
+                        for (ftt::dim_t row = 0; ok_lin && row < {{ call.outer_capacity }}LL; ++row)
+                            ok_lin = (ftt_result_offset[row] == row);
+                        ftt_hc_ns_lin = ok_lin ? 1 : -1;
+                    }
+                    if (ftt_hc_ns_lin > 0) {
+                        ftt::hexagon::g_hc_norm_stats = {
+                            ftt_source + ftt_row_base, ftt_result,
+                            {{ call.outer_capacity }}LL, {{ call.reduction_capacity }}LL
+                        };
+                        return;
+                    }
+                }
+{% endif %}
 {% if call.row_stats_from_add | default(false) and not call.use_mean %}
                 // The add before this call published these rows' square sums.
                 const ftt::hexagon::row_stats_board ftt_board = ftt::hexagon::g_row_stats_board;

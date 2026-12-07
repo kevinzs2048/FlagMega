@@ -737,12 +737,75 @@ inline bool q8_0_rows_small(const T *source, RowAt row_at, Active active, int64_
         if (small_rows < 0) return false;
         const unsigned char *base = row_at(0);
         if (!pin_q8_0_gguf(base, small_rows, K)) return false;
+        const int64_t row_bytes = q8_0_row_bytes(K);
+        const int64_t n_blocks = K / 32;
+        if (small_rows <= 4 && n_blocks >= 64) {
+            // Fast K-split 8-thread direct FP32 dot: skips q8_0_activation quantize and inner vror reductions!
+            constexpr int64_t n_chunks = 8;
+            alignas(128) float partials[n_chunks][4] = {};
+            const int64_t b_per_chunk = (n_blocks + n_chunks - 1) / n_chunks;
+            const int64_t b_step = (b_per_chunk + 3) & ~int64_t(3);
+            parallel_for(n_chunks, [&](int64_t c0, int64_t c1) {
+                alignas(128) unsigned char qbuf[128];
+                for (int64_t c = c0; c < c1; ++c) {
+                    const int64_t b_start = c * b_step;
+                    const int64_t b_end = (b_start + b_step < n_blocks) ? (b_start + b_step) : n_blocks;
+                    if (b_start >= b_end) continue;
+                    HVX_Vector acc[4] = {Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero()};
+                    for (int64_t b = b_start; b < b_end; b += 4) {
+                        const HVX_Vector x0 = *reinterpret_cast<const HVX_UVector *>(source + (b + 0) * 32);
+                        const HVX_Vector x1 = *reinterpret_cast<const HVX_UVector *>(source + (b + 1) * 32);
+                        const HVX_Vector x2 = *reinterpret_cast<const HVX_UVector *>(source + (b + 2) * 32);
+                        const HVX_Vector x3 = *reinterpret_cast<const HVX_UVector *>(source + (b + 3) * 32);
+                        for (int64_t r = 0; r < small_rows; ++r) {
+                            const unsigned char *const row = base + r * row_bytes;
+                            _Float16 h0, h1, h2, h3;
+                            const unsigned char *p0 = row + (b + 0) * 34;
+                            const unsigned char *p1 = row + (b + 1) * 34;
+                            const unsigned char *p2 = row + (b + 2) * 34;
+                            const unsigned char *p3 = row + (b + 3) * 34;
+                            memcpy(&h0, p0, 2); memcpy(qbuf +  0, p0 + 2, 32);
+                            memcpy(&h1, p1, 2); memcpy(qbuf + 32, p1 + 2, 32);
+                            memcpy(&h2, p2, 2); memcpy(qbuf + 64, p2 + 2, 32);
+                            memcpy(&h3, p3, 2); memcpy(qbuf + 96, p3 + 2, 32);
+                            const HVX_VectorPair w16 = Q6_Wh_vunpack_Vb(*reinterpret_cast<const HVX_Vector *>(qbuf));
+                            const HVX_VectorPair w32_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(w16));
+                            const HVX_VectorPair w32_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(w16));
+                            const HVX_Vector w0 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_01)), hvx_f32(static_cast<float>(h0)));
+                            const HVX_Vector w1 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_01)), hvx_f32(static_cast<float>(h1)));
+                            const HVX_Vector w2 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_23)), hvx_f32(static_cast<float>(h2)));
+                            const HVX_Vector w3 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_23)), hvx_f32(static_cast<float>(h3)));
+                            acc[r] = Q6_Vqf32_vadd_Vqf32Vqf32(acc[r], Q6_Vqf32_vmpy_VsfVsf(x0, w0));
+                            acc[r] = Q6_Vqf32_vadd_Vqf32Vqf32(acc[r], Q6_Vqf32_vmpy_VsfVsf(x1, w1));
+                            acc[r] = Q6_Vqf32_vadd_Vqf32Vqf32(acc[r], Q6_Vqf32_vmpy_VsfVsf(x2, w2));
+                            acc[r] = Q6_Vqf32_vadd_Vqf32Vqf32(acc[r], Q6_Vqf32_vmpy_VsfVsf(x3, w3));
+                        }
+                    }
+                    for (int64_t r = 0; r < small_rows; ++r) {
+                        HVX_Vector v = Q6_Vsf_equals_Vqf32(acc[r]);
+                        v = Q6_Vsf_vadd_VsfVsf(v, Q6_V_vror_VR(v, 64));
+                        v = Q6_Vsf_vadd_VsfVsf(v, Q6_V_vror_VR(v, 32));
+                        v = Q6_Vsf_vadd_VsfVsf(v, Q6_V_vror_VR(v, 16));
+                        v = Q6_Vsf_vadd_VsfVsf(v, Q6_V_vror_VR(v, 8));
+                        v = Q6_Vsf_vadd_VsfVsf(v, Q6_V_vror_VR(v, 4));
+                        const int32_t bits = Q6_R_vextract_VR(v, 0);
+                        float val;
+                        memcpy(&val, &bits, 4);
+                        partials[c][r] = val;
+                    }
+                }
+            });
+            for (int64_t r = 0; r < small_rows; ++r) {
+                float s = 0.0f;
+                for (int64_t c = 0; c < n_chunks; ++c) s += partials[c][r];
+                out[r] = s;
+            }
+            return true;
+        }
         const uint32_t *words;
         const float *scales;
         q8_0_activation<K>(source, words, scales);
         const int16_t *const act_i16 = reinterpret_cast<const int16_t *>(words);
-        const int64_t row_bytes = q8_0_row_bytes(K);
-        const int64_t n_blocks = K / 32;
         auto dot_range = [&](const unsigned char *row, int64_t b0, int64_t b1) -> float {
             alignas(128) unsigned char qbuf[128];
             float acc = 0.0f;

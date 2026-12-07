@@ -383,14 +383,23 @@ def _pair_hexagon_gdn_handoff(descriptor) -> None:
         return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
 
     by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    stops = {"gdn_recurrent", "paged_attention_partial", "norm_apply", "routed_experts"}
     for index, rec in enumerate(calls):
         if rec.get("family") != "gdn_recurrent" or owner(rec) is None:
             continue
-        after = by_position.get((owner(rec), int(rec["ordinal"]) + 1))
-        if after is None or calls[after].get("family") != "block_fp8":
-            continue
-        calls[index]["act_handoff_out"] = True
-        calls[after]["act_handoff_in"] = True
+        ordinal, takers = int(rec["ordinal"]) + 1, []
+        while (owner(rec), ordinal) in by_position:
+            after_idx = by_position[(owner(rec), ordinal)]
+            after = calls[after_idx]
+            if after.get("family") in stops:
+                break
+            if after.get("family") == "block_fp8":
+                takers.append(after_idx)
+            ordinal += 1
+        if takers:
+            calls[index]["act_handoff_out"] = True
+            for taker in takers:
+                calls[taker]["act_handoff_in"] = True
     descriptor["render_calls"] = calls
 
 
@@ -623,6 +632,50 @@ def _pair_hexagon_hc_fusions(descriptor) -> None:
             c0["hc_defer_to_mul"] = True
             c1["hc_consume_tile_mul"] = True
             claimed.update((i0, i1))
+            # Pattern 4: (optional norm_stats) -> norm_apply -> broadcast_to(tile) -> mul
+            if pos >= 1:
+                inorm, c_norm = fn_list[pos - 1]
+                other_op = c1.get("lhs") if c1.get("rhs") == b_res else c1.get("rhs")
+                if (inorm not in claimed
+                        and int(c0["ordinal"]) == int(c_norm["ordinal"]) + 1
+                        and c_norm.get("family") == "norm_apply" and c_norm.get("variant") == "local"
+                        and not c_norm.get("use_mean") and not c_norm.get("round_before_scale")
+                        and c_norm.get("local_capacity") == cap
+                        and isinstance(c_norm.get("normalization_size"), int)
+                        and c_norm["normalization_size"] >= 32
+                        and c_norm["normalization_size"] % 32 == 0
+                        and cap % c_norm["normalization_size"] == 0
+                        and c_norm.get("result") == other_op
+                        and is_dead_after(fn_list, pos + 1, other_op)):
+                    # Verify c1.result does not overlap c_norm.source (same exact pointer is safe per-row, partial overlap is not).
+                    def _bld_off4(expr: object) -> int | None:
+                        if not isinstance(expr, str) or "block_local_data" not in expr:
+                            return None
+                        m_off = re.search(r"\+\s*(\d+)", expr)
+                        return int(m_off.group(1)) if m_off else 0
+                    o_src, o_res = _bld_off4(c_norm.get("source")), _bld_off4(c1.get("result"))
+                    safe_out = (c1.get("result") == c_norm.get("source")
+                                or o_src is None or o_res is None or abs(o_res - o_src) >= cap)
+                    if safe_out:
+                        c_norm["act_handoff_out"] = False
+                        c_norm["hc_defer_norm_to_tile_mul"] = True
+                        claimed.add(inorm)
+                        if pos >= 2:
+                            istats, c_st = fn_list[pos - 2]
+                            norm_cols = c_norm["normalization_size"]
+                            norm_rows = cap // norm_cols
+                            if (istats not in claimed
+                                    and int(c_norm["ordinal"]) == int(c_st["ordinal"]) + 1
+                                    and c_st.get("family") == "norm_stats" and c_st.get("variant") == "local"
+                                    and not c_st.get("use_mean")
+                                    and not c_st.get("row_stats_from_add")
+                                    and c_st.get("outer_capacity") == norm_rows
+                                    and c_st.get("reduction_capacity") == norm_cols
+                                    and c_st.get("source") == c_norm.get("source")
+                                    and c_st.get("result") == c_norm.get("stats")
+                                    and is_dead_after(fn_list, pos - 1, c_st.get("result"))):
+                                c_st["hc_defer_norm_stats"] = True
+                                claimed.add(istats)
 
     descriptor["render_calls"] = calls
 

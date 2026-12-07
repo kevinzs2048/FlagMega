@@ -11,6 +11,7 @@
 #include <ftt/arch/hexagon/pool.h>
 #include <ftt/arch/hexagon/math_hvx.h>
 #include <ftt/arch/hexagon/hmx_q8_0.h>
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -23,7 +24,27 @@ inline bool hc_overlap(const void *a, size_t na, const void *b, size_t nb) {
     return a0 < b0 + nb && b0 < a0 + na;
 }
 
-// ---- Fusion 1: broadcast_to (repeating W-float tile, stride=0) -> elementwise/mul ----
+// ---- Fusion 1 (+ optional Fusion 4: norm_stats + norm_apply + tile_mul) ----
+struct hc_norm_stats_board {
+    const float *src;
+    const float *stats_dst;
+    int64_t rows;
+    int64_t cols;
+};
+struct hc_norm_apply_board {
+    const float *src;
+    const float *scale;
+    const float *bias;
+    const float *stats;
+    const float *normed;
+    int64_t rows;
+    int64_t cols;
+    float eps;
+    bool need_stats;
+};
+inline hc_norm_stats_board g_hc_norm_stats = {};
+inline hc_norm_apply_board g_hc_norm_apply = {};
+
 struct hc_bcast_mul_board {
     const float *dst;
     const float *src;
@@ -42,6 +63,86 @@ inline bool hc_try_tile_mul(const float *lhs, const float *rhs, float *res, int6
     const int64_t W = g_hc_bcast_mul.width;
     g_hc_bcast_mul.dst = nullptr;
     if (W <= 0 || (W % 32) != 0 || (total % W) != 0) return false;
+
+    // Fusion 4: (optional norm_stats) + norm_apply + broadcast_to(tile) + mul in a single L1-hot pass!
+    if (g_hc_norm_apply.normed == in
+        && g_hc_norm_apply.rows * g_hc_norm_apply.cols == total
+        && g_hc_norm_apply.cols > 0
+        && (g_hc_norm_apply.cols % 32) == 0
+        && (W % g_hc_norm_apply.cols) == 0) {
+        const float *const src = g_hc_norm_apply.src;
+        const float *const sc = g_hc_norm_apply.scale;
+        const float *const bi = g_hc_norm_apply.bias;
+        const float *const stats = g_hc_norm_apply.stats;
+        const int64_t rows = g_hc_norm_apply.rows;
+        const int64_t cols = g_hc_norm_apply.cols;
+        const float eps = g_hc_norm_apply.eps;
+        const bool need_stats = g_hc_norm_apply.need_stats;
+        g_hc_norm_apply.normed = nullptr;
+        const int64_t nv = cols / 32;
+        const float inv_n = 1.0f / static_cast<float>(cols);
+        parallel_for(rows, [&](int64_t r0, int64_t r1) {
+            const uint64_t row_bytes = uint64_t(cols) * 4ull;
+            auto fetch = [&](int64_t r) {
+                if (r < r1 && row_bytes <= 0xffffull)
+                    Q6_l2fetch_AP(const_cast<float *>(src + r * cols), (row_bytes << 32) | (row_bytes << 16) | 1ull);
+            };
+            fetch(r0);
+            fetch(r0 + 1);
+            for (int64_t r = r0; r < r1; ++r) {
+                fetch(r + 2);
+                const float *const xp = src + r * cols;
+                float sq;
+                if (need_stats) {
+                    HVX_Vector sq0 = Q6_V_vzero(), sq1 = Q6_V_vzero();
+                    int64_t v = 0;
+                    for (; v + 2 <= nv; v += 2) {
+                        const HVX_Vector a0 = *reinterpret_cast<const HVX_UVector *>(xp + 32 * (v + 0));
+                        const HVX_Vector a1 = *reinterpret_cast<const HVX_UVector *>(xp + 32 * (v + 1));
+                        sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(a0, a0));
+                        sq1 = Q6_Vqf32_vadd_Vqf32Vqf32(sq1, Q6_Vqf32_vmpy_VsfVsf(a1, a1));
+                    }
+                    if (v < nv) {
+                        const HVX_Vector a0 = *reinterpret_cast<const HVX_UVector *>(xp + 32 * v);
+                        sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(a0, a0));
+                    }
+                    sq = hvx_sum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1)));
+                } else {
+                    sq = stats[r];
+                }
+                float var = sq * inv_n;
+                if (var < 0.0f) var = 0.0f;
+                const HVX_Vector vinv = hvx_f32(1.0f / sqrtf(var + eps));
+                const float *const tp = tile + ((r * cols) % W);
+                float *const op = res + r * cols;
+                int64_t v = 0;
+                for (; v + 4 <= nv; v += 4) {
+                    for (int j = 0; j < 4; ++j) {
+                        const int64_t off = 32 * (v + j);
+                        const HVX_Vector xv = *reinterpret_cast<const HVX_UVector *>(xp + off);
+                        const HVX_Vector wv = *reinterpret_cast<const HVX_UVector *>(sc + off);
+                        const HVX_Vector bv = *reinterpret_cast<const HVX_UVector *>(bi + off);
+                        const HVX_Vector tv = *reinterpret_cast<const HVX_UVector *>(tp + off);
+                        const HVX_Vector yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv, vinv)), wv), bv));
+                        *reinterpret_cast<HVX_UVector *>(op + off) = Q6_Vsf_vmpy_VsfVsf(yn, tv);
+                    }
+                }
+                for (; v < nv; ++v) {
+                    const int64_t off = 32 * v;
+                    const HVX_Vector xv = *reinterpret_cast<const HVX_UVector *>(xp + off);
+                    const HVX_Vector wv = *reinterpret_cast<const HVX_UVector *>(sc + off);
+                    const HVX_Vector bv = *reinterpret_cast<const HVX_UVector *>(bi + off);
+                    const HVX_Vector tv = *reinterpret_cast<const HVX_UVector *>(tp + off);
+                    const HVX_Vector yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                        Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv, vinv)), wv), bv));
+                    *reinterpret_cast<HVX_UVector *>(op + off) = Q6_Vsf_vmpy_VsfVsf(yn, tv);
+                }
+            }
+        });
+        return true;
+    }
+
     const int64_t T = total / W;
     const int64_t nv = W / 32;
     parallel_for(T, [&](int64_t t0, int64_t t1) {
@@ -92,8 +193,8 @@ inline bool hc_try_mix_scale(const float *lhs, float *res, float scale, int64_t 
     const bool need_tmp = hc_overlap(res, out_bytes, up, full_bytes) || hc_overlap(res, out_bytes, norm, full_bytes);
     float *const dst = need_tmp ? scratch : res;
     const int64_t nv = D / 32;
-    const HVX_Vector vsc = hvx_f32(scale);
     parallel_for(T, [&](int64_t t0, int64_t t1) {
+        const HVX_Vector vsc = hvx_f32(scale);
         const uint64_t row_bytes = uint64_t(K * D) * 4ull;
         auto fetch = [&](int64_t t) {
             if (t < t1 && row_bytes <= 0xffffull) {
@@ -102,8 +203,9 @@ inline bool hc_try_mix_scale(const float *lhs, float *res, float scale, int64_t 
             }
         };
         fetch(t0);
+        fetch(t0 + 1);
         for (int64_t t = t0; t < t1; ++t) {
-            fetch(t + 1);
+            fetch(t + 2);
             const float *const ut = up + t * K * D;
             const float *const nt = norm + t * K * D;
             float *const ot = dst + t * D;

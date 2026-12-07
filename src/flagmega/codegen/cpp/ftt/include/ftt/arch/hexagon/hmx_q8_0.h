@@ -1460,26 +1460,46 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
         g_act_handoff.consume = false;
         parallel_for(M, [&](int64_t m0, int64_t m1) {
             if (small_rows == 4) {
+                // Tile K in 1024-float chunks (4 * 4 KB = 16 KB of w0..w3 stays 100% L1D-hot across all rows m0..m1!)
+                // with Q6_l2fetch_AP prefetching the next token's 4 KB K-slice into L2.
+                constexpr int64_t k_tile = 1024;
+                const int64_t n_m = m1 - m0;
+                for (int64_t m = m0; m < m1; ++m) {
+                    float *const dst = out + m * stride;
+                    dst[0] = 0.0f; dst[1] = 0.0f; dst[2] = 0.0f; dst[3] = 0.0f;
+                }
                 const float *const w0 = w_f32 + 0 * K;
                 const float *const w1 = w_f32 + 1 * K;
                 const float *const w2 = w_f32 + 2 * K;
                 const float *const w3 = w_f32 + 3 * K;
-                for (int64_t m = m0; m < m1; ++m) {
-                    const float *const x = source_at(m);
-                    HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero(), a2 = Q6_V_vzero(), a3 = Q6_V_vzero();
-                    for (int64_t k = 0; k < K; k += 32) {
-                        const HVX_Vector xv = *reinterpret_cast<const HVX_UVector *>(x + k);
-                        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w0 + k)));
-                        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w1 + k)));
-                        a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w2 + k)));
-                        a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w3 + k)));
+                for (int64_t kb = 0; kb < K; kb += k_tile) {
+                    const int64_t ke = (kb + k_tile < K) ? (kb + k_tile) : K;
+                    const uint64_t fetch_bytes = uint64_t(ke - kb) * 4ull;
+                    auto fetch_x = [&](int64_t m) {
+                        if (m < m1 && fetch_bytes <= 0xffffull)
+                            Q6_l2fetch_AP(const_cast<float *>(source_at(m) + kb), (fetch_bytes << 32) | (fetch_bytes << 16) | 1ull);
+                    };
+                    fetch_x(m0);
+                    fetch_x(m0 + 1);
+                    for (int64_t m = m0; m < m1; ++m) {
+                        fetch_x(m + 2);
+                        const float *const x = source_at(m);
+                        HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero(), a2 = Q6_V_vzero(), a3 = Q6_V_vzero();
+                        for (int64_t k = kb; k < ke; k += 32) {
+                            const HVX_Vector xv = *reinterpret_cast<const HVX_UVector *>(x + k);
+                            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w0 + k)));
+                            a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w1 + k)));
+                            a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w2 + k)));
+                            a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(xv, *reinterpret_cast<const HVX_Vector *>(w3 + k)));
+                        }
+                        float *const dst = out + m * stride;
+                        dst[0] += q8_0_hvx_reduce_qf32(a0);
+                        dst[1] += q8_0_hvx_reduce_qf32(a1);
+                        dst[2] += q8_0_hvx_reduce_qf32(a2);
+                        dst[3] += q8_0_hvx_reduce_qf32(a3);
                     }
-                    float *const dst = out + m * stride;
-                    dst[0] = q8_0_hvx_reduce_qf32(a0);
-                    dst[1] = q8_0_hvx_reduce_qf32(a1);
-                    dst[2] = q8_0_hvx_reduce_qf32(a2);
-                    dst[3] = q8_0_hvx_reduce_qf32(a3);
                 }
+                (void)n_m;
             } else {
                 for (int64_t m = m0; m < m1; ++m) {
                     const float *const x = source_at(m);

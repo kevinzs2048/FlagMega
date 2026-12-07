@@ -34,17 +34,22 @@ from .sampling import SamplingConfig, sample_logits
 
 _MEMCPY_POOL: ThreadPoolExecutor | None = None
 _PRESTAGE_POOL: ThreadPoolExecutor | None = None
+_PLE_PREFETCH_POOL: ThreadPoolExecutor | None = None
 
 
-def _fast_memmove(dst_addr: int, src_addr: int, nbytes: int) -> None:
+def _fast_memmove(dst_addr: int, src_addr: int, nbytes: int, *, max_workers: int | None = None) -> None:
     """Multi-threaded memcpy for large overflow rdata staging (>= 64 MiB)."""
     if nbytes < (64 << 20):
         ctypes.memmove(dst_addr, src_addr, nbytes)
         return
     global _MEMCPY_POOL
-    workers = min(8, os.cpu_count() or 4)
+    default_w = min(8, os.cpu_count() or 4)
+    workers = default_w if max_workers is None else max(1, min(default_w, int(max_workers)))
+    if workers <= 1:
+        ctypes.memmove(dst_addr, src_addr, nbytes)
+        return
     if _MEMCPY_POOL is None:
-        _MEMCPY_POOL = ThreadPoolExecutor(max_workers=workers)
+        _MEMCPY_POOL = ThreadPoolExecutor(max_workers=default_w)
     chunk = ((nbytes + workers - 1) // workers + 4095) & ~4095
     futs = []
     for off in range(0, nbytes, chunk):
@@ -262,14 +267,14 @@ class HexagonPart:
     def buffer(self, name):
         return self.arguments[self._signature.index(name)][0]
 
-    def _stage_overflow_in(self):
+    def _stage_overflow_in(self, *, max_workers=None):
         slot = getattr(self, "_overflow_slot", None)
         if slot is None:
             return
         if slot["resident"] != self._overflow_id:
             buf = slot["buffer"]
             nbytes = self._overflow_nbytes
-            _fast_memmove(buf.address, int(self._overflow_host.ctypes.data), nbytes)
+            _fast_memmove(buf.address, int(self._overflow_host.ctypes.data), nbytes, max_workers=max_workers)
             if not (os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_DIRECT", "1") == "1" and nbytes >= (64 << 20)):
                 self.session.sync_range(buf, 0, nbytes, to_host=False)
             slot["resident"] = self._overflow_id
@@ -556,11 +561,14 @@ def _run_pipeline_chain(runs, first, flags=0, valid=None, ple_rows=None):
                 and (nxt._overflow_id, nxt.program) in slot["warmed_programs"]
                 and not _is_skippable_suffix(nxt, run_idx + 1 == n_runs - 1, flags)
                 and os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_DIRECT", "1") == "1"
+                and os.environ.get("FLAGMEGA_HEXAGON_OVERFLOW_PRESTAGE", "1") != "0"
                 and nxt._overflow_nbytes >= (64 << 20)
             ):
                 if _PRESTAGE_POOL is None:
                     _PRESTAGE_POOL = ThreadPoolExecutor(max_workers=1)
-                prestage_fut = _PRESTAGE_POOL.submit(nxt._stage_overflow_in)
+                pw_env = os.environ.get("FLAGMEGA_HEXAGON_PRESTAGE_WORKERS", "").strip()
+                pw = int(pw_env) if pw_env else None
+                prestage_fut = _PRESTAGE_POOL.submit(nxt._stage_overflow_in, max_workers=pw)
         try:
             status, dsp_us, host_us = p0.session.launch_chain(segments)
         finally:
@@ -984,7 +992,7 @@ class HexagonPipelineBackend:
             self.append(token)
         self.recomputed_tokens += len(prefix)
 
-    def _prefill_chunk(self, tokens, head=True, size=None):
+    def _prefill_chunk(self, tokens, head=True, size=None, *, ple_rows=None):
         """``size``: the chunk program's rows, when larger than ``tokens`` (the rest padded)."""
         import torch
         size = len(tokens) if size is None else size
@@ -995,11 +1003,8 @@ class HexagonPipelineBackend:
             if self._host_embed_table is not None
             else torch.tensor(list(tokens) + [tokens[-1]] * (size - valid), dtype=torch.int32)
         )
-        ple_rows = (
-            self._ple_table.gather_tokens(tokens, self.history, pad_to=size)
-            if self._ple_table is not None
-            else None
-        )
+        if ple_rows is None and self._ple_table is not None:
+            ple_rows = self._ple_table.gather_tokens(tokens, self.history, pad_to=size)
         # Without head: the chunk's next-token logits are not read (a later chunk or token follows).
         value, rest = _run_pipeline_chain(
             self._prefill_runs[size], value, (0 if head else 1) | self._keep_vtcm_flag,
@@ -1007,6 +1012,41 @@ class HexagonPipelineBackend:
         if self.prefill_logits:
             self._record_logits(self.prefill_sets[size][-1], value)
             self.token = rest[0]
+
+    def _run_prefill_plan(self, tokens, plan):
+        """Execute a sequence of `(start, end, size, head)` prefill chunks, overlapping chunk c+1's
+        PLE n-gram lookup on host CPU/NVMe with chunk c's Hexagon NPU execution."""
+        global _PLE_PREFETCH_POOL
+        self.last_prefill_dsp_us = 0.0
+        if not plan:
+            return
+        ple_table = getattr(self, "_ple_table", None)
+        if ple_table is None or len(plan) <= 1 or os.environ.get("FLAGMEGA_PLE_ASYNC_PREFETCH", "1") == "0":
+            for start, end, size, head in plan:
+                self.history = tokens[:start]
+                self._prefill_chunk(tokens[start:end], head=head, size=size)
+                self.last_prefill_dsp_us += sum(p.dsp_us for p in self.prefill_sets.get(size, ()))
+                self.prefill_chunks += 1
+            return
+        if _PLE_PREFETCH_POOL is None:
+            _PLE_PREFETCH_POOL = ThreadPoolExecutor(max_workers=1)
+        s0, e0, sz0, _ = plan[0]
+        cur_ple = ple_table.gather_tokens(tokens[s0:e0], tokens[:s0], pad_to=sz0)
+        for idx, (start, end, size, head) in enumerate(plan):
+            next_fut = None
+            if idx + 1 < len(plan):
+                ns, ne, nsz, _ = plan[idx + 1]
+                next_fut = _PLE_PREFETCH_POOL.submit(
+                    ple_table.gather_tokens, tokens[ns:ne], tokens[:ns], pad_to=nsz
+                )
+            try:
+                self.history = tokens[:start]
+                self._prefill_chunk(tokens[start:end], head=head, size=size, ple_rows=cur_ple)
+                self.last_prefill_dsp_us += sum(p.dsp_us for p in self.prefill_sets.get(size, ()))
+                self.prefill_chunks += 1
+            finally:
+                if next_fut is not None:
+                    cur_ple = next_fut.result()
 
     def prefill(self, tokens):
         """Run a whole prompt from the empty prefix (the engine's batched prefill)."""
@@ -1019,6 +1059,7 @@ class HexagonPipelineBackend:
         if len(tokens) > self.capacity:
             raise ValueError("Context capacity exhausted; reset the conversation")
         done = 0
+        plan = []
         # The largest chunks that fit; the last prompt token runs on the decode
         # parts (its logits are sampled) unless the chunks end in logits.
         keep = 0 if self.prefill_logits else 1
@@ -1054,22 +1095,17 @@ class HexagonPipelineBackend:
             if best[1] is not None:
                 _, top, whole, tail = best
                 for _ in range(whole):
-                    self.history = tokens[:done]
-                    self._prefill_chunk(tokens[done:done + top], head=done + top >= len(tokens))
+                    plan.append((done, done + top, top, done + top >= len(tokens)))
                     done += top
-                    self.prefill_chunks += 1
                 if tail:
-                    self.history = tokens[:done]
-                    self._prefill_chunk(tokens[done:], head=True, size=tail)
+                    plan.append((done, len(tokens), tail, True))
                     done = len(tokens)
-                    self.prefill_chunks += 1
                 keep = len(tokens) - done  # (a last token is appended below)
         for chunk in sizes:
             while len(tokens) - keep - done >= chunk:
-                self.history = tokens[:done]
-                self._prefill_chunk(tokens[done:done + chunk], head=done + chunk >= len(tokens))
+                plan.append((done, done + chunk, chunk, done + chunk >= len(tokens)))
                 done += chunk
-                self.prefill_chunks += 1
+        self._run_prefill_plan(tokens, plan)
         self.length, self.history = done, tokens[:done]
         self._has_logits = bool(done) and self.prefill_logits
         for token in tokens[done:]:
