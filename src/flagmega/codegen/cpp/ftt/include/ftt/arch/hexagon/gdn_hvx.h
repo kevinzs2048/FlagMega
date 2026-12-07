@@ -101,6 +101,7 @@ struct gdn_delta_job {
     // Optional: head h's beta and decay computed by the part that runs the head (else gates[2h], gates[2h + 1]).
     void (*gate)(void *context, int64_t head, float *beta, float *decay);
     void *gate_context;
+    bool bypass = false;  // v73 decode: the state transfers past L2 (the call wrote the data cache back first)
 };
 
 #if defined(FTT_HEXAGON_HMX) && !defined(FTT_GDN_NO_DMA)
@@ -109,12 +110,14 @@ struct gdn_delta_job {
 constexpr int64_t gdn_dma_rows = 32;
 constexpr int gdn_dma_buffers = 4;
 inline udma_descriptor *gdn_dma_push(udma_ring &ring, const void *source, void *target, unsigned row_bytes,
-                                     unsigned rows, bool order = false) {
+                                     unsigned rows, bool order = false, bool bypass = false) {
     if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
     udma_descriptor *x = &ring.descriptors[ring.next++ % udma_ring_size];
     memset(x, 0, sizeof(*x));
-    x->desc_size = 1;  // 2D through L2
+    x->desc_size = 1;  // 2D through L2, or past it (the call wrote the data cache back first)
     x->order = order ? 1u : 0u;
+    x->src_bypass = bypass ? 1u : 0u;
+    x->dst_bypass = bypass ? 1u : 0u;
     x->src = source;
     x->dst = target;
     x->row_size = row_bytes;
@@ -349,13 +352,13 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
     auto buffer_of = [&](int64_t c) { return slots + (c % gdn_dma_buffers) * chunk_bytes; };
     auto read = [&](int64_t c) {
         reads[c % gdn_dma_buffers] = gdn_dma_push(ring, part_state + c * gdn_dma_rows * KeyDim, buffer_of(c),
-                                                  unsigned(KeyDim * 4), unsigned(gdn_dma_rows));
+                                                  unsigned(KeyDim * 4), unsigned(gdn_dma_rows), false, job.bypass);
     };
     auto dma_next_chunk = [&]() {
         if (chunk >= 0) {  // the computed chunk back to DDR
             __asm__ __volatile__(" syncht" ::: "memory");
             writes[chunk % gdn_dma_buffers] = gdn_dma_push(ring, buffer_of(chunk), part_state + chunk * gdn_dma_rows * KeyDim,
-                                                           unsigned(KeyDim * 4), unsigned(gdn_dma_rows), true);
+                                                           unsigned(KeyDim * 4), unsigned(gdn_dma_rows), true, job.bypass);
             const int64_t ahead_chunk = chunk + 2;
             if (ahead_chunk < chunks) {
                 udma_descriptor *&w = writes[ahead_chunk % gdn_dma_buffers];
@@ -480,7 +483,7 @@ inline void gdn_delta_part(void *opaque, unsigned part, unsigned parts) {
     if (dma && chunk >= 0) {  // the last chunk back, then every write done before the part returns
         __asm__ __volatile__(" syncht" ::: "memory");
         writes[chunk % gdn_dma_buffers] = gdn_dma_push(ring, buffer_of(chunk), part_state + chunk * gdn_dma_rows * KeyDim,
-                                                       unsigned(KeyDim * 4), unsigned(gdn_dma_rows), true);
+                                                       unsigned(KeyDim * 4), unsigned(gdn_dma_rows), true, job.bypass);
         for (int b = 0; b < gdn_dma_buffers; ++b)
             if (writes[b]) udma_wait(writes[b]);
         for (int b = 0; b < gdn_dma_buffers; ++b)
@@ -937,6 +940,11 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
             seen[key_head] = true;
             ++n;
         }
+#if !defined(FTT_GDN_DEC_NO_BYPASS)
+    // The state is also written by the prefill programs (stores through the cache): one write-back of L1 and L2,
+    // then every state row in memory is current and the decode transfers (reads, write-backs) may bypass L2.
+    if (vtcm) job.bypass = qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE) == QURT_EOK;
+#endif
     const unsigned long long t_p = FTT_GDN_T();
     parallel_parts_side(gdn_delta_part<KeyDim>, &job, gdn_side_part<KeyDim>, &job);
     if (norm)
