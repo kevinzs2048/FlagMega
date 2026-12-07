@@ -50,53 +50,31 @@ SAMPLE = 4096
 
 
 class GgufFile:
-    """GGUF key/values and tensor byte ranges (absolute offsets); data read on demand."""
-
-    _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+    """A GGUF's key/values and tensor byte ranges, read with gguf-py (llama.cpp's reader, the one FlagMega's
+    GGUFCheckpoint uses). tensors: name -> (absolute offset, bytes up to the next tensor or the file end)."""
 
     def __init__(self, path):
+        try:
+            from gguf import GGUFReader
+        except ImportError:
+            raise SystemExit("the export needs the 'gguf' package (llama.cpp's gguf-py)")
         self.path = Path(path)
-        self.f = open(path, "rb")
-        if self.f.read(4) != b"GGUF":
-            raise SystemExit(f"{path}: not a GGUF file")
-        version, n_tensors, n_kv = struct.unpack("<IQQ", self.f.read(20))
-        if version < 2:
-            raise SystemExit(f"{path}: GGUF version {version} unsupported")
-        self.kv = {}
-        for _ in range(n_kv):
-            key = self._str()
-            self.kv[key] = self._value(struct.unpack("<I", self.f.read(4))[0])
-        infos = []
-        for _ in range(n_tensors):
-            name = self._str()
-            n_dims = struct.unpack("<I", self.f.read(4))[0]
-            self.f.read(8 * n_dims)
-            _, offset = struct.unpack("<IQ", self.f.read(12))
-            infos.append((name, offset))
-        align = self.align = int(self.kv.get("general.alignment", 32))
-        start = (self.f.tell() + align - 1) // align * align
-        ends = sorted(off for _, off in infos) + [self.path.stat().st_size - start]
-        self.tensors = {}  # name -> (absolute offset, bytes upper bound: up to the next tensor)
-        for name, off in infos:
-            nxt = next(e for e in ends if e > off)
-            self.tensors[name] = (start + off, nxt - off)
+        self.reader = GGUFReader(self.path)
+        self.align = int(self.reader.alignment)
+        size = self.path.stat().st_size
+        starts = sorted(int(t.data_offset) for t in self.reader.tensors) + [size]
+        self.tensors = {}
+        for t in self.reader.tensors:
+            off = int(t.data_offset)
+            self.tensors[t.name] = (off, next(s for s in starts if s > off) - off)
 
-    def _str(self):
-        n = struct.unpack("<Q", self.f.read(8))[0]
-        return self.f.read(n).decode("utf-8", "replace")
-
-    def _value(self, kind):
-        if kind == 8:
-            return self._str()
-        if kind == 9:
-            item, n = struct.unpack("<IQ", self.f.read(12))
-            return [self._value(item) for _ in range(n)]
-        fmt = self._SCALAR[kind]
-        return struct.unpack(fmt, self.f.read(struct.calcsize(fmt)))[0]
+    def value(self, key, default=None):
+        field = self.reader.get_field(key)
+        return default if field is None else field.contents()
 
     def read(self, name, off, n):
-        self.f.seek(self.tensors[name][0] + off)
-        return self.f.read(n)
+        base = self.tensors[name][0] + off
+        return bytes(self.reader.data[base:base + n])
 
 
 def sample_crc(read, nbytes):
@@ -277,8 +255,8 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout):
         print(f"{decode}: KV in {sorted(blocks)} blocks declared llama: the sources must have been rewritten for it",
               file=sys.stderr)
     lines.append(f"kv_layout {kv_layout}")
-    arch = gguf.kv.get("general.architecture")
-    lines.append(f"block_count {gguf.kv[f'{arch}.block_count']}")
+    arch = gguf.value("general.architecture")
+    lines.append(f"block_count {gguf.value(f'{arch}.block_count')}")
     if capacity is None:
         raise SystemExit(f"{decode}: no paged attention state (KV capacity unknown)")
     lines.append(f"capacity {capacity}")
