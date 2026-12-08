@@ -552,7 +552,9 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
 #if !defined(FTT_ATTN_DEC_NO_BYPASS)
         // The KV rows are written by HVX stores (qkv_rope_with_cache, the prefill programs) and nothing writes them
         // back: one write-back of L1 and L2 now, then every row in memory is current and the transfers may bypass L2
-        // (2D L2-coherent transfers of 512-byte rows ran at about half the bypassed rate).
+        // (2D L2-coherent transfers of 512-byte rows ran at about half the bypassed rate). The flush covers this
+        // cDSP's whole cache, other sessions' lines too (one attention call per layer: about 0.1 ms per decode token
+        // on QCS9075 at 16K); FTT_ATTN_DEC_NO_BYPASS skips it.
         if (ring) j.bypass = qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE) == QURT_EOK;
 #endif
         j.raw = L.end;

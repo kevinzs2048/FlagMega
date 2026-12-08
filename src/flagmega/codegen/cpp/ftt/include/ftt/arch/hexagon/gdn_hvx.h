@@ -942,7 +942,8 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
         }
 #if !defined(FTT_GDN_DEC_NO_BYPASS)
     // The state is also written by the prefill programs (stores through the cache): one write-back of L1 and L2,
-    // then every state row in memory is current and the decode transfers (reads, write-backs) may bypass L2.
+    // then every state row in memory is current and the decode transfers (reads, write-backs) may bypass L2. The
+    // flush covers this cDSP's whole cache, other sessions' lines too; FTT_GDN_DEC_NO_BYPASS skips it.
     if (vtcm) job.bypass = qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE) == QURT_EOK;
 #endif
     const unsigned long long t_p = FTT_GDN_T();
