@@ -244,6 +244,39 @@ inline void hvx_sigmoid_n(HVX_Vector (&v)[N]) {
     hvx_reciprocal_n(v);
 }
 
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+// Hoisted-constant v79/v81 minimax FP16 sigmoid (64 elems = 2 FP32 vectors per 16-inst eval, ZERO Newton-Raphson).
+struct hvx_minimax_sig_v81 {
+    HVX_Vector m7fff, clamp, scale, frac, g1, g0, base, last, nhalf, c4, c3, c2, c1, c0, zero;
+    int32_t g2p;
+    hvx_minimax_sig_v81()
+        : m7fff(Q6_Vh_vsplat_R(0x7FFF)), clamp(Q6_Vh_vsplat_R(0x4C50)), scale(Q6_Vh_vsplat_R(0x65C5)),
+          frac(Q6_Vh_vsplat_R(0x03FF)), g1(Q6_Vh_vsplat_R(15210)), g0(Q6_Vh_vsplat_R(-12573)),
+          base(Q6_Vh_vsplat_R(0x6400)), last(Q6_Vh_vsplat_R(0x1400)), nhalf(Q6_Vh_vsplat_R(0xB800)),
+          c4(Q6_Vh_vsplat_R(0x3113)), c3(Q6_Vh_vsplat_R(0xB365)), c2(Q6_Vh_vsplat_R(0x34AF)),
+          c1(Q6_Vh_vsplat_R(0xB711)), c0(Q6_Vh_vsplat_R(0x3956)), zero(Q6_V_vzero()),
+          g2p(int32_t(uint32_t(uint16_t(-2645)) * 0x00010001u)) {}
+    __attribute__((always_inline)) HVX_Vector eval(HVX_Vector x_v) const {
+        const HVX_Vector z   = Q6_Vuh_vmin_VuhVuh(Q6_V_vand_VV(x_v, m7fff), clamp);
+        const HVX_Vector t   = Q6_Vh_equals_Vhf_rnd(Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(z, scale)));
+        const HVX_Vector rho = Q6_V_vand_VV(t, frac);
+        const HVX_Vector r15 = Q6_Vh_vasl_VhR(rho, 5);
+        HVX_Vector rp = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhRh_s1_rnd_sat(r15, g2p), g1);
+        rp            = Q6_Vh_vadd_VhVh(Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, r15), g0);
+        const HVX_Vector b  = Q6_Vh_vadd_VhVh(Q6_Vh_vsub_VhVh(base, t), Q6_Vh_vmpy_VhVh_s1_rnd_sat(rp, rho));
+        const HVX_Vector e  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(b, last));
+        const HVX_Vector tc = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_VhfVhf(e, nhalf));
+        HVX_Vector p = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(tc, c4), c3);
+        p = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p, tc), c2);
+        p = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p, tc), c1);
+        const HVX_Vector r_q = Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_Vqf16Vhf(p, tc), c0);
+        const HVX_Vector r   = Q6_Vhf_equals_Vqf16(r_q);
+        const HVX_Vector er  = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(r_q, e));
+        return Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VhVh(zero, x_v), er, r);
+    }
+};
+#endif
+
 // ftt::to_float(ftt::to_bfloat16(x)) per lane.
 inline HVX_Vector hvx_round_bf16(HVX_Vector x) {
     const HVX_Vector odd = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(x, 16), Q6_V_vsplat_R(1));

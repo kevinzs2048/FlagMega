@@ -816,11 +816,13 @@ struct stage_ring {
     unsigned next;
 };
 alignas(128) inline stage_ring g_stage_rings[pool_parts];
-inline udma_descriptor *stage_rows(stage_ring &r, const float *src, float *dst, unsigned rows, int64_t src_stride) {
+inline udma_descriptor *stage_rows(stage_ring &r, const float *src, float *dst, unsigned rows, int64_t src_stride,
+                                   bool src_bypass = false) {
     if (!r.tail) r.tail = &r.d[7];
     udma_descriptor *x = &r.d[r.next++ % 8];
     memset(x, 0, sizeof(*x));
-    x->desc_size = 1;  // 2D through L2 (coherent with the HVX stores that wrote the rows)
+    x->desc_size = 1;
+    x->src_bypass = src_bypass ? 1u : 0u;
     x->src = src;
     x->dst = dst;
     x->row_size = HD * 4;
@@ -1247,6 +1249,9 @@ inline void run_phased_all(uint8_t *area, uint32_t config, unsigned heads, float
         return;
     }
     (void)identity_tile();  // initialize once before parallel_parts
+    const bool use_bypass = stage && (uint64_t(tokens) * uint64_t(gp_base.qkv_stride) * 4u >= 2u * 1024u * 1024u);
+    if (use_bypass)
+        qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
     for (int64_t h = 0; h < int64_t(heads); ++h) rows_in_block(h);
     uint8_t *base = area, *cfg = base + TILE;
     uint8_t *sarea = cfg + config, *work = sarea + STATES;
@@ -1407,9 +1412,9 @@ inline void run_phased_all(uint8_t *area, uint32_t config, unsigned heads, float
                 const float *row = pa.qkv + pa.start * pa.qkv_stride;
                 udma_descriptor **slot = g_pend_all[part][(idx - b0) % 2];
                 const bool sh = shared_of(idx);
-                slot[0] = sh ? nullptr : stage_rows(g_stage_rings[part], row + kk * HD, buf, unsigned(rows_s), pa.qkv_stride);
-                slot[1] = sh ? nullptr : stage_rows(g_stage_rings[part], row + pa.key_heads * HD + kk * HD, buf + C * HD, unsigned(rows_s), pa.qkv_stride);
-                slot[2] = stage_rows(g_stage_rings[part], row + 2 * pa.key_heads * HD + hh * HD, buf + 2 * C * HD, unsigned(rows_s), pa.qkv_stride);
+                slot[0] = sh ? nullptr : stage_rows(g_stage_rings[part], row + kk * HD, buf, unsigned(rows_s), pa.qkv_stride, use_bypass);
+                slot[1] = sh ? nullptr : stage_rows(g_stage_rings[part], row + pa.key_heads * HD + kk * HD, buf + C * HD, unsigned(rows_s), pa.qkv_stride, use_bypass);
+                slot[2] = stage_rows(g_stage_rings[part], row + 2 * pa.key_heads * HD + hh * HD, buf + 2 * C * HD, unsigned(rows_s), pa.qkv_stride, use_bypass);
             };
             for (int64_t i = b0; i < b1; ++i) {
                 const int64_t h = order(i);

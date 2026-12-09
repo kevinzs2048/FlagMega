@@ -148,10 +148,48 @@ struct hmx_state {
     unsigned power_client;
 };
 inline hmx_state g_hmx;
+inline uint64_t g_hmx_acquire_gen = 0;
+
+// Deferred Q/K head-RMS norm_stats -> qkv_rope_with_cache fusion (eliminates 6-12 MB DDR re-read per layer).
+struct qkv_defer_stats_entry {
+    const float *src;
+    float *stats_dst;
+    int64_t rows;
+    int64_t cols;
+};
+inline qkv_defer_stats_entry g_qkv_defer_stats[2] = {};
+
+// Per-head max|Q_rot| published by qkv_rope_with_cache -> attention_prefill_hmx (eliminates 4-8 MB scan_q DDR pass).
+struct q_max_board_t {
+    const float *q_ptr;
+    int64_t tokens;
+    int64_t q_heads;
+    int64_t head_dim;
+    uint32_t sig;
+    float head_max[256];
+    bool valid;
+};
+inline q_max_board_t g_q_max_board = {};
+
+inline uint32_t q_max_quick_sig(const float *q, int64_t total_elems) {
+    uint32_t h = 2166136261u;
+    auto mix = [&](float f) {
+        uint32_t b;
+        memcpy(&b, &f, 4);
+        h = (h ^ b) * 16777619u;
+    };
+    if (total_elems > 0) {
+        mix(q[0]);
+        mix(q[total_elems >> 1]);
+        mix(q[total_elems - 1]);
+    }
+    return h;
+}
 
 #if defined(FTT_HEXAGON_HMX_SIM)
 // hexagon-sim (no compute resource manager): the HexKL test hooks.
 inline unsigned char *hmx_acquire() {
+    ++g_hmx_acquire_gen;
     if (g_hmx.state == 0) {
         unsigned char *base = nullptr;
         uint32_t size = 0;
@@ -181,6 +219,7 @@ inline unsigned char *hmx_vtcm_if_held() {
 }
 
 inline unsigned char *hmx_acquire() {
+    ++g_hmx_acquire_gen;
     if (g_hmx.state < 0) return nullptr;
 #if defined(FTT_HMX_CALL_LEASE)
     // Kept from the first HMX kernel of a call to its end (q8_0_vtcm_release
@@ -1584,6 +1623,9 @@ inline bool q8_0_hmx_rows_pair(SourceAt source_at, RowAtA a_at, RowAtB b_at, Act
     const unsigned char *a = q8_0_plan<K>(a_at, active, capacity, rows_a);
     const unsigned char *b = q8_0_plan<K>(b_at, active, capacity, rows_b);
     if (!a || !b || a == b || rows_a != rows_b) return false;
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (hmx_w8a8::q8_0_hmx_w8a8_pair_run<K, M>(source_at, a, b, rows_a, out_a, out_b)) return true;
+#endif
     if (!q8_0_hmx_rows<K, M>(source_at, a_at, active, capacity, out_a)) return false;
     if (!q8_0_hmx_rows<K, M>(source_at, b_at, active, capacity, out_b)) __builtin_trap();  // planned as a
     return true;
@@ -1598,6 +1640,9 @@ inline bool kq_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t
     if (!base) return false;
     if (panel_out && total_rows != aligned_rows) return false;
     const int64_t stride = out_stride < 0 ? capacity : out_stride;
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (!hmx_w8a8::kq_hmx_w8a8_run<F, K, M>(source_at, base, nullptr, aligned_rows, out, stride, panel_out))
+#endif
     if (!hmx2_rows_run<K, M, kq_format_id<F>()>(source_at, base, nullptr, aligned_rows, out, stride, panel_out))
         return false;
     if (total_rows > aligned_rows) {
@@ -1619,6 +1664,9 @@ inline bool kq_hmx_rows_glu(SourceAt source_at, RowAtA gate_at, RowAtB up_at, Ac
     const unsigned char *a = kq_plan<F, K>(gate_at, active, capacity, rows_a);
     const unsigned char *b = kq_plan<F, K>(up_at, active, capacity, rows_b);
     if (!a || !b || a == b || rows_a != rows_b) return false;
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (hmx_w8a8::kq_hmx_w8a8_run<F, K, M>(source_at, a, b, rows_a, out, out_stride, nullptr)) return true;
+#endif
     return hmx2_rows_run<K, M, kq_format_id<F>()>(source_at, a, b, rows_a, out, out_stride, nullptr);
 }
 
@@ -1659,6 +1707,13 @@ inline void act_handoff_pair(unsigned char *vtcm, uint32_t offset, const float *
     }
 }
 inline void act_handoff_publish(const float *out, int64_t rows, int64_t n, uint32_t offset, int64_t stride = -1) {
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    // norm_apply_pair_handoff skips the unused FP16 VTCM tile write under W8A8; never publish invalid VTCM tiles
+    // so any fallback FP16-HMX kernel (e.g. Q8_0 / N%64!=0) packs cleanly from the FP32 output buffer.
+    (void)out; (void)rows; (void)n; (void)offset; (void)stride;
+    g_act_handoff.valid = false;
+    hmx_release();
+#else
     act_handoff_t &ho = g_act_handoff;
     ho.valid = true;
     ho.out = out;
@@ -1667,6 +1722,7 @@ inline void act_handoff_publish(const float *out, int64_t rows, int64_t n, uint3
     ho.width = n;
     ho.offset = offset;
     hmx_release();
+#endif
 }
 inline void act_handoff_drop() { g_act_handoff.valid = false; }
 inline void act_handoff_abort() { g_act_handoff.valid = false; hmx_release(); }

@@ -26,11 +26,14 @@ namespace hexagon {
 #if defined(FTT_HEXAGON_HMX) && !defined(FTT_CONV_NO_DMA)
 // A 2D UDMA through L2 (coherent with HVX loads and stores): rows of row_bytes, the given strides.
 inline udma_descriptor *udma_push_2d_l2(udma_ring &ring, const void *source, void *target, unsigned row_bytes,
-                                       unsigned rows, unsigned src_stride, unsigned dst_stride) {
+                                       unsigned rows, unsigned src_stride, unsigned dst_stride,
+                                       bool src_bypass = false, bool dst_bypass = false) {
     if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
     udma_descriptor *descriptor = &ring.descriptors[ring.next++ % udma_ring_size];
     memset(descriptor, 0, sizeof(*descriptor));
     descriptor->desc_size = 1;
+    descriptor->src_bypass = src_bypass ? 1u : 0u;
+    descriptor->dst_bypass = dst_bypass ? 1u : 0u;
     descriptor->src = source;
     descriptor->dst = target;
     descriptor->row_size = row_bytes;
@@ -58,11 +61,15 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
         return false;
     constexpr uint64_t silu_table_bytes = 65536 * 4, silu_gather_bytes = 4 * 128;
     const uint64_t silu_at = nbuf * block_bytes * pool_parts;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    const bool silu_table = false;
+#else
     const bool silu_table = RoundBeforeActivation && !FTT_CONV_SILU_TABLE_OFF
         && silu_at + silu_table_bytes + pool_parts * silu_gather_bytes <= hmx_vtcm_bytes;
     // If CB=256 would disable the SiLU LUT while RoundBeforeActivation is true, let caller fall back to CB=128.
     if (CB > 128 && RoundBeforeActivation && !FTT_CONV_SILU_TABLE_OFF && !silu_table)
         return false;
+#endif
     // If this VTCM footprint reaches into an active act_handoff region at the top of VTCM
     // (e.g. Qwen3.5-4B PF512 where input_norm hands off 2.5 MB at 5.50 MB..8.00 MB for in_proj_z),
     // drop the handoff before overwriting it so downstream projections pack cleanly from memory.
@@ -93,6 +100,9 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
             for (int64_t i = begin; i < end; ++i) dst_tbl[i] = src_tbl[i];
         });
     }
+    const bool use_bypass = (uint64_t(tokens) * uint64_t(channels) * 4u >= 2u * 1024u * 1024u);
+    if (use_bypass)
+        qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
     struct job_t {
         const float *x;
         float *state;
@@ -102,8 +112,9 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
         unsigned char *vtcm;
         uint64_t block_bytes;
         uint64_t silu_at;  // 0: no table
+        bool use_bypass;
     } job{x, state, weight, result, channel_stride, tap_stride, tokens, x_stride, r_stride, channels / CB, vtcm,
-          block_bytes, silu_table ? silu_at : 0};
+          block_bytes, silu_table ? silu_at : 0, use_bypass};
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {
         const job_t &job = *static_cast<const job_t *>(opaque);
         udma_ring &ring = g_udma_rings[part];
@@ -117,8 +128,11 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
         udma_descriptor *out_dma[nbuf] = {nullptr, nullptr, nullptr};
         auto fetch = [&](int64_t block, unsigned b) {
             in_dma[b] = udma_push_2d_l2(ring, job.x + block * CB, buf[b], unsigned(CB * 4), unsigned(job.tokens),
-                                        unsigned(job.x_stride * 4), unsigned(CB * 4));
+                                        unsigned(job.x_stride * 4), unsigned(CB * 4), job.use_bypass, false);
         };
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        const hvx_minimax_sig_v81 sig_v81;
+#endif
         int64_t first = part;
         if (first < job.blocks) fetch(first, 0);
         const int tokens_i = int(job.tokens);
@@ -188,8 +202,17 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
                         Q6_vgather_ARMVw(row_v + v, table_base, 65536 * 4 - 1,
                                          Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(acc[v], 14), gather_mask));
                 } else {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                    const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(sig_v81.eval(Q6_Vhf_vcvt_VsfVsf(acc[0], acc[1])));
+                    const HVX_VectorPair w1 = Q6_Wsf_vcvt_Vhf(sig_v81.eval(Q6_Vhf_vcvt_VsfVsf(acc[2], acc[3])));
+                    row_v[0] = Q6_Vsf_vmpy_VsfVsf(acc[0], Q6_V_lo_W(w0));
+                    row_v[1] = Q6_Vsf_vmpy_VsfVsf(acc[1], Q6_V_hi_W(w0));
+                    row_v[2] = Q6_Vsf_vmpy_VsfVsf(acc[2], Q6_V_lo_W(w1));
+                    row_v[3] = Q6_Vsf_vmpy_VsfVsf(acc[3], Q6_V_hi_W(w1));
+#else
                     hvx_silu_n(acc);
                     for (int v = 0; v < V; ++v) row_v[v] = acc[v];
+#endif
                 }
                 for (int v = 0; v < V; ++v) {
                     for (int h = 0; h + 1 < History; ++h) past[h][v] = past[h + 1][v];
@@ -210,7 +233,7 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
             }
             }
             out_dma[b] = udma_push_2d_l2(ring, buf[b], job.result + block * CB, unsigned(CB * 4), unsigned(job.tokens),
-                                         unsigned(CB * 4), unsigned(job.r_stride * 4));
+                                         unsigned(CB * 4), unsigned(job.r_stride * 4), false, job.use_bypass);
         }
         for (unsigned i = 0; i < nbuf; ++i)
             if (out_dma[i]) udma_wait(out_dma[i]);

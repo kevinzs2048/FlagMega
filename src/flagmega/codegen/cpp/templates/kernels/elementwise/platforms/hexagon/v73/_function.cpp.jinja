@@ -202,6 +202,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 {   // The projection after this call may take these rows as packed tiles in VTCM: row pairs, two
                     // vectors of each row at a time (per lane hvx_sigmoid_gate_n's arithmetic).
                     constexpr ftt::dim_t ftt_w = {{ call.handoff_width }}LL, ftt_rows = {{ call.local_capacity // call.handoff_width }}LL;
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                    if (ftt::hexagon::hmx_w8a8::elementwise_gate_w8a8_handoff_impl(
+                            ftt_lhs, ftt_rhs, ftt_result, ftt_rows, ftt_w))
+                        return;
+#endif
                     uint32_t ftt_ho_offset = 0;
                     unsigned char *const ftt_ho = ftt::hexagon::act_handoff_region(ftt_rows, ftt_w, ftt_ho_offset);
                     if (ftt_ho) {

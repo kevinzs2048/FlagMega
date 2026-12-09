@@ -137,11 +137,18 @@ inline bool norm_apply_pair_handoff(const Src *source0, const Scale *scale, cons
                     const HVX_Vector x1 = *reinterpret_cast<const HVX_UVector *>(src1 + off);
                     const HVX_Vector wv = *reinterpret_cast<const HVX_UVector *>(sc + off);
                     const HVX_Vector bv = *reinterpret_cast<const HVX_UVector *>(bi + off);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                    const HVX_Vector y0 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x0, iv0), wv), bv);
+                    const HVX_Vector y1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x1, iv1), wv), bv);
+#else
                     const HVX_Vector y0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, iv0)), wv), bv));
                     const HVX_Vector y1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x1, iv1)), wv), bv));
+#endif
                     hvx_store_nt_aligned(res0 + off, y0, q_all);
                     hvx_store_nt_aligned(res1 + off, y1, q_all);
+#if !(defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
                     tile_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(y0, y1);
+#endif
                 }
             } else if (aligned_io) {
                 const HVX_Vector *__restrict s0v = reinterpret_cast<const HVX_Vector *>(src0);
@@ -155,11 +162,18 @@ inline bool norm_apply_pair_handoff(const Src *source0, const Scale *scale, cons
                     const HVX_Vector x1 = s1v[kt];
                     const HVX_Vector wv = wvv[kt];
                     const HVX_Vector bv = bvv[kt];
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                    const HVX_Vector y0 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x0, iv0), wv), bv);
+                    const HVX_Vector y1 = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x1, iv1), wv), bv);
+#else
                     const HVX_Vector y0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x0, iv0)), wv), bv));
                     const HVX_Vector y1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x1, iv1)), wv), bv));
+#endif
                     r0v[kt] = y0;
                     r1v[kt] = y1;
+#if !(defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
                     tile_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(y0, y1);
+#endif
                 }
             } else {
                 for (int kt = 0; kt < kt_n; ++kt) {
@@ -172,7 +186,9 @@ inline bool norm_apply_pair_handoff(const Src *source0, const Scale *scale, cons
                     const HVX_Vector y1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(x1, iv1)), wv), bv));
                     *reinterpret_cast<HVX_UVector *>(res0 + off) = y0;
                     *reinterpret_cast<HVX_UVector *>(res1 + off) = y1;
+#if !(defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
                     tile_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(y0, y1);
+#endif
                 }
             }
         } else {
@@ -191,7 +207,9 @@ inline bool norm_apply_pair_handoff(const Src *source0, const Scale *scale, cons
                     *reinterpret_cast<HVX_UVector *>(res0 + off) = y0;
                     *reinterpret_cast<HVX_UVector *>(res1 + off) = y1;
                 }
+#if !(defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
                 tile_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(y0, y1);
+#endif
             }
         }
         return true;

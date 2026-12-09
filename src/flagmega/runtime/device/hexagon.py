@@ -120,6 +120,7 @@ class HexagonSession:
         self.index = session
         self._buffers: dict[int, HexagonBuffer] = {}
         self._imported: set[int] = set()
+        self._w8a8_arenas: list[HexagonBuffer] = []
         self.library = str(library)
         HexagonSession._open[session] = self
         if HexagonSession._active is None:
@@ -218,8 +219,48 @@ class HexagonSession:
             raise RuntimeContractError(f"Hexagon chained launch failed with transport status {status}.")
         return entry.value, int(dsp_us.value), float(host_us.value)
 
+    def register_w8a8_arena(self, total_bytes: int, max_slab_bytes: int = 1536 << 20,
+                            bind_program: int | None = None) -> int:
+        """Allocate and register up to ``total_bytes`` of device-only dmabuf slabs as the
+        session's W8A8 pre-packed weight cache (program 0xFFFE). When ``bind_program`` is set,
+        slabs are delayed-mapped only while that DSP program executes so multi-part 1-session
+        models can fit 100% packed weights within 32-bit cDSP VA space."""
+        remaining = int(total_bytes)
+        registered = 0
+        prog_word = 0xFFFE | (((int(bind_program) + 1) << 16) if bind_program is not None else 0)
+        while remaining > 0 and len(self._w8a8_arenas) < 16:
+            slab = min(remaining, int(max_slab_bytes))
+            buf = None
+            try:
+                buf = self.allocate(slab)
+                self.set_host_access(buf, False)
+                status, _, _ = self.launch([(buf, slab)], prog_word)
+                if status != 0:
+                    self.free(buf)
+                    if status == 92 and max_slab_bytes > (128 << 20):
+                        max_slab_bytes = max_slab_bytes // 2
+                        continue
+                    break
+                self._w8a8_arenas.append(buf)
+                registered += slab
+                remaining -= slab
+            except RuntimeContractError:
+                if buf is not None:
+                    self.free(buf)
+                if max_slab_bytes > (128 << 20):
+                    max_slab_bytes = max_slab_bytes // 2
+                    continue
+                break
+        return registered
+
     def close(self) -> None:
         if HexagonSession._open.get(self.index) is self:
+            if self._w8a8_arenas:
+                try:
+                    self.launch([(self._w8a8_arenas[0], 0)], 0xFFFF)
+                except Exception:
+                    pass
+                self._w8a8_arenas.clear()
             self._host.fmh_close(self.index)
             self._buffers.clear()
             del HexagonSession._open[self.index]

@@ -308,6 +308,68 @@ def _pair_hexagon_add_row_stats(descriptor) -> None:
     descriptor["render_calls"] = calls
 
 
+def _pair_hexagon_qkv_norm_stats(descriptor) -> None:
+    """Hexagon: Q/K head-RMS norm_stats immediately preceding qkv_rope_with_cache
+    may defer their square-sum computation into qkv_rope_with_cache's UDMA pass
+    (eliminating 6-12 MB DDR re-reads per layer). Runtime pointer/shape checks
+    keep fallback 100% safe."""
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    by_owner: dict[str, list[tuple[int, dict]]] = {}
+    for index, call in enumerate(calls):
+        own = owner(call)
+        if own is not None and call.get("ordinal") is not None:
+            by_owner.setdefault(own, []).append((index, call))
+    for own, fn_list in by_owner.items():
+        fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
+        for pos, (idx_qkv, qkv) in enumerate(fn_list):
+            if qkv.get("family") != "qkv_rope_with_cache" or qkv.get("variant") != "decode":
+                continue
+            qkv_ord = int(qkv["ordinal"])
+            heads = [qkv.get("q"), qkv.get("k")]
+            for back in (1, 2):
+                if pos < back:
+                    continue
+                idx_st, st = fn_list[pos - back]
+                if (int(st["ordinal"]) != qkv_ord - back
+                        or st.get("family") != "norm_stats" or st.get("variant") != "local"
+                        or st.get("use_mean") or st.get("row_stats_from_add")
+                        or st.get("hc_defer_norm_stats")):
+                    continue
+                st_res = st.get("result")
+                if not st_res:
+                    continue
+                # Verify st_res is never referenced by any call after qkv in this owner.
+                used_after = False
+                for _, later in fn_list[pos + 1:]:
+                    if st_res in str(later):
+                        used_after = True
+                        break
+                if used_after:
+                    continue
+                for head in heads:
+                    if not isinstance(head, dict):
+                        continue
+                    oc = head.get("outer_capacity")
+                    hd = head.get("head_dim")
+                    if (not head.get("use_mean") and not head.get("round_before_scale")
+                            and isinstance(oc, int) and oc >= 1024
+                            and isinstance(hd, int) and hd % 32 == 0 and head.get("apply_capacity") == hd
+                            and st.get("source") == head.get("input")
+                            and st_res == head.get("stats")
+                            and st.get("outer_capacity") == oc
+                            and st.get("reduction_capacity") == hd):
+                        calls[idx_st]["qkv_defer_norm_stats"] = True
+                        break
+    descriptor["render_calls"] = calls
+
+
 def _pair_hexagon_glu_handoff(descriptor) -> None:
     """Hexagon: a matmul_glu call followed (next ordinal, same device function)
     by a block_fp8 projection may hand its output over as packed FP16
@@ -792,6 +854,7 @@ def _describe_cpp_entry(module, descriptor):
         raise CodegenError("C++ distributed mesh addressing requires a one-dimensional physical launch grid.")
     if platform == "hexagon":
         _pair_hexagon_add_row_stats(descriptor)
+        _pair_hexagon_qkv_norm_stats(descriptor)
         _pair_hexagon_glu_handoff(descriptor)
         _pair_hexagon_norm_handoff(descriptor)
         _pair_hexagon_gdn_handoff(descriptor)

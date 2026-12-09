@@ -904,6 +904,47 @@ class HexagonPipelineBackend:
         # Single-session pipeline owns the DSP: set KEEP_VTCM (bit 1) to avoid ~120 us/tok VTCM acquire+release.
         unique_sessions = len({id(p.session) for p in self.parts if p.session is not None})
         self._keep_vtcm_flag = 2 if unique_sessions == 1 else 0
+        # Optional pre-packed W8A8 weight cache arena for dense small models (opt-in via env; zero impact on Decode/MoE).
+        w8_mb_env = os.environ.get("FLAGMEGA_HEXAGON_W8A8_CACHE_MB")
+        w8_enable = (os.environ.get("FLAGMEGA_HEXAGON_W8A8_HMX") == "1") or (w8_mb_env is not None)
+        if w8_enable and w8_mb_env != "0" and self.prefill_tokens >= 128:
+            total_rdata = sum(int(p.manifest.get("rdata", {}).get("nbytes", 0)) for p in self.parts if p.session is not None)
+            if w8_mb_env is not None or total_rdata <= (4608 << 20):
+                delayed_mode = os.environ.get("FLAGMEGA_HEXAGON_DELAYED_MMAP") == "1"
+                # Group prefill parts by session (largest prefill set) to detect multi-part single-session models (e.g. 4B).
+                pf_chain = self.prefill_sets.get(self.prefill_tokens, ())
+                sess_parts: dict[int, list[Any]] = {}
+                for p in pf_chain:
+                    if p.session is not None:
+                        sess_parts.setdefault(id(p.session), []).append(p)
+                for parts_in_sess in sess_parts.values():
+                    sess = parts_in_sess[0].session
+                    # Count all persistent (non-delayed-rdata) dmabufs already mapped in this session (KV cache, GDN states, workspaces).
+                    mapped_b = sum(b.nbytes for b in sess._buffers.values() if b.nbytes < (1024 << 20))
+                    if delayed_mode and w8_mb_env is None:
+                        # Per-part delayed W8A8 arena: each prefill part gets its own 512 MiB slabs mapped lazily
+                        # AFTER rdata is mapped (zero VA fragmentation, zero mmap overhead on Decode!).
+                        for pf_p in parts_in_sess:
+                            rb = int(pf_p.manifest.get("rdata", {}).get("nbytes", 0))
+                            need = int(rb * 1.15)
+                            headroom = max(0, (3712 << 20) - rb - mapped_b)
+                            target = (min(need, headroom, 1536 << 20) // (128 << 20)) * (128 << 20)
+                            if target > 0:
+                                sess.register_w8a8_arena(target, bind_program=pf_p.program)
+                    else:
+                        rb = sum(int(p.manifest.get("rdata", {}).get("nbytes", 0)) for p in parts_in_sess)
+                        max_rb = max(int(p.manifest.get("rdata", {}).get("nbytes", 0)) for p in parts_in_sess)
+                        if w8_mb_env is not None:
+                            target = int(w8_mb_env) << 20
+                        else:
+                            need = int(rb * 1.15)
+                            if delayed_mode:
+                                headroom = max(0, (3712 << 20) - max_rb - mapped_b)
+                                target = (min(need, headroom, 1536 << 20) // (128 << 20)) * (128 << 20)
+                            else:
+                                target = min(need, 2048 << 20)
+                        if target > 0:
+                            sess.register_w8a8_arena(target)
         # A prompt's last piece runs padded in a larger chunk only when every
         # prefill program honors the valid-rows launch flag.
         self.prefill_padding = bool(self.prefill_sets) and all(

@@ -101,6 +101,26 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% else %}
             ftt::hexagon::norm_i16_act_invalidate();
 {% if call.act_handoff_out | default(false) %}
+{% if not call.use_mean %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>
+                          && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_scale)>>, float>
+                          && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_bias)>>, float>
+                          && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
+                          && ({{ ftt_rows }}LL >= 128) && (({{ ftt_rows }}LL % 64) == 0) && ((ftt_n % 64) == 0)) {
+                float ftt_inv_arr[{{ ftt_rows }}];
+                for (ftt::dim_t ftt_r = 0; ftt_r < {{ ftt_rows }}LL; ++ftt_r) {
+                    float ftt_vr = ftt::to_float(ftt_stats[ftt_square_at(ftt_r * ftt_n)]) / norm_apply_inner_count;
+                    ftt_inv_arr[ftt_r] = ftt::rsqrt(ftt::max(ftt_vr, 0.0f) + {{ call.epsilon }}f);
+                }
+                if (ftt::hexagon::hmx_w8a8::norm_apply_w8a8_handoff_impl(
+                        reinterpret_cast<const float *>(ftt_source), reinterpret_cast<const float *>(ftt_scale),
+                        reinterpret_cast<const float *>(ftt_bias), reinterpret_cast<float *>(ftt_result),
+                        ftt_inv_arr, {{ ftt_rows }}LL, ftt_n))
+                    return;
+            }
+#endif
+{% endif %}
             // The projections after this call may take these rows as packed tiles in VTCM: row pairs, each
             // pair written into the tiles once both rows are done.
             uint32_t ftt_ho_offset = 0;

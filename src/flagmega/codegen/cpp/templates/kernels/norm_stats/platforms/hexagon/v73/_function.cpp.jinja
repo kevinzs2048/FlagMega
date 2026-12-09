@@ -66,6 +66,28 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             auto *const ftt_source = {{ call.source | cppexpr }};
             auto *const ftt_result = {{ call.result | cppexpr }};
             if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>) {
+{% if call.qkv_defer_norm_stats | default(false) and not call.use_mean %}
+#if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+                    static int ftt_qkv_ns_lin;
+                    if (!ftt_qkv_ns_lin) {
+                        bool ok_lin = (ftt_row_stride == {{ call.reduction_capacity }}LL) && ({{ call.outer_capacity }}LL >= 1024LL);
+                        for (ftt::dim_t row = 0; ok_lin && row < {{ call.outer_capacity }}LL; ++row)
+                            ok_lin = (ftt_result_offset[row] == row);
+                        ftt_qkv_ns_lin = ok_lin ? 1 : -1;
+                    }
+                    if (ftt_qkv_ns_lin > 0) {
+                        const int slot = (ftt::hexagon::g_qkv_defer_stats[0].stats_dst == nullptr
+                                          || ftt::hexagon::g_qkv_defer_stats[0].stats_dst == ftt_result) ? 0 : 1;
+                        ftt::hexagon::g_qkv_defer_stats[slot] = {
+                            ftt_source + ftt_row_base, ftt_result,
+                            {{ call.outer_capacity }}LL, {{ call.reduction_capacity }}LL
+                        };
+                        return;
+                    }
+                }
+#endif
+{% endif %}
 {% if call.hc_defer_norm_stats | default(false) and not call.use_mean %}
                 if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
                     static int ftt_hc_ns_lin;

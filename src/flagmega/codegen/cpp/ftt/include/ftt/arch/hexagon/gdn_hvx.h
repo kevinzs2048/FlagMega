@@ -983,11 +983,12 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
 // activation tile (hmx_pack_tile's vector) at vtcm + offset right away (see act_handoff_region).
 // Per pool part: UDMA descriptors for the staged token-pair rows (x and z of a pair, two pairs in flight).
 inline udma_descriptor *norm_stage_rows(udma_ring &r, const float *src, float *dst, unsigned row_bytes,
-                                        unsigned src_stride) {
+                                        unsigned src_stride, bool src_bypass = false) {
     if (!r.tail) r.tail = &r.descriptors[udma_ring_size - 1];
     udma_descriptor *x = &r.descriptors[r.next++ % udma_ring_size];
     memset(x, 0, sizeof(*x));
-    x->desc_size = 1;  // 2D through L2 (the rows were just written by HVX stores)
+    x->desc_size = 1;
+    x->src_bypass = src_bypass ? 1u : 0u;
     x->src = src;
     x->dst = dst;
     x->row_size = row_bytes;
@@ -1019,7 +1020,7 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
     // each group of z vectors is checked (FP32 -> FP16 -> FP32 exact) and computed as before otherwise.
     constexpr uint64_t silu_table_bytes = 65536 * 4, silu_gather_bytes = 16 * 128;
     float *silu_table = nullptr;
-#if !defined(FTT_NORM_SILU_TABLE_OFF)
+#if !defined(FTT_NORM_SILU_TABLE_OFF) && !(defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
     if (silu_table_bytes + pool_parts * silu_gather_bytes <= uint64_t(stage ? stage - vtcm : offset)) {
         alignas(128) static float s_fp16_silu[65536];
         static int s_fp16_silu_ready = 0;
@@ -1053,6 +1054,11 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
         });
     }
 #endif
+    const bool use_bypass = stage && (uint64_t(tokens) * width_bytes >= 2u * 1024u * 1024u);
+    if (use_bypass)
+        qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+    const bool use_nt = (uint64_t(tokens) * width_bytes >= 2u * 1024u * 1024u)
+                        && !((reinterpret_cast<uintptr_t>(rows) | (stride * 4)) & 127);
     parallel_for((tokens / 2) * head_pairs, [&](int64_t begin, int64_t end) {
         const int64_t part = (begin * pool_parts + (tokens / 2) * head_pairs - 1) / ((tokens / 2) * head_pairs);
         float *const buf[2] = {stage ? reinterpret_cast<float *>(stage + (part * 2) * pair_bytes) : nullptr,
@@ -1062,10 +1068,16 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
         auto issue = [&](int64_t tp) {
             const int b = int((tp - tp_first) & 1);
             pend[b][0] = norm_stage_rows(g_udma_rings[part], rows + 2 * tp * stride, buf[b], unsigned(width_bytes),
-                                         unsigned(stride * 4));
+                                         unsigned(stride * 4), use_bypass);
             pend[b][1] = norm_stage_rows(g_udma_rings[part], z + 2 * tp * stride, buf[b] + 2 * heads * ValueDim,
-                                         unsigned(width_bytes), unsigned(stride * 4));
+                                         unsigned(width_bytes), unsigned(stride * 4), use_bypass);
         };
+        const HVX_VectorPred q_all = hvx_pred_all_true();
+        HVX_Vector w_v[vectors];
+        for (int k = 0; k < vectors; ++k) w_v[k] = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        const hvx_minimax_sig_v81 sig_v81;
+#endif
         if (stage) {
             issue(tp_first);
             if (tp_first + 1 <= tp_last) issue(tp_first + 1);
@@ -1142,19 +1154,37 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
                 }
             }
             if (!gate_done) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                for (int i = 0; i < R * vectors; i += 2) {
+                    const HVX_VectorPair sw = Q6_Wsf_vcvt_Vhf(sig_v81.eval(Q6_Vhf_vcvt_VsfVsf(gate[i], gate[i + 1])));
+                    if (sigmoid_gate) {
+                        gate[i] = Q6_V_lo_W(sw);
+                        gate[i + 1] = Q6_V_hi_W(sw);
+                    } else {
+                        gate[i] = Q6_Vsf_vmpy_VsfVsf(gate[i], Q6_V_lo_W(sw));
+                        gate[i + 1] = Q6_Vsf_vmpy_VsfVsf(gate[i + 1], Q6_V_hi_W(sw));
+                    }
+                }
+#else
                 if (sigmoid_gate) hvx_sigmoid_n(gate);
                 else hvx_silu_n(gate);
+#endif
             }
-            HVX_Vector w_v[vectors];
-            for (int k = 0; k < vectors; ++k) w_v[k] = *reinterpret_cast<const HVX_UVector *>(weight + 32 * k);
             HVX_Vector result[R][vectors];
             for (int r = 0; r < count; ++r)
                 for (int k = 0; k < vectors; ++k) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                    const HVX_Vector vw = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_vmpy_VsfVsf(value[r][k], inverse_rms[r]), w_v[k]);
+                    result[r][k] = Q6_Vsf_vmpy_VsfVsf(vw, gate[r * vectors + k]);
+#else
                     const HVX_Vector vw = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(
                         Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(value[r][k], inverse_rms[r])), w_v[k]));
                     result[r][k] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vw, gate[r * vectors + k]));
-                    hmx2_store_row(x[r] + 32 * k, result[r][k]);
+#endif
+                    if (use_nt) hvx_store_nt_aligned(x[r] + 32 * k, result[r][k], q_all);
+                    else hmx2_store_row(x[r] + 32 * k, result[r][k]);
                 }
+#if !(defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79))
             const int64_t rt = t0 / 32, p = (t0 % 32) / 2;
             for (int hh = 0; hh < count / 2; ++hh)
                 for (int k = 0; k < vectors; ++k) {
@@ -1162,6 +1192,7 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
                     reinterpret_cast<HVX_Vector *>(vtcm + offset + (rt * k_tiles + kt) * hmx_tile_bytes)[p] =
                         Q6_Vhf_vcvt_VsfVsf(result[2 * hh][k], result[2 * hh + 1][k]);
                 }
+#endif
         }
         for (int b = 0; b < 2; ++b)
             for (int k = 0; k < 2; ++k)
@@ -1198,6 +1229,12 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
     return;
 #endif
 #if defined(FTT_HEXAGON_HMX)
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (handoff && stride == heads * ValueDim
+        && hmx_w8a8::gdn_norm_gate_w8a8_handoff_impl<ValueDim>(rows, z, weight, tokens, heads, epsilon, sigmoid_gate)) {
+        return;
+    }
+#endif
     if (handoff && tokens % 2 == 0 && (heads * ValueDim) % 32 == 0) {  // the out projection may take the rows packed
         uint32_t offset = 0;
         unsigned char *vtcm = act_handoff_region(tokens, heads * ValueDim, offset);

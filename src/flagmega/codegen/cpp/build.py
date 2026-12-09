@@ -267,7 +267,11 @@ _HEXAGON_DISPATCH = """// Generated: the FastRPC entry of a multi-program FlagMe
 // program is the reserved u32 of the request's first argument descriptor
 // (bytes 8..11; single-program libraries ignore it).
 #include <stdint.h>
+#include <stddef.h>
 #include <string.h>
+#if defined(FTT_HEXAGON_FASTRPC)
+#include "HAP_mem.h"
+#endif
 extern "C" {{
 {declarations}
 // Launch flags (high 16 bits of the program word; bit 0: skip the next-token head).
@@ -277,6 +281,117 @@ int ftt_hexagon_chain_flags = 0;
 // Active delayed-mmap rdata region tag (fd) and base VA so dynamic HAP_mmap VAs never alias or miss weight caches.
 unsigned int ftt_hexagon_panel_tag = 0;
 uintptr_t ftt_hexagon_panel_base = 0;
+// Optional device-side W8A8 pre-packed weight arena slabs registered via program 0xFFFE / released via 0xFFFF.
+// launch_flags == 0: permanently mapped slab; launch_flags == (prog + 1): per-program delayed HAP_mmap slab
+// mapped only while `prog` executes so multi-part 1-session models (e.g. Qwen3.5-4B) can hold 100% packed W8A8!
+struct ftt_w8a8_arena_slab {{
+    int fd;
+    unsigned char *base;
+    size_t capacity;
+    size_t used;
+    bool delayed;
+    int bound_program;  // -1 = global permanent, >= 0 = per-program delayed HAP_mmap
+}};
+static ftt_w8a8_arena_slab g_w8a8_arenas[16] = {{}};
+static unsigned int g_w8a8_arena_count = 0;
+static int g_w8a8_active_program = -1;
+unsigned int ftt_hexagon_w8a8_arena_epoch = 0;
+static inline void ftt_w8a8_ensure_mapped(unsigned int i) {{
+#if defined(FTT_HEXAGON_FASTRPC)
+    if (i < g_w8a8_arena_count && g_w8a8_arenas[i].base == nullptr
+        && g_w8a8_arenas[i].bound_program >= 0 && g_w8a8_arenas[i].bound_program == g_w8a8_active_program) {{
+        void *b = HAP_mmap(nullptr, static_cast<int>(g_w8a8_arenas[i].capacity), HAP_PROT_READ | HAP_PROT_WRITE, 0,
+                           g_w8a8_arenas[i].fd, 0);
+        if (b != nullptr && b != reinterpret_cast<void *>(-1)) {{
+            g_w8a8_arenas[i].base = static_cast<unsigned char *>(b);
+        }}
+    }}
+#else
+    (void)i;
+#endif
+}}
+unsigned char *ftt_hexagon_w8a8_slab_base(unsigned int slab_idx) {{
+    ftt_w8a8_ensure_mapped(slab_idx);
+    return (slab_idx < g_w8a8_arena_count) ? g_w8a8_arenas[slab_idx].base : nullptr;
+}}
+unsigned char *ftt_hexagon_w8a8_arena_alloc_off(size_t bytes, size_t align, unsigned int *slab_out, size_t *off_out) {{
+    if (align < 256) align = 256;
+    for (unsigned int i = 0; i < g_w8a8_arena_count; ++i) {{
+        if (g_w8a8_arenas[i].bound_program >= 0 && g_w8a8_arenas[i].bound_program != g_w8a8_active_program) continue;
+        ftt_w8a8_ensure_mapped(i);
+        if (!g_w8a8_arenas[i].base) continue;
+        size_t pos = (g_w8a8_arenas[i].used + align - 1) & ~(align - 1);
+        if (pos + bytes <= g_w8a8_arenas[i].capacity) {{
+            g_w8a8_arenas[i].used = pos + bytes;
+            if (slab_out) *slab_out = i;
+            if (off_out) *off_out = pos;
+            return g_w8a8_arenas[i].base + pos;
+        }}
+    }}
+    return nullptr;
+}}
+unsigned char *ftt_hexagon_w8a8_arena_alloc(size_t bytes, size_t align) {{
+    return ftt_hexagon_w8a8_arena_alloc_off(bytes, align, nullptr, nullptr);
+}}
+static int ftt_w8a8_arena_ctrl(unsigned program, const unsigned char *in, int in_len, unsigned char *out,
+                               int out_len, unsigned long long *us) {{
+    if (out_len < 16) return 90;
+    int status = 0;
+#if defined(FTT_HEXAGON_FASTRPC)
+    if (program == 0xFFFEu) {{
+        unsigned int count = 0;
+        if (in_len >= 4) memcpy(&count, in, 4);
+        const int bound_prog = (ftt_hexagon_launch_flags > 0) ? (ftt_hexagon_launch_flags - 1) : -1;
+        if (count < 1 || in_len < int(4 + 16 * count)) {{ status = 91; }}
+        else {{
+            for (unsigned int i = 0; i < count && status == 0; ++i) {{
+                int fd = -1;
+                unsigned long long cap = 0;
+                memcpy(&fd, in + 4 + 16 * i, 4);
+                memcpy(&cap, in + 12 + 16 * i, 8);
+                if (fd < 0 || cap == 0 || g_w8a8_arena_count >= 16u) {{ status = 91; break; }}
+                if (bound_prog >= 0) {{
+                    // Delayed per-program slab: verify HAP_mmap succeeds once, then unmap until bound_prog runs.
+                    void *probe = HAP_mmap(nullptr, static_cast<int>(cap), HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
+                    if (probe == nullptr || probe == reinterpret_cast<void *>(-1)) {{ status = 92; break; }}
+                    HAP_munmap(probe, static_cast<int>(cap));
+                    g_w8a8_arenas[g_w8a8_arena_count++] = {{fd, nullptr, size_t(cap), 0, true, bound_prog}};
+                }} else {{
+                    void *base = nullptr;
+                    uint64 phys = 0;
+                    bool delayed = false;
+                    if (HAP_mmap_get(fd, &base, &phys) != 0 || base == nullptr) {{
+                        base = HAP_mmap(nullptr, static_cast<int>(cap), HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
+                        if (base == nullptr || base == reinterpret_cast<void *>(-1)) {{ status = 92; break; }}
+                        delayed = true;
+                    }}
+                    g_w8a8_arenas[g_w8a8_arena_count++] = {{fd, static_cast<unsigned char *>(base), size_t(cap), 0, delayed, -1}};
+                }}
+            }}
+        }}
+    }} else if (program == 0xFFFFu) {{
+        for (unsigned int i = 0; i < g_w8a8_arena_count; ++i) {{
+            if (g_w8a8_arenas[i].delayed && g_w8a8_arenas[i].base)
+                HAP_munmap(g_w8a8_arenas[i].base, static_cast<int>(g_w8a8_arenas[i].capacity));
+            else if (!g_w8a8_arenas[i].delayed && g_w8a8_arenas[i].fd >= 0)
+                HAP_mmap_put(g_w8a8_arenas[i].fd);
+            g_w8a8_arenas[i] = {{-1, nullptr, 0, 0, false, -1}};
+        }}
+        g_w8a8_arena_count = 0;
+        ++ftt_hexagon_w8a8_arena_epoch;
+    }}
+#else
+    (void)program; (void)in; (void)in_len;
+    status = 96;
+#endif
+    const unsigned int zero = 0;
+    const unsigned long long z64 = 0;
+    memcpy(out, &status, 4);
+    memcpy(out + 4, &zero, 4);
+    memcpy(out + 8, &z64, 8);
+    if (us) *us = 0;
+    return 0;
+}}
 int main(int argc, char **argv) {{ (void)argc; (void)argv; return 0; }}
 static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *out, int out_len,
                             unsigned long long *us);
@@ -331,10 +446,23 @@ static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *
     if (in_len >= 12) memcpy(&program, in + 8, 4);
     ftt_hexagon_launch_flags = int(program >> 16);
     program &= 0xffffu;
+    if (program == 0xFFFEu || program == 0xFFFFu) return ftt_w8a8_arena_ctrl(program, in, in_len, out, out_len, us);
+    g_w8a8_active_program = int(program);
+    int rc = 96;
     switch (program) {{
 {cases}
-    default: return 96;
+    default: rc = 96; break;
     }}
+#if defined(FTT_HEXAGON_FASTRPC)
+    for (unsigned int i = 0; i < g_w8a8_arena_count; ++i) {{
+        if (g_w8a8_arenas[i].bound_program == int(program) && g_w8a8_arenas[i].base != nullptr) {{
+            HAP_munmap(g_w8a8_arenas[i].base, static_cast<int>(g_w8a8_arenas[i].capacity));
+            g_w8a8_arenas[i].base = nullptr;
+        }}
+    }}
+#endif
+    g_w8a8_active_program = -1;
+    return rc;
 }}
 }}
 """
@@ -387,7 +515,7 @@ def _link_hexagon_programs(toolchain, sources, output, work, extra_flags, extra_
         objects.append(str(obj))
         declarations.append(f"int hexagon_forward_buffers__program{index}(const unsigned char *, int, unsigned char *,"
                             f" int, unsigned long long *);")
-        cases.append(f"    case {index}: return hexagon_forward_buffers__program{index}(in, in_len, out, out_len, us);")
+        cases.append(f"    case {index}: rc = hexagon_forward_buffers__program{index}(in, in_len, out, out_len, us); break;")
     dispatch = work / "dispatch.cpp"
     dispatch.write_text(_HEXAGON_DISPATCH.format(declarations="\n".join(declarations), cases="\n".join(cases)))
     dispatch_object = work / "dispatch.o"
