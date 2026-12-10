@@ -89,6 +89,8 @@ def _host_library(path: str | None):
         if hasattr(host, "fmh_sync_range"):
             host.fmh_sync_range.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
                                             ctypes.c_int)
+        if hasattr(host, "fmh_set_delayed"):
+            host.fmh_set_delayed.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
         _HOST = host
     return _HOST
 
@@ -154,6 +156,17 @@ class HexagonSession:
         status = self._host.fmh_set_host_access(self.index, ctypes.c_void_p(buffer.address), int(bool(host)))
         if status:
             raise RuntimeContractError(f"Hexagon buffer access change failed with {status}.")
+
+    def set_delayed(self, buffer: HexagonBuffer, delayed: bool) -> bool:
+        """Switch a device-only dmabuf between FASTRPC_MAP_FD (pinned, 0 us/tok Decode)
+        and FASTRPC_MAP_FD_DELAYED (on-demand HAP_mmap, frees VA for Prefill W8A8 arenas)."""
+        fn = getattr(self._host, "fmh_set_delayed", None)
+        if fn is None:
+            return False
+        status = fn(self.index, ctypes.c_void_p(buffer.address), int(bool(delayed)))
+        if status:
+            raise RuntimeContractError(f"Hexagon buffer delayed-mmap change failed with {status}.")
+        return True
 
     def sync_range(self, buffer: HexagonBuffer, offset: int, nbytes: int, to_host: bool = False) -> bool:
         """Sync only [offset, offset + nbytes) between host and device when supported by the host library."""
@@ -234,6 +247,8 @@ class HexagonSession:
             try:
                 buf = self.allocate(slab)
                 self.set_host_access(buf, False)
+                if bind_program is not None:
+                    self.set_delayed(buf, True)
                 status, _, _ = self.launch([(buf, slab)], prog_word)
                 if status != 0:
                     self.free(buf)

@@ -663,6 +663,11 @@ class HexagonPipelineBackend:
         self._owned_sessions = []
         prefill = list(prefill)
         sets = [prefill] if prefill and isinstance(prefill[0], (str, Path)) else [list(s) for s in prefill]
+        w8_mb_env = os.environ.get("FLAGMEGA_HEXAGON_W8A8_CACHE_MB")
+        w8_enable = (os.environ.get("FLAGMEGA_HEXAGON_W8A8_HMX") == "1") or (w8_mb_env is not None)
+        self._dynamic_rdata_sessions: list[tuple[Any, list[Any]]] = []
+        self._rdata_is_delayed: bool = os.environ.get("FLAGMEGA_HEXAGON_DELAYED_MMAP") == "1"
+        self._w8_rdata_by_session: dict[int, list[Any]] = {}
         try:
             if any(len(artifacts) != len(parts) for artifacts in sets):
                 raise ValueError("Prefill artifacts must match the decode parts one to one.")
@@ -823,11 +828,13 @@ class HexagonPipelineBackend:
                             group_shared_pools[idx] = shared_pools
                             continue
                         is_ov = idx in ov_hosts
+                        if not is_ov and idx in rdata_bufs:
+                            self._w8_rdata_by_session.setdefault(id(sess), []).append(rdata_bufs[idx])
                         built_parts[idx] = HexagonPart(
                             idx, artifact, None, program=local_i, session=sess,
                             rdata_buffer=rdata_bufs.get(idx), shared_pools=shared_pools,
                             rdata_preloaded=rdata_preloaded or is_ov,
-                            rdata_offset=((idx + 1) << 32) if is_ov else 0,
+                            rdata_offset=((idx + 1) << 32) if (is_ov or w8_enable) else 0,
                             overflow_slot=ov_slot if is_ov else None,
                             overflow_id=idx if is_ov else None,
                             overflow_host=ov_hosts.get(idx),
@@ -905,8 +912,6 @@ class HexagonPipelineBackend:
         unique_sessions = len({id(p.session) for p in self.parts if p.session is not None})
         self._keep_vtcm_flag = 2 if unique_sessions == 1 else 0
         # Optional pre-packed W8A8 weight cache arena for dense small models (opt-in via env; zero impact on Decode/MoE).
-        w8_mb_env = os.environ.get("FLAGMEGA_HEXAGON_W8A8_CACHE_MB")
-        w8_enable = (os.environ.get("FLAGMEGA_HEXAGON_W8A8_HMX") == "1") or (w8_mb_env is not None)
         if w8_enable and w8_mb_env != "0" and self.prefill_tokens >= 128:
             total_rdata = sum(int(p.manifest.get("rdata", {}).get("nbytes", 0)) for p in self.parts if p.session is not None)
             if w8_mb_env is not None or total_rdata <= (4608 << 20):
@@ -919,10 +924,15 @@ class HexagonPipelineBackend:
                         sess_parts.setdefault(id(p.session), []).append(p)
                 for parts_in_sess in sess_parts.values():
                     sess = parts_in_sess[0].session
-                    # Count all persistent (non-delayed-rdata) dmabufs already mapped in this session (KV cache, GDN states, workspaces).
-                    mapped_b = sum(b.nbytes for b in sess._buffers.values() if b.nbytes < (1024 << 20))
-                    if delayed_mode and w8_mb_env is None:
-                        # Per-part delayed W8A8 arena: each prefill part gets its own 512 MiB slabs mapped lazily
+                    can_set_delayed = getattr(sess._host, "fmh_set_delayed", None) is not None
+                    # Count all persistent (non-rdata) dmabufs already mapped in this session (KV cache, GDN states, workspaces).
+                    sess_rdata = self._w8_rdata_by_session.get(id(sess), [])
+                    rdata_ids = {id(b) for b in sess_rdata}
+                    mapped_b = sum(b.nbytes for b in sess._buffers.values() if id(b) not in rdata_ids)
+                    sess_rdata_b = sum(b.nbytes for b in sess_rdata)
+                    max_arena_b = 0
+                    if (delayed_mode or can_set_delayed) and w8_mb_env is None:
+                        # Per-part delayed W8A8 arena: each prefill part gets its own slab mapped lazily
                         # AFTER rdata is mapped (zero VA fragmentation, zero mmap overhead on Decode!).
                         for pf_p in parts_in_sess:
                             rb = int(pf_p.manifest.get("rdata", {}).get("nbytes", 0))
@@ -930,7 +940,27 @@ class HexagonPipelineBackend:
                             headroom = max(0, (3712 << 20) - rb - mapped_b)
                             target = (min(need, headroom, 1536 << 20) // (128 << 20)) * (128 << 20)
                             if target > 0:
-                                sess.register_w8a8_arena(target, bind_program=pf_p.program)
+                                reg = sess.register_w8a8_arena(target, bind_program=pf_p.program)
+                                max_arena_b = max(max_arena_b, reg)
+                        # Eliminate Decode HAP_mmap overhead:
+                        # - If all rdata + persistent buffers + max W8A8 arena fit simultaneously (e.g. 1.7B),
+                        #   pin rdata permanently (0 us/tok Decode AND 0 switch cost on Prefill!).
+                        # - Else if all rdata + persistent buffers fit for Decode (e.g. 4B), dynamically pin
+                        #   rdata on Decode and switch to delayed on Prefill (~2 ms one-time transition).
+                        if can_set_delayed and sess_rdata:
+                            if sess_rdata_b + mapped_b + max_arena_b <= (3712 << 20):
+                                try:
+                                    for b in sess_rdata:
+                                        sess.set_delayed(b, False)
+                                    self._rdata_is_delayed = False
+                                except Exception:
+                                    for b in sess_rdata:
+                                        try:
+                                            sess.set_delayed(b, True)
+                                        except Exception:
+                                            pass
+                            elif sess_rdata_b + mapped_b <= (3712 << 20):
+                                self._dynamic_rdata_sessions.append((sess, sess_rdata))
                     else:
                         rb = sum(int(p.manifest.get("rdata", {}).get("nbytes", 0)) for p in parts_in_sess)
                         max_rb = max(int(p.manifest.get("rdata", {}).get("nbytes", 0)) for p in parts_in_sess)
@@ -1049,9 +1079,29 @@ class HexagonPipelineBackend:
             self._logits_source = None
             self._logits_synced = True
 
+    def _ensure_rdata_mode(self, delayed: bool) -> None:
+        """Switch multi-part dense rdata between pinned (Decode: 0 us/tok) and delayed (Prefill: W8A8 VA)."""
+        if not self._dynamic_rdata_sessions or self._rdata_is_delayed == delayed:
+            return
+        try:
+            for sess, bufs in self._dynamic_rdata_sessions:
+                for b in bufs:
+                    sess.set_delayed(b, delayed)
+            self._rdata_is_delayed = delayed
+        except Exception:
+            for sess, bufs in self._dynamic_rdata_sessions:
+                for b in bufs:
+                    try:
+                        sess.set_delayed(b, True)
+                    except Exception:
+                        pass
+            self._rdata_is_delayed = True
+            self._dynamic_rdata_sessions.clear()
+
     def append(self, token):
         import torch
         self._require_open()
+        self._ensure_rdata_mode(False)
         if isinstance(token, bool) or not isinstance(token, int) or not 0 <= token < self.vocab_size:
             raise ValueError("Token ID is outside the artifact vocabulary")
         if self.length >= self.capacity:
@@ -1093,6 +1143,7 @@ class HexagonPipelineBackend:
     def _prefill_chunk(self, tokens, head=True, size=None, *, ple_rows=None):
         """``size``: the chunk program's rows, when larger than ``tokens`` (the rest padded)."""
         import torch
+        self._ensure_rdata_mode(True)
         size = len(tokens) if size is None else size
         valid = len(tokens)
         # Padding repeats the last token (any vocabulary ID: the padded rows change no state).

@@ -16,6 +16,7 @@
 #include <hexagon_types.h>
 #include <hvx_hexagon_protos.h>
 #include <ftt/arch/hexagon/gdn_hvx.h>
+#include <ftt/arch/hexagon/math_hvx.h>
 #include <stdint.h>
 #include <string.h>
 #include <type_traits>
@@ -104,8 +105,8 @@ inline bool attention_partial_head(QueryAt query_at, const KV *cache_any, const 
         float even[vectors][32] __attribute__((aligned(128))), odd[vectors][32] __attribute__((aligned(128)));
         for (int j = 0; j < vectors; ++j)
             for (int c = 0; c < 32; ++c) {
-                even[j][c] = *query_at(64 * j + 2 * c);
-                odd[j][c] = *query_at(64 * j + 2 * c + 1);
+                even[j][c] = *query_at(64 * j + 2 * c) * scale;
+                odd[j][c] = *query_at(64 * j + 2 * c + 1) * scale;
             }
         constexpr int stack_scores = MaxContext <= attention_stack_scores ? MaxContext : 1;
         float stack_buffer[stack_scores] __attribute__((aligned(128)));
@@ -126,11 +127,36 @@ inline bool attention_partial_head(QueryAt query_at, const KV *cache_any, const 
                 dot = Q6_Vsf_vadd_VsfVsf(dot, Q6_Vsf_vmpy_VsfVsf(Q6_V_lo_W(k), *reinterpret_cast<const HVX_Vector *>(even[j])));
                 dot = Q6_Vsf_vadd_VsfVsf(dot, Q6_Vsf_vmpy_VsfVsf(Q6_V_hi_W(k), *reinterpret_cast<const HVX_Vector *>(odd[j])));
             }
-            const float score = hvx_sum_sf(dot) * scale;
+            const float score = hvx_sum_sf(dot);
             scores[token - begin] = score;
             maximum = score > maximum ? score : maximum;
         }
-        float sum = 0.0f;
+        const int64_t count = end - begin;
+        const HVX_Vector vmax = hvx_f32(maximum);
+        HVX_Vector vsum = Q6_V_vzero();
+        int64_t sidx = 0;
+        for (; sidx + 32 <= count; sidx += 32) {
+            HVX_Vector s;
+            memcpy(&s, scores + sidx, sizeof(s));
+            const HVX_Vector p = hvx_exp(Q6_Vsf_vsub_VsfVsf(s, vmax));
+            memcpy(scores + sidx, &p, sizeof(p));
+            vsum = Q6_Vsf_vadd_VsfVsf(vsum, p);
+        }
+        float sum = hvx_sum_sf(vsum);
+        if (sidx < count) {
+            const int64_t rem = count - sidx;
+            float tail[32] __attribute__((aligned(128)));
+            for (int64_t r = 0; r < rem; ++r) tail[r] = scores[sidx + r] - maximum;
+            for (int64_t r = rem; r < 32; ++r) tail[r] = -87.0f;
+            HVX_Vector tv;
+            memcpy(&tv, tail, sizeof(tv));
+            tv = hvx_exp(tv);
+            memcpy(tail, &tv, sizeof(tv));
+            for (int64_t r = 0; r < rem; ++r) {
+                scores[sidx + r] = tail[r];
+                sum += tail[r];
+            }
+        }
         HVX_Vector value_even[vectors], value_odd[vectors];
         for (int j = 0; j < vectors; ++j) value_even[j] = value_odd[j] = Q6_V_vzero();
         geometry::prefetch(cache, block_table, layer, kv_head, begin, end - begin < 2 * ahead ? end - begin : 2 * ahead,
@@ -139,9 +165,7 @@ inline bool attention_partial_head(QueryAt query_at, const KV *cache_any, const 
             if ((token - begin) % ahead == 0 && token + 2 * ahead <= end + ahead)
                 geometry::prefetch(cache, block_table, layer, kv_head, token + ahead,
                                    end - token - ahead < ahead ? end - token - ahead : ahead, geometry::value_offset);
-            const float probability = ::ftt::exp(scores[token - begin] - maximum);
-            sum += probability;
-            const HVX_Vector p = hvx_splat_sf(probability);
+            const HVX_Vector p = hvx_splat_sf(scores[token - begin]);
             const auto *value = reinterpret_cast<const HVX_UVector *>(
                 geometry::key(cache, block_table, layer, kv_head, token) + geometry::value_offset);
             for (int j = 0; j < vectors; ++j) {
