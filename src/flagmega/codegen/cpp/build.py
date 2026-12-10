@@ -521,7 +521,8 @@ def _link_hexagon_programs(toolchain, sources, output, work, extra_flags, extra_
     dispatch_object = work / "dispatch.o"
     commands.append((str(toolchain.compiler), *toolchain.target_flags, *extra_flags, "-std=c++20", "-O2",
                      *toolchain.host_flags, "-c", str(dispatch), "-o", str(dispatch_object)))
-    with ThreadPoolExecutor(max_workers=min(len(commands), os.cpu_count() or 4)) as pool:
+    max_jobs = int(os.environ.get("FLAGMEGA_HEXAGON_BUILD_JOBS", str(min(os.cpu_count() or 4, 10))))
+    with ThreadPoolExecutor(max_workers=max(1, min(len(commands), max_jobs))) as pool:
         for future in [pool.submit(_run_build, cmd, toolchain) for cmd in commands]:
             future.result()
     _run_build((str(toolchain.compiler), *toolchain.target_flags, *toolchain.host_flags, "-shared",

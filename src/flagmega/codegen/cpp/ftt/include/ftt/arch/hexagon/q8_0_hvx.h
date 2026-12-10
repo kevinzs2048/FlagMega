@@ -318,6 +318,33 @@ inline udma_descriptor *udma_push(udma_ring &ring, const void *source, void *tar
     return descriptor;
 }
 
+// L2-coherent UDMA transfer (src_bypass=0, dst_bypass=0): safe for activations recently written by HVX/HMX.
+inline udma_descriptor *udma_push_l2(udma_ring &ring, const void *source, void *target, unsigned bytes) {
+    unsigned nrows = 1, row_size = bytes;
+    while (row_size > 0xffffu) {
+        if (row_size & 1u) __builtin_trap();
+        row_size >>= 1;
+        nrows <<= 1;
+    }
+    if (nrows > 0xffffu) __builtin_trap();
+    if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
+    udma_descriptor *descriptor = &ring.descriptors[ring.next++ % udma_ring_size];
+    memset(descriptor, 0, sizeof(*descriptor));
+    descriptor->desc_size = 1;
+    descriptor->src_bypass = 0;
+    descriptor->dst_bypass = 0;
+    descriptor->src = source;
+    descriptor->dst = target;
+    descriptor->row_size = row_size;
+    descriptor->nrows = nrows;
+    descriptor->src_stride = row_size;
+    descriptor->dst_stride = row_size;
+    __asm__ __volatile__(" release(%0):at" : : "r"(descriptor) : "memory");
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(descriptor) : "memory");
+    ring.tail = descriptor;
+    return descriptor;
+}
+
 inline void udma_wait(const udma_descriptor *descriptor) {
     while (!static_cast<const volatile udma_descriptor *>(descriptor)->done) {
         unsigned status;
@@ -746,11 +773,19 @@ inline bool q8_0_rows_small(const T *source, RowAt row_at, Active active, int64_
             const int64_t b_per_chunk = (n_blocks + n_chunks - 1) / n_chunks;
             const int64_t b_step = (b_per_chunk + 3) & ~int64_t(3);
             parallel_for(n_chunks, [&](int64_t c0, int64_t c1) {
-                alignas(128) unsigned char qbuf[128];
+                const HVX_VectorPred p32 = Q6_Q_vsetq_R(32);
+                const HVX_VectorPred p64 = Q6_Q_vsetq_R(64);
+                const HVX_VectorPred p96 = Q6_Q_vsetq_R(96);
                 for (int64_t c = c0; c < c1; ++c) {
                     const int64_t b_start = c * b_step;
                     const int64_t b_end = (b_start + b_step < n_blocks) ? (b_start + b_step) : n_blocks;
                     if (b_start >= b_end) continue;
+                    const uint64_t x_bytes = uint64_t((b_end - b_start) * 128);
+                    Q6_l2fetch_AP(const_cast<float *>(source + b_start * 32), (x_bytes << 32) | (x_bytes << 16) | 1u);
+                    const uint64_t w_bytes = uint64_t((b_end - b_start) * 34);
+                    for (int64_t r = 0; r < small_rows; ++r)
+                        Q6_l2fetch_AP(const_cast<unsigned char *>(base + r * row_bytes + b_start * 34),
+                                      (w_bytes << 32) | (w_bytes << 16) | 1u);
                     HVX_Vector acc[4] = {Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero()};
                     for (int64_t b = b_start; b < b_end; b += 4) {
                         const HVX_Vector x0 = *reinterpret_cast<const HVX_UVector *>(source + (b + 0) * 32);
@@ -758,17 +793,20 @@ inline bool q8_0_rows_small(const T *source, RowAt row_at, Active active, int64_
                         const HVX_Vector x2 = *reinterpret_cast<const HVX_UVector *>(source + (b + 2) * 32);
                         const HVX_Vector x3 = *reinterpret_cast<const HVX_UVector *>(source + (b + 3) * 32);
                         for (int64_t r = 0; r < small_rows; ++r) {
-                            const unsigned char *const row = base + r * row_bytes;
+                            const unsigned char *const p0 = base + r * row_bytes + b * 34;
+                            // Pure-HVX 4-block Q8_0 extract from p0[0..135] (zero scalar-to-HVX stack stalls!):
+                            // v0=p0[0..127], v1=p0[8..135]; q0=v0[2..33], q1=v0[36..67], q2=v0[70..101], q3=v1[96..127].
+                            const HVX_Vector v0 = *reinterpret_cast<const HVX_UVector *>(p0);
+                            const HVX_Vector v1 = *reinterpret_cast<const HVX_UVector *>(p0 + 8);
+                            const HVX_Vector q01 = Q6_V_vmux_QVV(p32, Q6_V_vror_VR(v0, 2), Q6_V_vror_VR(v0, 4));
+                            const HVX_Vector q23 = Q6_V_vmux_QVV(p96, Q6_V_vror_VR(v0, 6), v1);
+                            const HVX_Vector qall = Q6_V_vmux_QVV(p64, q01, q23);
                             _Float16 h0, h1, h2, h3;
-                            const unsigned char *p0 = row + (b + 0) * 34;
-                            const unsigned char *p1 = row + (b + 1) * 34;
-                            const unsigned char *p2 = row + (b + 2) * 34;
-                            const unsigned char *p3 = row + (b + 3) * 34;
-                            memcpy(&h0, p0, 2); memcpy(qbuf +  0, p0 + 2, 32);
-                            memcpy(&h1, p1, 2); memcpy(qbuf + 32, p1 + 2, 32);
-                            memcpy(&h2, p2, 2); memcpy(qbuf + 64, p2 + 2, 32);
-                            memcpy(&h3, p3, 2); memcpy(qbuf + 96, p3 + 2, 32);
-                            const HVX_VectorPair w16 = Q6_Wh_vunpack_Vb(*reinterpret_cast<const HVX_Vector *>(qbuf));
+                            memcpy(&h0, p0 +   0, 2);
+                            memcpy(&h1, p0 +  34, 2);
+                            memcpy(&h2, p0 +  68, 2);
+                            memcpy(&h3, p0 + 102, 2);
+                            const HVX_VectorPair w16 = Q6_Wh_vunpack_Vb(qall);
                             const HVX_VectorPair w32_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(w16));
                             const HVX_VectorPair w32_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(w16));
                             const HVX_Vector w0 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_01)), hvx_f32(static_cast<float>(h0)));

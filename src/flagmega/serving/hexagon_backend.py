@@ -286,6 +286,11 @@ class HexagonPart:
                 # last_row and ple_rows stay host-visible: per-call host inputs.
                 if name != self.first_name and name not in self.results and name not in ("last_row", "ple_rows") and not shared:
                     self.session.set_host_access(buffer, False)
+                elif not shared and os.name == "nt" and os.environ.get("FLAGMEGA_HEXAGON_DIR_SYNC", "1") == "1":
+                    if name in (self.first_name, "last_row", "ple_rows") and name not in self.results:
+                        self.session.set_host_access(buffer, 2)  # host->DSP input-only
+                    elif name in self.results and name != self.first_name:
+                        self.session.set_host_access(buffer, 3)  # DSP->host output-only
         except BaseException:
             if self._owns_session:
                 self.session.close()

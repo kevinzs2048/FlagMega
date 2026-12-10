@@ -150,10 +150,12 @@ class HexagonSession:
         if self._buffers.pop(buffer.address, None) is not None:
             self._host.fmh_free(self.index, ctypes.c_void_p(buffer.address))
 
-    def set_host_access(self, buffer: HexagonBuffer, host: bool) -> None:
+    def set_host_access(self, buffer: HexagonBuffer, host: bool | int) -> None:
         """Host buffers are CPU-coherent between launches; device-only ones are
-        not synced by launches (the CPU must not touch them until reopened)."""
-        status = self._host.fmh_set_host_access(self.index, ctypes.c_void_p(buffer.address), int(bool(host)))
+        not synced by launches (the CPU must not touch them until reopened).
+        Integer modes (Windows MCDM): 0=none, 1=inout, 2=in-only, 3=out-only."""
+        mode = int(host) if isinstance(host, int) and not isinstance(host, bool) else int(bool(host))
+        status = self._host.fmh_set_host_access(self.index, ctypes.c_void_p(buffer.address), mode)
         if status:
             raise RuntimeContractError(f"Hexagon buffer access change failed with {status}.")
 

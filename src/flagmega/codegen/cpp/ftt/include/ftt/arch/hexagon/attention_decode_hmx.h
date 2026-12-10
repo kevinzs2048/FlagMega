@@ -355,6 +355,7 @@ template <int HeadDim, unsigned CH, class KeyRow> inline void phase_b(void *opaq
                     sum = Q6_Vsf_vadd_VsfVsf(sum, p);
                 }
                 for (int b = 64; b >= 4; b >>= 1) sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_V_vror_VR(sum, b));
+                if constexpr (CH >= 1024) sum = Q6_Vsf_vmpy_VsfVsf(sum, hvx_f32(0.0625f));
                 lv[slot] = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(lv[slot], corr), sum);
                 mv[slot] = m_new;
                 cv[slot] = corr;
@@ -380,12 +381,20 @@ template <int HeadDim, unsigned CH, class KeyRow> inline void phase_b(void *opaq
                     sum = Q6_Vsf_vadd_VsfVsf(sum, p);
                 }
                 for (int b = 64; b >= 4; b >>= 1) sum = Q6_Vsf_vadd_VsfVsf(sum, Q6_V_vror_VR(sum, b));
+                if constexpr (CH >= 1024) sum = Q6_Vsf_vmpy_VsfVsf(sum, hvx_f32(0.0625f));
                 lv[slot] = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(lv[slot], corr), sum);
                 mv[slot] = m_new;
                 cv[slot] = corr;
             }
         }
-        for (unsigned g = 0; g < NG; ++g) ptile[g * 16 + pr] = Q6_Vhf_vcvt_VsfVsf(prob[0][g], prob[1][g]);
+        if constexpr (CH >= 1024) {
+            const HVX_Vector vps = hvx_f32(0.0625f);
+            for (unsigned g = 0; g < NG; ++g)
+                ptile[g * 16 + pr] = Q6_Vhf_vcvt_VsfVsf(Q6_Vsf_vmpy_VsfVsf(prob[0][g], vps),
+                                                        Q6_Vsf_vmpy_VsfVsf(prob[1][g], vps));
+        } else {
+            for (unsigned g = 0; g < NG; ++g) ptile[g * 16 + pr] = Q6_Vhf_vcvt_VsfVsf(prob[0][g], prob[1][g]);
+        }
     }
 }
 
@@ -654,11 +663,12 @@ inline bool attention_decode_hmx_impl(QueryRow query_row, MaxAt max_at, SumAt su
 #if defined(FTT_ATTN_DEC_PROFILE)
     uint64_t _tf0 = HAP_perf_get_time_us();
 #endif
+    constexpr float p_shift_ln2 = (CH >= 1024) ? (4.0f * 0.6931471805599453f) : 0.0f;
     for (unsigned kv = 0; kv < kv_heads; ++kv)
         for (unsigned h = 0; h < group; ++h) {
             const unsigned slot = kv * group + h;
             const HVX_Vector *mv = reinterpret_cast<const HVX_Vector *>(work + L.mstate);
-            *max_at(slot) = attention_prefill::lane0(mv[slot]);
+            *max_at(slot) = attention_prefill::lane0(mv[slot]) + p_shift_ln2;
             *sum_at(slot) = attention_prefill::lane0(mv[kv_heads * group + slot]);
             const float *o = reinterpret_cast<const float *>(work + L.ostate) + slot * HeadDim;
             float *acc = acc_at(slot);
@@ -686,6 +696,8 @@ inline bool attention_decode_hmx(QueryRow query_row, MaxAt max_at, SumAt sum_at,
     if (group > ad::MAX_GROUP) return false;
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     const uint32_t config = (hexkl_micro_hmx_config_size() + 2047u) & ~2047u;
+    if (length >= 8192 && ad::TILE + config + ad::layout<2048>(HeadDim, unsigned(kv_heads), group).end <= hmx_vtcm_bytes)
+        return attention_decode_hmx_impl<HeadDim, 2048>(query_row, max_at, sum_at, acc_at, key_row, value_offset, length, q_heads, kv_heads, scale);
     if (length >= 4096 && ad::TILE + config + ad::layout<1024>(HeadDim, unsigned(kv_heads), group).end <= hmx_vtcm_bytes)
         return attention_decode_hmx_impl<HeadDim, 1024>(query_row, max_at, sum_at, acc_at, key_row, value_offset, length, q_heads, kv_heads, scale);
     if (length >= 2048 && ad::TILE + config + ad::layout<512>(HeadDim, unsigned(kv_heads), group).end <= hmx_vtcm_bytes)

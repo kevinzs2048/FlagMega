@@ -254,6 +254,25 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
     if (gdn_conv_dma_cb<256, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
             x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride))
         return true;
+    // For tokens > 256 (e.g. PF512 / PF1024), chunking into <=256-token slices lets CB=256 (1024 B
+    // 2D UDMA rows instead of 512 B) fit in 8 MiB VTCM while carrying conv state bit-exactly across slices!
+    if (tokens > 256 && !gdn_spec_verify_active() && (channels % 256) == 0 && (x_stride * 4 <= 0xffff)
+        && (r_stride * 4 <= 0xffff)) {
+        constexpr int64_t t_chunk = 256;
+        if (uint64_t(3) * uint64_t(t_chunk) * 256ull * 4ull * uint64_t(pool_parts) <= hmx_vtcm_bytes) {
+            bool ok = true;
+            for (int64_t t0 = 0; t0 < tokens; t0 += t_chunk) {
+                const int64_t cnt = (tokens - t0 < t_chunk) ? (tokens - t0) : t_chunk;
+                if (!gdn_conv_dma_cb<256, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
+                        x + t0 * x_stride, state, weight, result + t0 * r_stride, channels,
+                        channel_stride, tap_stride, cnt, x_stride, r_stride)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok) return true;
+        }
+    }
     return gdn_conv_dma_cb<128, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
         x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride);
 #endif

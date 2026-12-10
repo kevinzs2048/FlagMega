@@ -1004,9 +1004,70 @@ inline void hmx2_drain(hmx2_call &h, unsigned part) {
 }
 
 // Activation tiles [begin, end) of row_tiles x k_tiles (part `part` of pool_parts contiguous ranges).
-// Packs 4 K-tiles per row-pair pass when contiguous (512B sequential bursts per row -> 4x fewer DRAM page opens!).
+// When M >= 128 and exclusive per-part VTCM scratch fits a 2-deep row-pair UDMA buffer, streams FP32
+// activation rows via L2-coherent UDMA (140+ GB/s) instead of strided L2fetch (~30 GB/s), bit-exact!
 inline void hmx2_pack(hmx2_call &h, unsigned part) {
     const hmx_call &c = *h.c;
+    const uint64_t row_bytes = uint64_t(c.k) * sizeof(float);
+    if (c.rows >= 128 && (c.rows & 31) == 0 && c.k >= 1024 && (row_bytes & 127u) == 0) {
+        const uint64_t chunk_bytes_w = uint64_t(h.chunk) * hmx_tile_bytes;
+        unsigned char *const stage = (part == 0)
+            ? (c.vtcm + h.ring_offset)
+            : (c.vtcm + h.slot_offset[part - 1]);
+        const uint64_t stage_bytes = (part == 0)
+            ? (uint64_t(h.ring_tiles) * hmx_tile_bytes)
+            : (uint64_t(h.buffers) * chunk_bytes_w);
+        // Find largest k_chunk (in floats, multiple of 32) such that 2 buffers * 2 rows * k_chunk*4 <= stage_bytes
+        // and k_chunk*4 <= 0xffff and c.k % k_chunk == 0.
+        int64_t k_chunk = c.k;
+        while ((uint64_t(k_chunk) * 4ull > 0xffffu || uint64_t(k_chunk) * 16ull > stage_bytes) && (k_chunk % 64) == 0)
+            k_chunk >>= 1;
+        if (k_chunk >= 256 && (c.k % k_chunk) == 0 && uint64_t(k_chunk) * 4ull <= 0xffffu
+            && uint64_t(k_chunk) * 16ull <= stage_bytes) {
+            const int64_t n_pairs = c.rows / 2;
+            const int64_t p0 = n_pairs * part / pool_parts, p1 = n_pairs * (part + 1) / pool_parts;
+            const int64_t k_splits = c.k / k_chunk;
+            const int64_t total_items = (p1 - p0) * k_splits;
+            if (total_items > 0) {
+                const uint64_t kb = uint64_t(k_chunk) * sizeof(float);
+                const int kt_chunk = int(k_chunk / 32);
+                unsigned char *const buf_a[2] = {stage, stage + 2ull * kb};
+                unsigned char *const buf_b[2] = {stage + kb, stage + 3ull * kb};
+                udma_ring &ring = g_udma_rings[part];
+                udma_descriptor *da[2] = {nullptr, nullptr};
+                udma_descriptor *db[2] = {nullptr, nullptr};
+                auto push_item = [&](int64_t item, unsigned b) {
+                    const int64_t pr = p0 + item / k_splits;
+                    const int64_t ks = item % k_splits;
+                    const int64_t k_off = ks * k_chunk;
+                    da[b] = udma_push_l2(ring, c.row_source[2 * pr] + k_off, buf_a[b], unsigned(kb));
+                    db[b] = udma_push_l2(ring, c.row_source[2 * pr + 1] + k_off, buf_b[b], unsigned(kb));
+                };
+                push_item(0, 0);
+                unsigned b = 0;
+                for (int64_t item = 0; item < total_items; ++item, b ^= 1u) {
+                    if (item + 1 < total_items) push_item(item + 1, b ^ 1u);
+                    udma_wait(da[b]);
+                    udma_wait(db[b]);
+                    const int64_t pr = p0 + item / k_splits;
+                    const int64_t ks = item % k_splits;
+                    const int64_t rt = pr >> 4;
+                    const int pp = int(pr & 15);
+                    const int64_t kt0 = ks * kt_chunk;
+                    const HVX_Vector *const __restrict va = reinterpret_cast<const HVX_Vector *>(buf_a[b]);
+                    const HVX_Vector *const __restrict vb = reinterpret_cast<const HVX_Vector *>(buf_b[b]);
+                    unsigned char *tile_base = c.vtcm + c.activation_offset
+                        + (rt * c.k_tiles + kt0) * hmx_tile_bytes + size_t(pp) * 128u;
+                    for (int kt = 0; kt < kt_chunk; ++kt) {
+                        *reinterpret_cast<HVX_Vector *>(tile_base + size_t(kt) * hmx_tile_bytes) =
+                            Q6_Vhf_vcvt_VsfVsf(va[kt], vb[kt]);
+                    }
+                }
+            }
+            __atomic_fetch_add(&h.packed, 1u, __ATOMIC_ACQ_REL);
+            return;
+        }
+    }
     const int64_t n = c.row_tiles * c.k_tiles, begin = n * part / pool_parts, end = n * (part + 1) / pool_parts;
     int64_t t = begin;
     while (t < end) {
@@ -1457,17 +1518,28 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
         if (small_rows < 0) return false;
         const unsigned char *base = row_at(0);
         if (!pin_q8_0_gguf(base, small_rows, K)) return false;
-        static unsigned char *w_raw = nullptr;
-        static int64_t w_cap = 0;
-        const int64_t need = small_rows * K;
-        if (need > w_cap) {
-            unsigned char *p = static_cast<unsigned char *>(malloc(static_cast<size_t>(need) * sizeof(float) + 128));
-            if (!p) return false;
-            free(w_raw);
-            w_raw = p;
-            w_cap = need;
+        const uint64_t w_bytes = uint64_t(small_rows) * uint64_t(K) * sizeof(float);
+        const uint64_t x_row_bytes = uint64_t(K) * sizeof(float);
+        constexpr unsigned n_udma_buf = 3;
+        unsigned char *const vtcm = (small_rows == 4 && M >= 32 && x_row_bytes <= 0xffffu
+            && w_bytes + uint64_t(pool_parts) * n_udma_buf * x_row_bytes <= q8_0_vtcm_bytes)
+            ? q8_0_vtcm() : nullptr;
+        float *w_f32 = nullptr;
+        if (vtcm) {
+            w_f32 = reinterpret_cast<float *>(vtcm);
+        } else {
+            static unsigned char *w_raw = nullptr;
+            static int64_t w_cap = 0;
+            const int64_t need = small_rows * K;
+            if (need > w_cap) {
+                unsigned char *p = static_cast<unsigned char *>(malloc(static_cast<size_t>(need) * sizeof(float) + 128));
+                if (!p) return false;
+                free(w_raw);
+                w_raw = p;
+                w_cap = need;
+            }
+            w_f32 = reinterpret_cast<float *>((reinterpret_cast<uintptr_t>(w_raw) + 127u) & ~uintptr_t(127u));
         }
-        float *const w_f32 = reinterpret_cast<float *>((reinterpret_cast<uintptr_t>(w_raw) + 127u) & ~uintptr_t(127u));
         const int64_t row_bytes = q8_0_row_bytes(K);
         const int64_t n_blocks = K / 32;
         parallel_for(small_rows, [&](int64_t r0, int64_t r1) {
@@ -1497,6 +1569,46 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
             }
         });
         g_act_handoff.consume = false;
+        if (vtcm && small_rows == 4) {
+            // VTCM-resident w0..w3 + 3-deep L2-coherent UDMA streaming of activation rows at full UDMA bandwidth!
+            auto udma_fn = [&](unsigned part, unsigned parts) {
+                const int64_t m0 = M * part / parts, m1 = M * (part + 1) / parts;
+                if (m0 >= m1) return;
+                unsigned char *const slots = vtcm + w_bytes + uint64_t(part) * n_udma_buf * x_row_bytes;
+                udma_ring &ring = g_udma_rings[part];
+                udma_descriptor *pend[n_udma_buf] = {};
+                const int64_t n_rows = m1 - m0;
+                for (int64_t i = 0; i < n_udma_buf && i < n_rows; ++i)
+                    pend[i] = udma_push_l2(ring, source_at(m0 + i), slots + i * x_row_bytes, unsigned(x_row_bytes));
+                const HVX_Vector *const __restrict w0v = reinterpret_cast<const HVX_Vector *>(w_f32 + 0 * K);
+                const HVX_Vector *const __restrict w1v = reinterpret_cast<const HVX_Vector *>(w_f32 + 1 * K);
+                const HVX_Vector *const __restrict w2v = reinterpret_cast<const HVX_Vector *>(w_f32 + 2 * K);
+                const HVX_Vector *const __restrict w3v = reinterpret_cast<const HVX_Vector *>(w_f32 + 3 * K);
+                const int nv = int(K / 32);
+                for (int64_t i = 0; i < n_rows; ++i) {
+                    const unsigned b = unsigned(i % n_udma_buf);
+                    udma_wait(pend[b]);
+                    const HVX_Vector *const __restrict xv = reinterpret_cast<const HVX_Vector *>(slots + b * x_row_bytes);
+                    HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero(), a2 = Q6_V_vzero(), a3 = Q6_V_vzero();
+                    for (int v = 0; v < nv; ++v) {
+                        const HVX_Vector vx = xv[v];
+                        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(vx, w0v[v]));
+                        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(vx, w1v[v]));
+                        a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfVsf(vx, w2v[v]));
+                        a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(vx, w3v[v]));
+                    }
+                    if (i + n_udma_buf < n_rows)
+                        pend[b] = udma_push_l2(ring, source_at(m0 + i + n_udma_buf), slots + b * x_row_bytes, unsigned(x_row_bytes));
+                    float *const dst = out + (m0 + i) * stride;
+                    dst[0] = q8_0_hvx_reduce_qf32(a0);
+                    dst[1] = q8_0_hvx_reduce_qf32(a1);
+                    dst[2] = q8_0_hvx_reduce_qf32(a2);
+                    dst[3] = q8_0_hvx_reduce_qf32(a3);
+                }
+            };
+            parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(udma_fn) *>(o))(p, ps); }, &udma_fn);
+            return true;
+        }
         parallel_for(M, [&](int64_t m0, int64_t m1) {
             if (small_rows == 4) {
                 // Tile K in 1024-float chunks (4 * 4 KB = 16 KB of w0..w3 stays 100% L1D-hot across all rows m0..m1!)

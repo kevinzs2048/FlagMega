@@ -81,6 +81,88 @@ inline bool hc_try_tile_mul(const float *lhs, const float *rhs, float *res, int6
         g_hc_norm_apply.normed = nullptr;
         const int64_t nv = cols / 32;
         const float inv_n = 1.0f / static_cast<float>(cols);
+        const uint64_t row_bytes = uint64_t(cols) * sizeof(float);
+        const int64_t tiles_per_W = W / cols;
+        const bool batch_w = (tiles_per_W > 1) && ((rows % tiles_per_W) == 0)
+            && (uint64_t(W) * sizeof(float) <= 0xffffu);
+        const int64_t grp_rows = batch_w ? tiles_per_W : 1;
+        const int64_t n_grps = rows / grp_rows;
+        const uint64_t grp_bytes = uint64_t(grp_rows) * row_bytes;
+        const uint64_t const_bytes = (2ull * row_bytes + uint64_t(W) * sizeof(float) + 127ull) & ~127ull;
+        constexpr unsigned nbuf = 3;
+        const bool can_udma = (rows >= 64) && (grp_bytes <= 0xffffu)
+            && (res == src || !hc_overlap(res, size_t(total) * 4u, src, size_t(total) * 4u))
+            && (const_bytes + uint64_t(pool_parts) * nbuf * grp_bytes <= q8_0_vtcm_bytes);
+        unsigned char *const vtcm = can_udma ? q8_0_vtcm() : nullptr;
+        if (vtcm) {
+            // Stage sc, bi, tile once into VTCM (48 KB), then 3-buffer in-place L2-coherent UDMA ring
+            // batched across full W (e.g. 4 rows = 32 KB per descriptor on HC=4 for 4x larger DDR bursts)!
+            float *const sc_v = reinterpret_cast<float *>(vtcm);
+            float *const bi_v = reinterpret_cast<float *>(vtcm + row_bytes);
+            float *const tile_v = reinterpret_cast<float *>(vtcm + 2ull * row_bytes);
+            memcpy(sc_v, sc, size_t(row_bytes));
+            memcpy(bi_v, bi, size_t(row_bytes));
+            memcpy(tile_v, tile, size_t(W) * sizeof(float));
+            unsigned char *const ring_base = vtcm + const_bytes;
+            auto udma_fn = [&](unsigned part, unsigned parts) {
+                const int64_t g0 = n_grps * part / parts, g1 = n_grps * (part + 1) / parts;
+                if (g0 >= g1) return;
+                unsigned char *const area = ring_base + uint64_t(part) * nbuf * grp_bytes;
+                float *const buf[nbuf] = {
+                    reinterpret_cast<float *>(area + 0 * grp_bytes),
+                    reinterpret_cast<float *>(area + 1 * grp_bytes),
+                    reinterpret_cast<float *>(area + 2 * grp_bytes),
+                };
+                udma_ring &ring = g_udma_rings[part];
+                udma_descriptor *in_dma[nbuf] = {nullptr, nullptr, nullptr};
+                udma_descriptor *out_dma[nbuf] = {nullptr, nullptr, nullptr};
+                in_dma[0] = udma_push_l2(ring, src + g0 * grp_rows * cols, buf[0], unsigned(grp_bytes));
+                const HVX_Vector *const __restrict wvv = reinterpret_cast<const HVX_Vector *>(sc_v);
+                const HVX_Vector *const __restrict bvv = reinterpret_cast<const HVX_Vector *>(bi_v);
+                unsigned b = 0;
+                for (int64_t g = g0; g < g1; ++g, b = (b + 1 == nbuf ? 0u : b + 1u)) {
+                    const unsigned b_next = (b + 1 == nbuf ? 0u : b + 1u);
+                    if (g + 1 < g1) {
+                        if (out_dma[b_next]) { udma_wait(out_dma[b_next]); out_dma[b_next] = nullptr; }
+                        in_dma[b_next] = udma_push_l2(ring, src + (g + 1) * grp_rows * cols, buf[b_next], unsigned(grp_bytes));
+                    }
+                    udma_wait(in_dma[b]);
+                    in_dma[b] = nullptr;
+                    for (int64_t gr = 0; gr < grp_rows; ++gr) {
+                        const int64_t r = g * grp_rows + gr;
+                        HVX_Vector *const __restrict xv = reinterpret_cast<HVX_Vector *>(buf[b] + gr * cols);
+                        float sq;
+                        if (need_stats) {
+                            HVX_Vector sq0 = Q6_V_vzero(), sq1 = Q6_V_vzero();
+                            int64_t v = 0;
+                            for (; v + 2 <= nv; v += 2) {
+                                const HVX_Vector a0 = xv[v + 0], a1 = xv[v + 1];
+                                sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(a0, a0));
+                                sq1 = Q6_Vqf32_vadd_Vqf32Vqf32(sq1, Q6_Vqf32_vmpy_VsfVsf(a1, a1));
+                            }
+                            if (v < nv) sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(xv[v], xv[v]));
+                            sq = hmx_hsum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1)));
+                        } else {
+                            sq = stats[r];
+                        }
+                        float var = sq * inv_n;
+                        if (var < 0.0f) var = 0.0f;
+                        const HVX_Vector vinv = hvx_f32(1.0f / sqrtf(var + eps));
+                        const HVX_Vector *const __restrict tvv = reinterpret_cast<const HVX_Vector *>(tile_v + (r % tiles_per_W) * cols);
+                        for (int64_t v = 0; v < nv; ++v) {
+                            const HVX_Vector yn = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
+                                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(xv[v], vinv)), wvv[v]), bvv[v]));
+                            xv[v] = Q6_Vsf_vmpy_VsfVsf(yn, tvv[v]);
+                        }
+                    }
+                    out_dma[b] = udma_push_l2(ring, buf[b], res + g * grp_rows * cols, unsigned(grp_bytes));
+                }
+                for (unsigned i = 0; i < nbuf; ++i)
+                    if (out_dma[i]) udma_wait(out_dma[i]);
+            };
+            parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(udma_fn) *>(o))(p, ps); }, &udma_fn);
+            return true;
+        }
         parallel_for(rows, [&](int64_t r0, int64_t r1) {
             const uint64_t row_bytes = uint64_t(cols) * 4ull;
             auto fetch = [&](int64_t r) {
@@ -193,6 +275,130 @@ inline bool hc_try_mix_scale(const float *lhs, float *res, float scale, int64_t 
     const bool need_tmp = hc_overlap(res, out_bytes, up, full_bytes) || hc_overlap(res, out_bytes, norm, full_bytes);
     float *const dst = need_tmp ? scratch : res;
     const int64_t nv = D / 32;
+    {
+        const uint64_t kd_bytes = uint64_t(K * D) * sizeof(float);
+        const uint64_t d_bytes = uint64_t(D) * sizeof(float);
+        constexpr unsigned nbuf = 2;
+        const uint64_t slot_bytes = 2ull * kd_bytes + d_bytes;
+        const uint64_t ring_bytes = (uint64_t(pool_parts) * nbuf * slot_bytes + 127ull) & ~127ull;
+        if (T >= 32 && kd_bytes <= 0xffffu && d_bytes <= 0xffffu && ring_bytes <= q8_0_vtcm_bytes) {
+            unsigned char *vtcm = nullptr;
+            bool out_in_vtcm = false;
+#if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            if (need_tmp) {
+                unsigned char *hvtcm = hmx_vtcm_if_held();
+                if (hvtcm && ring_bytes + out_bytes <= hmx_vtcm_bytes) {
+                    vtcm = hvtcm;
+                    out_in_vtcm = true;
+                }
+            }
+#endif
+            if (!vtcm) vtcm = q8_0_vtcm();
+            if (vtcm) {
+                float *const out_vtcm = out_in_vtcm ? reinterpret_cast<float *>(vtcm + ring_bytes) : nullptr;
+                auto udma_fn = [&](unsigned part, unsigned parts) {
+                    const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
+                    if (t0 >= t1) return;
+                    unsigned char *const area = vtcm + uint64_t(part) * nbuf * slot_bytes;
+                    float *const ubuf[nbuf] = {
+                        reinterpret_cast<float *>(area + 0 * slot_bytes),
+                        reinterpret_cast<float *>(area + 1 * slot_bytes),
+                    };
+                    float *const nbuf_p[nbuf] = {
+                        reinterpret_cast<float *>(area + 0 * slot_bytes + kd_bytes),
+                        reinterpret_cast<float *>(area + 1 * slot_bytes + kd_bytes),
+                    };
+                    float *const obuf[nbuf] = {
+                        reinterpret_cast<float *>(area + 0 * slot_bytes + 2ull * kd_bytes),
+                        reinterpret_cast<float *>(area + 1 * slot_bytes + 2ull * kd_bytes),
+                    };
+                    udma_ring &ring = g_udma_rings[part];
+                    udma_descriptor *in_u[nbuf] = {nullptr, nullptr};
+                    udma_descriptor *in_n[nbuf] = {nullptr, nullptr};
+                    udma_descriptor *out_d[nbuf] = {nullptr, nullptr};
+                    in_u[0] = udma_push_l2(ring, up + t0 * K * D, ubuf[0], unsigned(kd_bytes));
+                    in_n[0] = udma_push_l2(ring, norm + t0 * K * D, nbuf_p[0], unsigned(kd_bytes));
+                    const HVX_Vector vsc = hvx_f32(scale);
+                    unsigned b = 0;
+                    for (int64_t t = t0; t < t1; ++t, b ^= 1u) {
+                        const unsigned bn = b ^ 1u;
+                        if (t + 1 < t1) {
+                            in_u[bn] = udma_push_l2(ring, up + (t + 1) * K * D, ubuf[bn], unsigned(kd_bytes));
+                            in_n[bn] = udma_push_l2(ring, norm + (t + 1) * K * D, nbuf_p[bn], unsigned(kd_bytes));
+                        }
+                        udma_wait(in_u[b]);
+                        udma_wait(in_n[b]);
+                        if (!out_in_vtcm && out_d[b]) { udma_wait(out_d[b]); out_d[b] = nullptr; }
+                        const HVX_Vector *const __restrict ut = reinterpret_cast<const HVX_Vector *>(ubuf[b]);
+                        const HVX_Vector *const __restrict nt = reinterpret_cast<const HVX_Vector *>(nbuf_p[b]);
+                        HVX_Vector *const __restrict ot = reinterpret_cast<HVX_Vector *>(out_in_vtcm ? (out_vtcm + t * D) : obuf[b]);
+                        int64_t v = 0;
+                        for (; v + 4 <= nv; v += 4) {
+                            HVX_Vector acc0 = Q6_V_vzero(), acc1 = Q6_V_vzero(), acc2 = Q6_V_vzero(), acc3 = Q6_V_vzero();
+                            for (int64_t k = 0; k < K; ++k) {
+                                const HVX_Vector *const __restrict uk = ut + k * nv + v;
+                                const HVX_Vector *const __restrict nk = nt + k * nv + v;
+                                HVX_Vector sv[4] = {uk[0], uk[1], uk[2], uk[3]};
+                                hvx_sigmoid_n(sv);
+                                acc0 = Q6_Vsf_vadd_VsfVsf(acc0, Q6_Vsf_vmpy_VsfVsf(nk[0], sv[0]));
+                                acc1 = Q6_Vsf_vadd_VsfVsf(acc1, Q6_Vsf_vmpy_VsfVsf(nk[1], sv[1]));
+                                acc2 = Q6_Vsf_vadd_VsfVsf(acc2, Q6_Vsf_vmpy_VsfVsf(nk[2], sv[2]));
+                                acc3 = Q6_Vsf_vadd_VsfVsf(acc3, Q6_Vsf_vmpy_VsfVsf(nk[3], sv[3]));
+                            }
+                            ot[v + 0] = Q6_Vsf_vmpy_VsfVsf(acc0, vsc);
+                            ot[v + 1] = Q6_Vsf_vmpy_VsfVsf(acc1, vsc);
+                            ot[v + 2] = Q6_Vsf_vmpy_VsfVsf(acc2, vsc);
+                            ot[v + 3] = Q6_Vsf_vmpy_VsfVsf(acc3, vsc);
+                        }
+                        for (; v < nv; ++v) {
+                            HVX_Vector acc = Q6_V_vzero();
+                            for (int64_t k = 0; k < K; ++k) {
+                                HVX_Vector sv[4];
+                                sv[0] = sv[1] = sv[2] = sv[3] = ut[k * nv + v];
+                                hvx_sigmoid_n(sv);
+                                acc = Q6_Vsf_vadd_VsfVsf(acc, Q6_Vsf_vmpy_VsfVsf(nt[k * nv + v], sv[0]));
+                            }
+                            ot[v] = Q6_Vsf_vmpy_VsfVsf(acc, vsc);
+                        }
+                        if (!out_in_vtcm)
+                            out_d[b] = udma_push_l2(ring, obuf[b], dst + t * D, unsigned(d_bytes));
+                    }
+                    if (!out_in_vtcm) {
+                        for (unsigned i = 0; i < nbuf; ++i)
+                            if (out_d[i]) udma_wait(out_d[i]);
+                    }
+                };
+                parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(udma_fn) *>(o))(p, ps); }, &udma_fn);
+                if (out_in_vtcm) {
+                    // All threads finished reading up & norm -> drain out_vtcm directly to res via UDMA (zero scratch copy!)
+                    auto drain_fn = [&](unsigned part, unsigned parts) {
+                        const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
+                        if (t0 >= t1) return;
+                        udma_ring &ring = g_udma_rings[part];
+                        udma_descriptor *pend[4] = {};
+                        int64_t pushed = 0;
+                        // Push 4 rows (32 KB) per descriptor when contiguous
+                        for (int64_t t = t0; t < t1; t += 4) {
+                            const int64_t cnt = (t + 4 <= t1) ? 4 : (t1 - t);
+                            if (pushed >= 4) udma_wait(pend[pushed & 3]);
+                            pend[pushed & 3] = udma_push_l2(ring, out_vtcm + t * D, res + t * D, unsigned(cnt * d_bytes));
+                            ++pushed;
+                        }
+                        for (int64_t i = (pushed > 4 ? pushed - 4 : 0); i < pushed; ++i)
+                            udma_wait(pend[i & 3]);
+                    };
+                    parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(drain_fn) *>(o))(p, ps); }, &drain_fn);
+                } else if (need_tmp) {
+                    const int64_t total_v = total / 32;
+                    parallel_for(total_v, [&](int64_t b0, int64_t b1) {
+                        for (int64_t v = b0; v < b1; ++v)
+                            *reinterpret_cast<HVX_UVector *>(res + 32 * v) = *reinterpret_cast<const HVX_UVector *>(dst + 32 * v);
+                    });
+                }
+                return true;
+            }
+        }
+    }
     parallel_for(T, [&](int64_t t0, int64_t t1) {
         const HVX_Vector vsc = hvx_f32(scale);
         const uint64_t row_bytes = uint64_t(K * D) * 4ull;
@@ -319,6 +525,115 @@ inline bool hc_try_inj_add(const float *lhs, const float *rhs, float *res, int64
     }
     const size_t blk_bytes = size_t(T * W) * sizeof(float);
     const size_t out_bytes = size_t(total) * sizeof(float);
+    const int64_t nv = W / 32;
+    {
+        const uint64_t s_bytes = uint64_t(R * W) * sizeof(float);
+        const uint64_t b_bytes = uint64_t(W) * sizeof(float);
+        constexpr unsigned nbuf = 3;
+        const bool safe_streams = (res == streams) || !hc_overlap(res, out_bytes, streams, out_bytes);
+        const bool blk_overlaps = hc_overlap(res, out_bytes, blk, blk_bytes);
+        const uint64_t slot_bytes = s_bytes + (blk_overlaps ? 0ull : b_bytes);
+        const uint64_t ring_bytes = (uint64_t(pool_parts) * nbuf * slot_bytes + 127ull) & ~127ull;
+        if (T >= 32 && safe_streams && s_bytes <= 0xffffu && b_bytes <= 0xffffu && ring_bytes <= q8_0_vtcm_bytes) {
+            unsigned char *vtcm = nullptr;
+            bool blk_in_vtcm = false;
+#if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            if (blk_overlaps) {
+                unsigned char *hvtcm = hmx_vtcm_if_held();
+                if (hvtcm && ring_bytes + blk_bytes <= hmx_vtcm_bytes) {
+                    vtcm = hvtcm;
+                    blk_in_vtcm = true;
+                }
+            }
+#endif
+            if (!blk_overlaps) vtcm = q8_0_vtcm();
+            if (vtcm) {
+                float *blk_vtcm = nullptr;
+                if (blk_in_vtcm) {
+                    blk_vtcm = reinterpret_cast<float *>(vtcm + ring_bytes);
+                    auto stage_blk = [&](unsigned part, unsigned parts) {
+                        const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
+                        if (t0 >= t1) return;
+                        udma_ring &ring = g_udma_rings[part];
+                        udma_descriptor *pend[4] = {};
+                        int64_t pushed = 0;
+                        for (int64_t t = t0; t < t1; t += 4) {
+                            const int64_t cnt = (t + 4 <= t1) ? 4 : (t1 - t);
+                            if (pushed >= 4) udma_wait(pend[pushed & 3]);
+                            pend[pushed & 3] = udma_push_l2(ring, blk + t * W, blk_vtcm + t * W, unsigned(cnt * b_bytes));
+                            ++pushed;
+                        }
+                        for (int64_t i = (pushed > 4 ? pushed - 4 : 0); i < pushed; ++i)
+                            udma_wait(pend[i & 3]);
+                    };
+                    parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(stage_blk) *>(o))(p, ps); }, &stage_blk);
+                }
+                auto udma_fn = [&](unsigned part, unsigned parts) {
+                    const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
+                    if (t0 >= t1) return;
+                    unsigned char *const area = vtcm + uint64_t(part) * nbuf * slot_bytes;
+                    float *sbuf[nbuf], *bbuf[nbuf];
+                    for (unsigned i = 0; i < nbuf; ++i) {
+                        sbuf[i] = reinterpret_cast<float *>(area + i * slot_bytes);
+                        bbuf[i] = blk_in_vtcm ? nullptr : reinterpret_cast<float *>(area + i * slot_bytes + s_bytes);
+                    }
+                    udma_ring &ring = g_udma_rings[part];
+                    udma_descriptor *in_s[nbuf] = {nullptr, nullptr, nullptr};
+                    udma_descriptor *in_b[nbuf] = {nullptr, nullptr, nullptr};
+                    udma_descriptor *out_s[nbuf] = {nullptr, nullptr, nullptr};
+                    in_s[0] = udma_push_l2(ring, streams + t0 * R * W, sbuf[0], unsigned(s_bytes));
+                    if (!blk_in_vtcm) in_b[0] = udma_push_l2(ring, blk + t0 * W, bbuf[0], unsigned(b_bytes));
+                    unsigned b = 0;
+                    for (int64_t t = t0; t < t1; ++t, b = (b + 1 == nbuf ? 0u : b + 1u)) {
+                        const unsigned bn = (b + 1 == nbuf ? 0u : b + 1u);
+                        if (t + 1 < t1) {
+                            if (out_s[bn]) { udma_wait(out_s[bn]); out_s[bn] = nullptr; }
+                            in_s[bn] = udma_push_l2(ring, streams + (t + 1) * R * W, sbuf[bn], unsigned(s_bytes));
+                            if (!blk_in_vtcm) in_b[bn] = udma_push_l2(ring, blk + (t + 1) * W, bbuf[bn], unsigned(b_bytes));
+                        }
+                        udma_wait(in_s[b]);
+                        if (!blk_in_vtcm) udma_wait(in_b[b]);
+                        const HVX_Vector *const __restrict btv = reinterpret_cast<const HVX_Vector *>(
+                            blk_in_vtcm ? (blk_vtcm + t * W) : bbuf[b]);
+                        for (int64_t c = 0; c < R; ++c) {
+                            const int64_t row = t * R + c;
+                            const HVX_Vector sv = hvx_f32(inj[row]);
+                            HVX_Vector *const __restrict spv = reinterpret_cast<HVX_Vector *>(sbuf[b] + c * W);
+                            if constexpr (WithRowStats) {
+                                HVX_Vector sq0 = Q6_V_vzero(), sq1 = Q6_V_vzero();
+                                int64_t v = 0;
+                                for (; v + 2 <= nv; v += 2) {
+                                    const HVX_Vector v0 = Q6_Vsf_vadd_VsfVsf(spv[v + 0], Q6_Vsf_vmpy_VsfVsf(sv, btv[v + 0]));
+                                    const HVX_Vector v1 = Q6_Vsf_vadd_VsfVsf(spv[v + 1], Q6_Vsf_vmpy_VsfVsf(sv, btv[v + 1]));
+                                    spv[v + 0] = v0;
+                                    spv[v + 1] = v1;
+                                    sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(v0, v0));
+                                    sq1 = Q6_Vqf32_vadd_Vqf32Vqf32(sq1, Q6_Vqf32_vmpy_VsfVsf(v1, v1));
+                                }
+                                if (v < nv) {
+                                    const HVX_Vector v0 = Q6_Vsf_vadd_VsfVsf(spv[v], Q6_Vsf_vmpy_VsfVsf(sv, btv[v]));
+                                    spv[v] = v0;
+                                    sq0 = Q6_Vqf32_vadd_Vqf32Vqf32(sq0, Q6_Vqf32_vmpy_VsfVsf(v0, v0));
+                                }
+                                g_row_stats[row] = hmx_hsum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(sq0, sq1)));
+                            } else {
+                                for (int64_t v = 0; v < nv; ++v)
+                                    spv[v] = Q6_Vsf_vadd_VsfVsf(spv[v], Q6_Vsf_vmpy_VsfVsf(sv, btv[v]));
+                            }
+                        }
+                        out_s[b] = udma_push_l2(ring, sbuf[b], res + t * R * W, unsigned(s_bytes));
+                    }
+                    for (unsigned i = 0; i < nbuf; ++i)
+                        if (out_s[i]) udma_wait(out_s[i]);
+                };
+                parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(udma_fn) *>(o))(p, ps); }, &udma_fn);
+                if constexpr (WithRowStats) {
+                    g_row_stats_board = {res, rs_rows, rs_cols};
+                }
+                return true;
+            }
+        }
+    }
     if (hc_overlap(res, out_bytes, blk, blk_bytes)) {
         if (hc_overlap(delta_scratch, blk_bytes, res, out_bytes)
             || hc_overlap(delta_scratch, blk_bytes, streams, out_bytes)
@@ -332,7 +647,6 @@ inline bool hc_try_inj_add(const float *lhs, const float *rhs, float *res, int64
         });
         blk = delta_scratch;
     }
-    const int64_t nv = W / 32;
     parallel_for(T, [&](int64_t t0, int64_t t1) {
         const uint64_t s_bytes = uint64_t(R * W) * 4ull;
         const uint64_t b_bytes = uint64_t(W) * 4ull;

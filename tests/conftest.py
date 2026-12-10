@@ -45,7 +45,11 @@ def reflink_supported() -> bool:
     """True when the pytest temp filesystem supports file reflinks."""
     global _reflink
     if _reflink is None:
-        import fcntl
+        try:
+            import fcntl
+        except ImportError:
+            _reflink = False
+            return False
         import os
 
         with tempfile.TemporaryDirectory(prefix="flagmega-reflink-") as directory:

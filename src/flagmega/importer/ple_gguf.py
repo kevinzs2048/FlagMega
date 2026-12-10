@@ -5,14 +5,57 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import mmap
 import os
 from pathlib import Path
+import sys
 from typing import Mapping, Sequence
 
 import numpy as np
 
 from flagmega.errors import ImporterError
+
+
+if sys.platform == "win32":
+    class _WIN32_MEMORY_RANGE_ENTRY(ctypes.Structure):
+        _fields_ = [("VirtualAddress", ctypes.c_void_p), ("NumberOfBytes", ctypes.c_size_t)]
+
+    try:
+        _K32 = ctypes.windll.kernel32
+        _K32.GetCurrentProcess.restype = ctypes.c_void_p
+        _K32.PrefetchVirtualMemory.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(_WIN32_MEMORY_RANGE_ENTRY),
+            ctypes.c_ulong,
+        ]
+        _K32.PrefetchVirtualMemory.restype = ctypes.c_int
+        _WIN32_HPROC = _K32.GetCurrentProcess()
+        _WIN32_PREFETCH = _K32.PrefetchVirtualMemory
+    except Exception:
+        _WIN32_HPROC = None
+        _WIN32_PREFETCH = None
+else:
+    _WIN32_HPROC = None
+    _WIN32_PREFETCH = None
+
+
+def _win32_prefetch_rows(base_addr: int, idx: np.ndarray, row_nbytes: int) -> None:
+    """Batch-issue concurrent NVMe page faults for mmap rows via Win32 PrefetchVirtualMemory."""
+    if _WIN32_PREFETCH is None or idx.size < 2:
+        return
+    # Issue in batches up to 512 entries to keep stack/array allocations tiny.
+    n = int(idx.size)
+    row_nb = int(row_nbytes)
+    for start in range(0, n, 512):
+        chunk = idx[start : start + 512]
+        m = int(chunk.size)
+        arr = (_WIN32_MEMORY_RANGE_ENTRY * m)()
+        for j, r in enumerate(chunk.tolist()):
+            arr[j].VirtualAddress = base_addr + r * row_nb
+            arr[j].NumberOfBytes = row_nb
+        _WIN32_PREFETCH(_WIN32_HPROC, m, arr, 0)
 
 
 def ngram_rows(
@@ -123,7 +166,82 @@ def _row_bytes(quant_type: str, row_dim: int) -> int:
     raise ImporterError(f"Unsupported PLE table storage type {quant_type!r}.")
 
 
-def _dequantize_rows(raw: bytes, num_rows: int, row_dim: int, quant_type: str) -> np.ndarray:
+_DEQUANT_DLL = None
+_DEQUANT_DLL_TRIED = False
+
+
+def _load_dequant_dll():
+    global _DEQUANT_DLL, _DEQUANT_DLL_TRIED
+    if _DEQUANT_DLL_TRIED:
+        return _DEQUANT_DLL
+    _DEQUANT_DLL_TRIED = True
+    if os.environ.get("FLAGMEGA_NATIVE_DEQUANT", "1") == "0":
+        return None
+    candidates: list[Path] = []
+    env_head = os.environ.get("FLAGMEGA_HEXAGON_HOST_HEAD_LIBRARY")
+    if env_head:
+        candidates.append(Path(env_head))
+    env_host = os.environ.get("FLAGMEGA_HEXAGON_HOST_LIBRARY")
+    if env_host:
+        candidates.append(Path(env_host).parent / "flagmega_host_head.dll")
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                dll = ctypes.CDLL(str(cand), winmode=0) if os.name == "nt" else ctypes.CDLL(str(cand))
+                for fn_name in ("flagmega_dequant_q5_0_raw", "flagmega_dequant_q8_0_raw", "flagmega_dequant_q4_k_raw"):
+                    fn = getattr(dll, fn_name, None)
+                    if fn is not None:
+                        fn.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_void_p]
+                        fn.restype = None
+                _DEQUANT_DLL = dll
+                return dll
+            except Exception:
+                pass
+    return None
+
+
+def _system_ram_gb() -> float:
+    if sys.platform == "win32":
+        class _MEMSTAT(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        try:
+            st = _MEMSTAT()
+            st.dwLength = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return float(st.ullTotalPhys) / float(1 << 30)
+        except Exception:
+            pass
+    return 0.0
+
+
+def _dequantize_rows(raw: bytes | np.ndarray, num_rows: int, row_dim: int, quant_type: str) -> np.ndarray:
+    dll = _load_dequant_dll()
+    if dll is not None and quant_type in ("Q5_0", "Q8_0", "Q4_K"):
+        fn_name = {
+            "Q5_0": "flagmega_dequant_q5_0_raw",
+            "Q8_0": "flagmega_dequant_q8_0_raw",
+            "Q4_K": "flagmega_dequant_q4_k_raw",
+        }[quant_type]
+        fn = getattr(dll, fn_name, None)
+        if fn is not None:
+            buf = raw if isinstance(raw, np.ndarray) else np.frombuffer(raw, dtype=np.uint8)
+            if not buf.flags.c_contiguous:
+                buf = np.ascontiguousarray(buf)
+            out = np.empty((num_rows, row_dim), dtype=np.float32)
+            fn(int(buf.ctypes.data), int(num_rows), int(row_dim), int(out.ctypes.data))
+            return out
+    if isinstance(raw, np.ndarray):
+        raw = raw.tobytes()
     if quant_type == "Q5_0":
         return dequantize_q5_0_bytes(raw, num_rows, row_dim)
     if quant_type == "Q8_0":
@@ -187,9 +305,10 @@ class PleGgufHostTable:
                 self._mm.close()
                 self._mm = None
             self._table = None
-        # Compact packed hot-row cache (default 48 MiB -> 524,288 rows at 88 B/row vs 4,096 B OS pages = 46.5x RAM density).
+        # Compact packed hot-row cache (default 48 MiB on <=32 GiB RAM; 512 MiB on >=40 GiB RAM -> 5.6M Q5_0 rows!).
         # Only allocated for large multi-GB tables (> 16 MiB) so tiny unit-test tables stay near-zero RAM.
-        cache_mb = int(os.environ.get("FLAGMEGA_PLE_CACHE_MB", "48"))
+        default_cache_mb = "512" if _system_ram_gb() >= 40.0 else "48"
+        cache_mb = int(os.environ.get("FLAGMEGA_PLE_CACHE_MB", default_cache_mb))
         if cache_mb > 0 and self.num_rows * self.row_nbytes > (16 << 20):
             slot_bytes = 8 + self.row_nbytes
             max_slots = (cache_mb << 20) // slot_bytes
@@ -204,6 +323,10 @@ class PleGgufHostTable:
     def _gather_mmap_rows(self, idx: np.ndarray) -> np.ndarray:
         tbl = self._table
         assert tbl is not None
+        # Batch-issue concurrent NVMe page faults on Windows via PrefetchVirtualMemory
+        # (cuts 16-row cold decode PLE from ~2.7 ms QD=1 to ~0.4 ms QD=16, zero extra RAM, bit-exact).
+        if _WIN32_PREFETCH is not None and idx.size >= 2 and self.num_rows * self.row_nbytes > (16 << 20):
+            _win32_prefetch_rows(int(tbl.ctypes.data), idx, self.row_nbytes)
         # For multi-token prefill chunks on 32 GB machines where the 13.1 GiB PLE table spills
         # to NVMe SSD, parallelizing mmap gathers across 16 worker threads drives NVMe at QD=16
         # instead of QD=1 (5-10x faster cold SSD page-fault throughput, zero extra RAM, bit-exact).
@@ -237,7 +360,7 @@ class PleGgufHostTable:
                 self.cache_hits += n_hit
                 self.cache_misses += int(idx.size - n_hit)
                 if n_hit == idx.size:
-                    return self._cache_vals[slots].tobytes()
+                    return np.ascontiguousarray(self._cache_vals[slots])
                 out = np.empty((idx.size, self.row_nbytes), dtype=np.uint8)
                 if n_hit > 0:
                     out[hit] = self._cache_vals[slots[hit]]
@@ -248,8 +371,8 @@ class PleGgufHostTable:
                 miss_slots = slots[miss_pos]
                 self._cache_keys[miss_slots] = miss_idx
                 self._cache_vals[miss_slots] = missed
-                return out.tobytes()
-            return self._gather_mmap_rows(idx).tobytes()
+                return out
+            return self._gather_mmap_rows(idx)
         buf = bytearray(len(row_ids) * self.row_nbytes)
         mv = memoryview(buf)
         fh = self._fh
@@ -376,11 +499,17 @@ class TokenEmbedGgufHostTable:
         if total < n_tokens:
             raise ValueError(f"Token embedding pad_to={total} is smaller than {n_tokens} tokens.")
         if self._table is not None:
-            idx = np.asarray(tokens, dtype=np.int64)
-            if int(idx.min()) < 0 or int(idx.max()) >= self.vocab_size:
-                bad = int(idx[(idx < 0) | (idx >= self.vocab_size)][0])
-                raise ImporterError(f"Token ID {bad} out of range [0, {self.vocab_size}).")
-            raw = self._table[idx].tobytes()
+            if n_tokens == 1:
+                tok = int(tokens[0])
+                if not 0 <= tok < self.vocab_size:
+                    raise ImporterError(f"Token ID {tok} out of range [0, {self.vocab_size}).")
+                raw = self._table[tok : tok + 1]
+            else:
+                idx = np.asarray(tokens, dtype=np.int64)
+                if int(idx.min()) < 0 or int(idx.max()) >= self.vocab_size:
+                    bad = int(idx[(idx < 0) | (idx >= self.vocab_size)][0])
+                    raise ImporterError(f"Token ID {bad} out of range [0, {self.vocab_size}).")
+                raw = np.ascontiguousarray(self._table[idx])
         else:
             buf = bytearray(n_tokens * self.row_nbytes)
             mv = memoryview(buf)

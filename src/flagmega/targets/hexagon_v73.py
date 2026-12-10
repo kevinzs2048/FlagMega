@@ -149,6 +149,18 @@ class HexagonV73Machine(_AmdRdnaMachine):
         return NttTargetOptions(placements=(Placement((1, 1), "yx", "bb"),), vector_lane_bytes=128,
                                 vector_max_axes=1, packing_vector_bytes=128, packing_k_pack=2)
 
+    def bufferization_options(self):
+        from dataclasses import replace as _replace
+        opts = super().bufferization_options()
+        # On Hexagon cDSP, `block_local_data` lives in shared DDR dmabuf (not on-chip SRAM;
+        # VTCM is `shared`), so allow up to 256 MiB for PF512 wide-stream models (e.g. HC=4 Qwen4)
+        # while first-fit still allocates only exact peak bytes (~48 MiB for PF256, ~96 MiB for PF512).
+        spaces = tuple(
+            _replace(ms, maximum_bytes=256 * 1024 * 1024) if ms.name == "block_local_data" else ms
+            for ms in opts.memory_spaces
+        )
+        return _replace(opts, memory_spaces=spaces)
+
 
 class HexagonV73Target(PyNttTarget):
     name = "hexagon-v73"
