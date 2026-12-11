@@ -5,6 +5,9 @@ extern "C" { unsigned int ftt_hexagon_panel_tag = 0; uintptr_t ftt_hexagon_panel
 #ifndef EPS
 #define EPS 1e-6
 #endif
+#ifndef SRC0_MUST_STAY
+#define SRC0_MUST_STAY 0
+#endif
 #ifndef GGML_ORDER
 #define GGML_ORDER 0
 #endif
@@ -18,6 +21,7 @@ extern "C" { unsigned int ftt_hexagon_panel_tag = 0; uintptr_t ftt_hexagon_panel
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <algorithm>
 static uint32_t rs = 12345;
 static float frand() { rs = rs * 1664525u + 1013904223u; return ((rs >> 8) & 0xffff) / 32768.0f - 1.0f; }
 static uint8_t brand() { rs = rs * 1664525u + 1013904223u; return (rs >> 13) & 0xff; }
@@ -63,6 +67,9 @@ static int report(const char *name, const float *got, const float *ref, long n, 
     double num = 0, den = 0, maxd = 0;
     for (long i = 0; i < n; ++i) { double d = got[i] - ref[i]; num += d * d; den += (double) ref[i] * ref[i]; maxd = std::fmax(maxd, std::fabs(d)); }
     double nmse = num / (den > 0 ? den : 1);
+    long worst = 0;
+    for (long i = 1; i < n; ++i) if (std::fabs(got[i] - ref[i]) > std::fabs(got[worst] - ref[worst])) worst = i;
+    printf("%s: worst i=%ld got=%.9g ref=%.9g\n", name, worst, got[worst], ref[worst]);
     printf("%s: n=%ld nmse=%.3e maxabs=%.3e got[0..2]=%g %g %g ref=%g %g %g -> %s\n", name, n, nmse, maxd,
            got[0], got[1], got[2], ref[0], ref[1], ref[2], nmse <= tol ? "PASS" : "FAIL");
     return nmse <= tol ? 0 : 1;
@@ -71,12 +78,16 @@ int main() {
 #if defined(OP_UNARY) || defined(OP_ADD) || defined(OP_MUL)
     const long n = ROWS * NE0;
     std::vector<float> x(n), z(n), y(n), r(n);
-    for (auto &v : x) v = 4 * frand();
+#ifndef UNARY_RANGE
+#define UNARY_RANGE 4.0f  // test-backend-ops test_unary draws U(-150, 150)
+#endif
+    for (auto &v : x) v = UNARY_RANGE * frand();
     for (auto &v : z) v = 4 * frand();
 #if defined(OP_UNARY)
     std::vector<unsigned char> local(1 << 20, 0);
     void *args[] = {x.data(), y.data(), local.data()};
-    for (long i = 0; i < n; ++i) r[i] = x[i] / (1 + std::exp(-x[i]));
+    // double exp: a float std::exp is the libc expf the kernel calls, wrong past 88.03 (oplib_libm.cpp)
+    for (long i = 0; i < n; ++i) r[i] = (float) (x[i] / (1.0 + std::exp(-(double) x[i])));
 #elif defined(OP_ADD)
     void *args[] = {x.data(), z.data(), y.data()};
     for (long i = 0; i < n; ++i) r[i] = x[i] + z[i];
@@ -117,8 +128,19 @@ int main() {
 #else
     void *args[] = {x.data(), w.data(), y.data(), rdata.data()};
 #endif
+    const std::vector<uint8_t> w_before = w;
     int st = flagmega_launch(args, nullptr);
     st |= report(OPNAME, y.data(), r.data(), (long) M * N, 5e-4);
+#if defined(SAME_AGAIN)  // the same bytes launched again (test-backend-ops perf mode)
+    std::fill(y.begin(), y.end(), 0.0f);
+    st |= flagmega_launch(args, nullptr);
+    st |= report(OPNAME "_round1b_same_data", y.data(), r.data(), (long) M * N, 5e-4);
+#endif
+    {
+        const bool same = w == w_before;
+        printf("%s: src0 bytes after launch %s\n", OPNAME, same ? "UNCHANGED" : "MODIFIED");
+        st |= (SRC0_MUST_STAY && !same);
+    }
 #if defined(SECOND_ROUND)  // new GGUF bytes at the same address (what test-backend-ops does between cases)
     fill_q(w.data(), wbytes / bb, bb, Q4K);
     for (long i = 0; i < wbytes / bb; ++i) (Q4K ? deq_q4k : deq_q80)(w.data() + i * bb, wf.data() + i * bk);
@@ -128,6 +150,7 @@ int main() {
 #if defined(RESET_PANELS)
     ftt::hexagon::g_q8_0_range_count = 0;  // the op-library launch would do this: no weight outlives one launch
 #endif
+    std::fill(y.begin(), y.end(), 0.0f);
     st |= flagmega_launch(args, nullptr);
     st |= report(OPNAME "_round2_same_address", y.data(), r.data(), (long) M * N, 5e-4);
 #endif

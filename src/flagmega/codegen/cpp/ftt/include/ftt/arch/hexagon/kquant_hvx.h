@@ -76,6 +76,10 @@ template <kq_encoding F> inline bool kq_can_prepare(const unsigned char *base, i
 }
 
 template <kq_encoding F> inline bool pin_kq_gguf(const unsigned char *base, int64_t rows, int64_t k) {
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    (void)base, (void)rows, (void)k;
+    return true;  // nothing is ever laid out in place (q8_0_hvx.h, op-library weights)
+#endif
     const int64_t bytes = rows * kq_row_bytes<F>(k);
     if (q8_0_range *range = panel_find(base, bytes)) return !range->panels;
     return panel_register(base, rows, k, bytes, kq_format_id<F>(), false);
@@ -169,6 +173,9 @@ template <kq_encoding F> inline void kq_prepare_part(void *opaque, unsigned part
 // Rearrange a GGUF matrix into panel layout in place (once). False when the
 // shape has no panel layout or the range is pinned or overlaps another.
 template <kq_encoding F> inline bool prepare_kq(const unsigned char *base, int64_t rows, int64_t k) {
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    if (!g_oplib_preparing) return false;  // only a staging copy is laid out
+#endif
     if (!kq_shape<F>(rows, k)) return false;
     const int64_t bytes = rows * kq_row_bytes<F>(k);
     if (q8_0_range *range = panel_find(base, bytes))
@@ -712,7 +719,15 @@ template <kq_encoding F, int64_t K, class T, class RowAt, class Active>
 inline bool kq_rows(const T *source, RowAt row_at, Active active, int64_t capacity, float *out) {
     int64_t aligned_rows = 0, total_rows = 0;
     const unsigned char *base = kq_plan_tail<F, K>(row_at, active, capacity, aligned_rows, total_rows);
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    if (!base) return false;
+    const int64_t staged_bytes = total_rows * kq_row_bytes<F>(K);  // the GGUF tail rows are read from the copy too
+    unsigned char *staged = oplib_stage(base, staged_bytes, [&](const unsigned char *c) { return prepare_kq<F>(c, aligned_rows, K); });
+    if (!staged) return false;
+    base = staged;
+#else
     if (!base || !prepare_kq<F>(base, aligned_rows, K)) return false;
+#endif
     const uint32_t *words;
     const float *scales, *sums;
     kq_activation<F, K>(source, words, scales, sums);
@@ -724,6 +739,9 @@ inline bool kq_rows(const T *source, RowAt row_at, Active active, int64_t capaci
         for (int64_t r = aligned_rows; r < total_rows; ++r)
             out[r] = ftt::quantized::dot<F>(act_tail.values, base + r * row_bytes, K);
     }
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    oplib_unstage(staged, staged_bytes);
+#endif
     return true;
 }
 
@@ -1061,7 +1079,15 @@ inline bool kq_rows_m(SourceAt source_at, RowAt row_at, Active active, int64_t c
     int64_t aligned_rows = 0, total_rows = 0;
     const unsigned char *base = kq_plan_tail<F, K>(row_at, active, capacity, aligned_rows, total_rows);
     unsigned char *vtcm = q8_0_vtcm();
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    if (!base || !vtcm) return false;
+    const int64_t staged_bytes = total_rows * kq_row_bytes<F>(K);  // the GGUF tail rows are read from the copy too
+    unsigned char *staged = oplib_stage(base, staged_bytes, [&](const unsigned char *c) { return prepare_kq<F>(c, aligned_rows, K); });
+    if (!staged) return false;
+    base = staged;
+#else
     if (!base || !vtcm || !prepare_kq<F>(base, aligned_rows, K)) return false;
+#endif
     const int16_t *codes;
     const float *scales, *sums;
     kq_activation_rows<K, M>(codes, scales, sums);
@@ -1093,6 +1119,9 @@ inline bool kq_rows_m(SourceAt source_at, RowAt row_at, Active active, int64_t c
                 dst[r] = ftt::quantized::dot<F>(act_tail.values, base + r * row_bytes, K);
         }
     }
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    oplib_unstage(staged, staged_bytes);
+#endif
     return true;
 }
 

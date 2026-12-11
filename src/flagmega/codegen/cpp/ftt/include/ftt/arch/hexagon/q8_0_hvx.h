@@ -101,9 +101,58 @@ inline bool q8_0_register(const unsigned char *base, int64_t rows, int64_t k, bo
     return panel_register(base, rows, k, rows * q8_0_row_bytes(k), 0, panels);
 }
 
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+// ---- op-library weights (ggml single ops; off unless the library build defines it) ----
+// A ggml op's src0 belongs to the caller: it is never rewritten, it may hold new
+// bytes at the same address on the next launch (test-backend-ops), and the same
+// bytes may be launched again. So no matrix is laid out in place or remembered
+// by address: prepare_q8_0/prepare_kq refuse everything but a staging copy,
+// pins record nothing, and a product that wants panels copies the GGUF rows to
+// a heap buffer, lays the copy out (the in-place code, on the copy), runs, and
+// frees it and forgets its range before returning. Every launch reads src0 as
+// GGUF bytes.
+inline bool g_oplib_preparing = false;
+inline void panel_forget(const unsigned char *base, int64_t bytes) {
+    const uintptr_t rel = reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base;
+    const uintptr_t end = rel + static_cast<uintptr_t>(bytes);
+    for (unsigned i = 0; i < g_q8_0_range_count;) {
+        const q8_0_range &range = g_q8_0_ranges[i];
+        if (rel < range.rel + static_cast<uintptr_t>(range.bytes) && range.rel < end)
+            g_q8_0_ranges[i] = g_q8_0_ranges[--g_q8_0_range_count];
+        else
+            ++i;
+    }
+}
+// The staged, laid-out copy of `bytes` GGUF bytes at `source` (prepare(copy) lays it out), or null.
+template <class Prepare> inline unsigned char *oplib_stage(const unsigned char *source, int64_t bytes, Prepare prepare) {
+    auto *copy = static_cast<unsigned char *>(memalign(128, static_cast<size_t>((bytes + 127) & ~int64_t(127))));
+    if (!copy) return nullptr;
+    panel_forget(copy, bytes);  // a range left by an earlier copy at this address
+    memcpy(copy, source, static_cast<size_t>(bytes));
+    g_oplib_preparing = true;
+    const bool ok = prepare(copy);
+    g_oplib_preparing = false;
+    if (!ok) {
+        panel_forget(copy, bytes);
+        free(copy);
+        return nullptr;
+    }
+    return copy;
+}
+inline void oplib_unstage(unsigned char *copy, int64_t bytes) {
+    if (!copy) return;
+    panel_forget(copy, bytes);
+    free(copy);
+}
+#endif
+
 // Keep a matrix in GGUF row layout (a reader without panel support). False
 // when it is already in panel layout: the caller must then not read it.
 inline bool pin_q8_0_gguf(const unsigned char *base, int64_t rows, int64_t k) {
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    (void)base, (void)rows, (void)k;
+    return true;  // nothing is ever laid out in place
+#endif
     q8_0_range *range = q8_0_find(base, rows, k);
     if (range) return !range->panels;
     return q8_0_register(base, rows, k, false);
@@ -146,6 +195,9 @@ inline void q8_0_prepare_part(void *opaque, unsigned part, unsigned parts) {
 // Rearrange a GGUF Q8_0 matrix into panel layout in place (once). False when
 // the shape has no panel layout or the range is pinned or overlaps another.
 inline bool prepare_q8_0(const unsigned char *base, int64_t rows, int64_t k) {
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    if (!g_oplib_preparing) return false;  // only a staging copy is laid out
+#endif
     if (rows <= 0 || rows % q8_0_panel_rows || k <= 0 || k % 64) return false;
     if (q8_0_range *range = q8_0_find(base, rows, k))
         return range->panels && !range->format && range->rel == (reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base)
@@ -720,7 +772,15 @@ inline bool q8_0_rows(const T *source, RowAt row_at, Active active, int64_t capa
 #endif
     int64_t rows;
     const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    if (!base) return false;
+    const int64_t staged_bytes = rows * q8_0_row_bytes(K);
+    unsigned char *staged = oplib_stage(base, staged_bytes, [&](const unsigned char *c) { return prepare_q8_0(c, rows, K); });
+    if (!staged) return false;
+    base = staged;
+#else
     if (!base || !prepare_q8_0(base, rows, K)) return false;
+#endif
     FTT_ROWS_MARK(0);
     const uint32_t *words;
     const float *scales;
@@ -729,6 +789,9 @@ inline bool q8_0_rows(const T *source, RowAt row_at, Active active, int64_t capa
     q8_0_matvec_job job{base, rows / q8_0_panel_rows, K, words, scales, out, q8_0_vtcm()};
     parallel_parts(q8_0_matvec_part, &job);
     FTT_ROWS_MARK(2);
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    oplib_unstage(staged, staged_bytes);
+#endif
     return true;
 }
 
@@ -962,7 +1025,15 @@ inline bool q8_0_rows_m(SourceAt source_at, RowAt row_at, Active active, int64_t
     int64_t rows;
     const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
     unsigned char *vtcm = q8_0_vtcm();  // the row form streams through VTCM only
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    if (!base || !vtcm) return false;
+    const int64_t staged_bytes = rows * q8_0_row_bytes(K);
+    unsigned char *staged = oplib_stage(base, staged_bytes, [&](const unsigned char *c) { return prepare_q8_0(c, rows, K); });
+    if (!staged) return false;
+    base = staged;
+#else
     if (!base || !vtcm || !prepare_q8_0(base, rows, K)) return false;
+#endif
     const int16_t *codes;
     const float *scales;
     q8_0_activation_rows<K, M>(codes, scales);
@@ -973,6 +1044,9 @@ inline bool q8_0_rows_m(SourceAt source_at, RowAt row_at, Active active, int64_t
     });
     q8_0_matmul_job job{base, rows / q8_0_panel_rows, K, M, capacity, codes, scales, out, vtcm};
     parallel_parts(q8_0_matmul_part, &job);
+#if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    oplib_unstage(staged, staged_bytes);
+#endif
     return true;
 }
 

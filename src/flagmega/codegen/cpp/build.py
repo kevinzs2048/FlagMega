@@ -340,14 +340,18 @@ static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *
 """
 
 
-def build_hexagon_program_library(sources, output: str | Path) -> Path:
+def build_hexagon_program_library(sources, output: str | Path, defines=(), extra_objects=()) -> Path:
     """Link several generated hexagon-v73 sources into one DSP library.
 
     Program i keeps its kernels and its entry renamed to ``<symbol>__program<i>``;
     a generated dispatcher is the library's ``hexagon_forward_buffers``. The
     programs share the library's Hexagon runtime state (one weight-layout
     ownership table, worker pool and HMX lease), so they may run on one rdata
-    buffer: a decode and a prefill program of the same layers."""
+    buffer: a decode and a prefill program of the same layers.
+
+    ``defines``: extra preprocessor names for every program (e.g. the op
+    library's FTT_HEXAGON_OPLIB_STAGE_WEIGHTS); ``extra_objects``: more objects
+    linked into the library (the op library's expf); none by default."""
 
     toolchain = hexagon_v73_toolchain()
     sources = [Path(source).resolve() for source in sources]
@@ -360,7 +364,8 @@ def build_hexagon_program_library(sources, output: str | Path) -> Path:
         if not source.is_file():
             raise CodegenError(f"Generated C++ source {source} is missing.")
     try:
-        return _link_hexagon_programs(toolchain, sources, output, work, ())
+        return _link_hexagon_programs(toolchain, sources, output, work, (), defines=defines,
+                                      extra_objects=extra_objects)
     except CodegenError as error:
         # Past +-8 MiB of text (mixed K-quant weights: two forms of each layer per program) a
         # direct call cannot reach every function: rebuild with constant-extended calls, and bind
@@ -368,17 +373,20 @@ def build_hexagon_program_library(sources, output: str | Path) -> Path:
         # entries at the start of the image).
         if "Relocation overflow" not in str(error) or "B22_PCREL" not in str(error):  # R_HEX_B22_PCREL, R_HEX_PLT_B22_PCREL
             raise
-    return _link_hexagon_programs(toolchain, sources, output, work, ("-mlong-calls",), ("-Wl,-Bsymbolic",))
+    return _link_hexagon_programs(toolchain, sources, output, work, ("-mlong-calls",), ("-Wl,-Bsymbolic",),
+                                  defines=defines, extra_objects=extra_objects)
 
 
-def _link_hexagon_programs(toolchain, sources, output, work, extra_flags, extra_link_flags=()) -> Path:
+def _link_hexagon_programs(toolchain, sources, output, work, extra_flags, extra_link_flags=(), defines=(),
+                           extra_objects=()) -> Path:
     from concurrent.futures import ThreadPoolExecutor
     objects, declarations, cases, commands = [], [], [], []
     for index, source in enumerate(sources):
         obj = work / f"program{index}.o"
         renames = tuple(f"-D{symbol}={symbol}__program{index}" for symbol in _HEXAGON_PROGRAM_SYMBOLS)
         command = (str(toolchain.compiler), *toolchain.target_flags, *extra_flags, "-std=c++20", "-O3",
-                   *toolchain.host_flags, *renames, f"-D{toolchain.arch_define}", f"-I{FTT_INCLUDE_DIR}", "-c",
+                   *toolchain.host_flags, *renames, *(f"-D{name}" for name in defines), f"-D{toolchain.arch_define}",
+                   f"-I{FTT_INCLUDE_DIR}", "-c",
                    str(source), "-o", str(obj))
         commands.append(command)
         objects.append(str(obj))
@@ -394,7 +402,7 @@ def _link_hexagon_programs(toolchain, sources, output, work, extra_flags, extra_
         for future in [pool.submit(_run_build, cmd, toolchain) for cmd in commands]:
             future.result()
     _run_build((str(toolchain.compiler), *toolchain.target_flags, *toolchain.host_flags, "-shared",
-                str(dispatch_object), *objects, "-o", str(output), *toolchain.link_flags, *extra_link_flags), toolchain)
+                str(dispatch_object), *objects, *map(str, extra_objects), "-o", str(output), *toolchain.link_flags, *extra_link_flags), toolchain)
     return output
 
 
