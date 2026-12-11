@@ -193,9 +193,21 @@ extern "C" int flagmega_launch(void **arguments, void *stream) {
 // Decode streams the weights once per token: run the DSP core and its bus at
 // their maximum corners with sleep disabled for the life of the session (as
 // the bandwidth measurements did), voted once on the first launch.
+#if defined(FTT_HEXAGON_LIBRARY_POWER_VOTE)
+// One power client for the whole DSP library (the op library: ~150 programs).
+// A client per program made the cDSP refuse the apptype request of every
+// program after about the 90th (HAP_power_set fails: launch status 93).
+extern "C" __attribute__((weak)) unsigned ftt_hexagon_power_client = 0;
+extern "C" __attribute__((weak)) int ftt_hexagon_power_voted = 0;
+#endif
 static int _ftt_hexagon_power_vote() {
+#if defined(FTT_HEXAGON_LIBRARY_POWER_VOTE)
+    unsigned &client = ftt_hexagon_power_client;
+    int &voted = ftt_hexagon_power_voted;
+#else
     static unsigned client;
     static int voted;
+#endif
     if (voted) return 0;
     HAP_power_request_t request;
     __builtin_memset(&request, 0, sizeof(request));

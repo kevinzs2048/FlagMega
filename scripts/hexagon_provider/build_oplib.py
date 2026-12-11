@@ -26,7 +26,7 @@ from flagmega.codegen.cpp.build import build_hexagon_program_library, hexagon_v7
 HERE = Path(__file__).resolve().parent
 QB = {"Q4_K": (144, 256), "Q5_K": (176, 256), "Q6_K": (210, 256), "Q8_0": (34, 32)}
 GGML_T = {"Q4_K": "q4_K", "Q5_K": "q5_K", "Q6_K": "q6_K", "Q8_0": "q8_0", "F32": "f32", "F16": "f16", "BF16": "bf16"}
-OPLIB_DEFINES = ("FTT_HEXAGON_OPLIB_STAGE_WEIGHTS",)
+OPLIB_DEFINES = ("FTT_HEXAGON_OPLIB_STAGE_WEIGHTS", "FTT_HEXAGON_LIBRARY_POWER_VOTE")
 MAX_GEMV_ROWS = 64  # activation rows (ggml n) of the HVX int16_block32 row forms (q8_0_rows_m / kq_rows_m)
 
 
