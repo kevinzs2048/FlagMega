@@ -352,6 +352,13 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         } else if (ftt::hexagon::valid_rows({{ call.tokens }}LL) != {{ call.tokens }}LL) {
             __builtin_trap();  // padded rows: the chunked form only (the per-token form leaves their outputs unwritten)
         }
+{% if call.w8a8_core_fp16_out | default(false) %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        if (ftt_chunked && ftt_core_at(1) == {{ call.value_heads * call.value_dim }}LL
+            && ftt::hexagon::valid_rows({{ call.tokens }}LL) == {{ call.tokens }}LL)
+            ftt::hexagon::hmx_w8a8::g_gdn_core_fp16_arm = true;
+#endif
+{% endif %}
         if (ftt_chunked
             && !ftt::hexagon::gdn_chunk_rule<{{ call.key_dim }}>(reinterpret_cast<const float *>(ftt_gdn_qkv_rows),
                    ftt_qkv_at(1), reinterpret_cast<float *>(ftt_gdn_state), reinterpret_cast<float *>(ftt_gdn_result_rows),
@@ -588,7 +595,9 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
                 ftt_norm_stride, {{ call.tokens }}LL, {{ call.value_heads }}LL, {{ call.epsilon | cppfloat }},
                 {{ "true" if call.accurate_norm_silu else "false" }},
                 {{ "true" if call.act_handoff_out | default(false) else "false" }},
-                {{ "true" if call.output_gate_sigmoid | default(false) else "false" }});
+                {{ "true" if call.output_gate_sigmoid | default(false) else "false" }},
+                {{ "true" if call.w8a8_skip_ddr_write | default(false) else "false" }},
+                {{ "true" if call.w8a8_handoff_fwht | default(false) else "false" }});
             return;
         }
     }

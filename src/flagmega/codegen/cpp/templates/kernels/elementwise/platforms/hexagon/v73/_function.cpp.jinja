@@ -196,6 +196,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     }
                 });
                 ftt::hexagon::g_row_stats_board = {ftt_result, {{ call.row_stats_rows }}LL, {{ call.row_stats_columns }}LL};
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                ftt::hexagon::hmx_w8a8::ddr_bypass_drop_overlap(ftt_result, uint64_t({{ call.local_capacity }}LL) * sizeof(*ftt_result));
+#endif
                 return;
 {% else %}
 {% if ftt_hvx_gate and call.handoff_width is defined and call.local_capacity % (2 * call.handoff_width) == 0 and call.handoff_width % 64 == 0 %}
@@ -204,7 +207,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     constexpr ftt::dim_t ftt_w = {{ call.handoff_width }}LL, ftt_rows = {{ call.local_capacity // call.handoff_width }}LL;
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                     if (ftt::hexagon::hmx_w8a8::elementwise_gate_w8a8_handoff_impl(
-                            ftt_lhs, ftt_rhs, ftt_result, ftt_rows, ftt_w))
+                            ftt_lhs, ftt_rhs, ftt_result, ftt_rows, ftt_w,
+                            {{ "true" if call.w8a8_skip_ddr_write | default(false) else "false" }},
+                            {{ "true" if call.w8a8_handoff_fwht | default(false) else "false" }}))
                         return;
 #endif
                     uint32_t ftt_ho_offset = 0;

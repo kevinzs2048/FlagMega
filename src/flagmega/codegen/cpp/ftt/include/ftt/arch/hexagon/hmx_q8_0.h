@@ -1693,10 +1693,14 @@ inline bool q8_0_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64
         if (hmx_w8a8::q8_0_hmx_w8a8_rows<K, M>(source_at, base, rows, out, stride, panel_out)) return true;
 #endif
 #if !defined(FTT_HMX_V1)
-        return hmx2_rows_run<K, M>(source_at, base, nullptr, rows, out, stride, panel_out);
+        const bool ok_fb = hmx2_rows_run<K, M>(source_at, base, nullptr, rows, out, stride, panel_out);
 #else
-        return hmx_rows_run<K, M>(source_at, base, nullptr, rows, out, stride, panel_out);
+        const bool ok_fb = hmx_rows_run<K, M>(source_at, base, nullptr, rows, out, stride, panel_out);
 #endif
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        if (ok_fb) hmx_w8a8::ddr_bypass_drop_panel_or_out(out, panel_out, M, rows, stride);
+#endif
+        return ok_fb;
     }
 }
 
@@ -1720,10 +1724,14 @@ inline bool q8_0_hmx_rows_glu(SourceAt source_at, RowAtA gate_at, RowAtB up_at, 
         if (hmx_w8a8::q8_0_hmx_w8a8_glu<K, M>(source_at, a, b, rows_a, out, out_stride)) return true;
 #endif
 #if !defined(FTT_HMX_V1)
-        return hmx2_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
+        const bool ok_fb = hmx2_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
 #else
-        return hmx_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
+        const bool ok_fb = hmx_rows_run<K, M>(source_at, a, b, rows_a, out, out_stride, nullptr);
 #endif
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        if (ok_fb) hmx_w8a8::ddr_bypass_drop_panel_or_out(out, nullptr, M, rows_a, out_stride);
+#endif
+        return ok_fb;
     }
 }
 
@@ -1753,10 +1761,15 @@ inline bool kq_hmx_rows(SourceAt source_at, RowAt row_at, Active active, int64_t
     if (panel_out && total_rows != aligned_rows) return false;
     const int64_t stride = out_stride < 0 ? capacity : out_stride;
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    if (!hmx_w8a8::kq_hmx_w8a8_run<F, K, M>(source_at, base, nullptr, aligned_rows, out, stride, panel_out))
-#endif
+    if (!hmx_w8a8::kq_hmx_w8a8_run<F, K, M>(source_at, base, nullptr, aligned_rows, out, stride, panel_out)) {
+        if (!hmx2_rows_run<K, M, kq_format_id<F>()>(source_at, base, nullptr, aligned_rows, out, stride, panel_out))
+            return false;
+        hmx_w8a8::ddr_bypass_drop_panel_or_out(out, panel_out, M, aligned_rows, stride);
+    }
+#else
     if (!hmx2_rows_run<K, M, kq_format_id<F>()>(source_at, base, nullptr, aligned_rows, out, stride, panel_out))
         return false;
+#endif
     if (total_rows > aligned_rows) {
         const int64_t row_bytes = kq_row_bytes<F>(K);
         for (int64_t m = 0; m < M; ++m) {
@@ -1778,8 +1791,12 @@ inline bool kq_hmx_rows_glu(SourceAt source_at, RowAtA gate_at, RowAtB up_at, Ac
     if (!a || !b || a == b || rows_a != rows_b) return false;
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     if (hmx_w8a8::kq_hmx_w8a8_run<F, K, M>(source_at, a, b, rows_a, out, out_stride, nullptr)) return true;
-#endif
+    const bool ok_fb = hmx2_rows_run<K, M, kq_format_id<F>()>(source_at, a, b, rows_a, out, out_stride, nullptr);
+    if (ok_fb) hmx_w8a8::ddr_bypass_drop_panel_or_out(out, nullptr, M, rows_a, out_stride);
+    return ok_fb;
+#else
     return hmx2_rows_run<K, M, kq_format_id<F>()>(source_at, a, b, rows_a, out, out_stride, nullptr);
+#endif
 }
 
 template <kq_encoding F, int64_t K, int64_t M, class SourceAt, class RowAtA, class RowAtB, class Active>

@@ -94,6 +94,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ftt_ok = false;
             };
 {% if ftt_rows == 1 %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(ftt_source, uint64_t(ftt_n) * sizeof(*ftt_source));
+#endif
             ftt_row_apply(0);
             if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
                 if (ftt_ok) ftt::hexagon::norm_i16_act_publish(reinterpret_cast<const float *>(ftt_result), ftt_n);
@@ -108,19 +111,51 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                           && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_bias)>>, float>
                           && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
                           && ({{ ftt_rows }}LL >= 128) && (({{ ftt_rows }}LL % 64) == 0) && ((ftt_n % 64) == 0)) {
-                float ftt_inv_arr[{{ ftt_rows }}];
-                for (ftt::dim_t ftt_r = 0; ftt_r < {{ ftt_rows }}LL; ++ftt_r) {
-                    float ftt_vr = ftt::to_float(ftt_stats[ftt_square_at(ftt_r * ftt_n)]) / norm_apply_inner_count;
-                    ftt_inv_arr[ftt_r] = ftt::rsqrt(ftt::max(ftt_vr, 0.0f) + {{ call.epsilon }}f);
+                alignas(128) float ftt_inv_arr[{{ ftt_rows }}];
+                static int ftt_stats_lin;
+                if (!ftt_stats_lin) {
+                    bool ok_s = true;
+                    for (ftt::dim_t ftt_r = 0; ok_s && ftt_r < {{ ftt_rows }}LL; ++ftt_r)
+                        ok_s = (ftt_square_at(ftt_r * ftt_n) == ftt_r);
+                    ftt_stats_lin = ok_s ? 1 : -1;
+                }
+                if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_stats)>>, float>) {
+                    if (ftt_stats_lin > 0) {
+                        const HVX_Vector v_inv_n = ftt::hexagon::hvx_f32(1.0f / norm_apply_inner_count);
+                        const HVX_Vector v_eps = ftt::hexagon::hvx_f32({{ call.epsilon }}f);
+                        const HVX_Vector v_zero = Q6_V_vzero();
+                        for (ftt::dim_t ftt_r = 0; ftt_r < {{ ftt_rows }}LL; ftt_r += 32) {
+                            const HVX_Vector st = *reinterpret_cast<const HVX_UVector *>(ftt_stats + ftt_r);
+                            const HVX_Vector vr = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmpy_VsfVsf(st, v_inv_n), v_zero);
+                            *reinterpret_cast<HVX_Vector *>(ftt_inv_arr + ftt_r) =
+                                ftt::hexagon::hmx_w8a8::hvx_rsqrt_sf(Q6_Vsf_vadd_VsfVsf(vr, v_eps));
+                        }
+                    } else {
+                        for (ftt::dim_t ftt_r = 0; ftt_r < {{ ftt_rows }}LL; ++ftt_r) {
+                            float ftt_vr = ftt::to_float(ftt_stats[ftt_square_at(ftt_r * ftt_n)]) / norm_apply_inner_count;
+                            ftt_inv_arr[ftt_r] = ftt::rsqrt(ftt::max(ftt_vr, 0.0f) + {{ call.epsilon }}f);
+                        }
+                    }
+                } else {
+                    for (ftt::dim_t ftt_r = 0; ftt_r < {{ ftt_rows }}LL; ++ftt_r) {
+                        float ftt_vr = ftt::to_float(ftt_stats[ftt_square_at(ftt_r * ftt_n)]) / norm_apply_inner_count;
+                        ftt_inv_arr[ftt_r] = ftt::rsqrt(ftt::max(ftt_vr, 0.0f) + {{ call.epsilon }}f);
+                    }
                 }
                 if (ftt::hexagon::hmx_w8a8::norm_apply_w8a8_handoff_impl(
                         reinterpret_cast<const float *>(ftt_source), reinterpret_cast<const float *>(ftt_scale),
                         reinterpret_cast<const float *>(ftt_bias), reinterpret_cast<float *>(ftt_result),
-                        ftt_inv_arr, {{ ftt_rows }}LL, ftt_n))
+                        ftt_inv_arr, {{ ftt_rows }}LL, ftt_n,
+                        {{ "true" if call.w8a8_skip_ddr_write | default(false) else "false" }},
+                        {{ "true" if call.w8a8_handoff_fwht | default(false) else "false" }}))
                     return;
             }
 #endif
 {% endif %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+                ftt_source, uint64_t({{ ftt_rows }}LL) * uint64_t(ftt_n) * sizeof(*ftt_source));
+#endif
             // The projections after this call may take these rows as packed tiles in VTCM: row pairs, each
             // pair written into the tiles once both rows are done.
             uint32_t ftt_ho_offset = 0;
@@ -169,6 +204,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 ftt::hexagon::act_handoff_abort();
             } else
 {% endif %}
+            {
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+                ftt_source, uint64_t({{ ftt_rows }}LL) * uint64_t(ftt_n) * sizeof(*ftt_source));
+#endif
             ftt::hexagon::parallel_for({{ ftt_rows }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
                 // Each source row into L2 two rows ahead (rows are DDR streams).
                 const uint64_t ftt_row_bytes = uint64_t(ftt_n) * sizeof(*ftt_source);
@@ -184,6 +224,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ftt_row_apply(ftt_row);
                 }
             });
+            }
 {% endif %}
             if (ftt_ok) return;  // non-FP32 operands fail on the first row: the generic loop runs instead
         }

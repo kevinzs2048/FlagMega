@@ -1209,9 +1209,10 @@ inline void gdn_norm_gate_pairs(float *rows, const float *z, const float *weight
 template <int ValueDim>
 inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight, int64_t stride, int64_t tokens,
                                int64_t heads, float epsilon, bool accurate_silu, bool handoff = false,
-                               bool sigmoid_gate = false) {
+                               bool sigmoid_gate = false, bool w8a8_skip_ddr = false, bool w8a8_fwht = false) {
     static_assert(ValueDim % 32 == 0, "value_dim must fill HVX vectors");
     (void)accurate_silu;  // both forms are x / (1 + exp(-x)) here
+    (void)w8a8_skip_ddr; (void)w8a8_fwht;
     constexpr int vectors = ValueDim / 32;
 #if defined(FTT_GDN_NO_NORM_ROWS)
     for (int64_t t = 0; t < tokens; ++t)
@@ -1231,7 +1232,8 @@ inline void gdn_norm_gate_rows(float *rows, const float *z, const float *weight,
 #if defined(FTT_HEXAGON_HMX)
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     if (handoff && stride == heads * ValueDim
-        && hmx_w8a8::gdn_norm_gate_w8a8_handoff_impl<ValueDim>(rows, z, weight, tokens, heads, epsilon, sigmoid_gate)) {
+        && hmx_w8a8::gdn_norm_gate_w8a8_handoff_impl<ValueDim>(
+            rows, z, weight, tokens, heads, epsilon, sigmoid_gate, w8a8_skip_ddr, w8a8_fwht)) {
         return;
     }
 #endif

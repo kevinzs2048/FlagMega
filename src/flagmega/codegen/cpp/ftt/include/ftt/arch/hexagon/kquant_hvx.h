@@ -1401,5 +1401,77 @@ template <kq_encoding F> inline void kq_dequantize_entry(const unsigned char *un
     kq_dequantize_units<F>(units, count, target);
 }
 
+// Vectorized HVX GGUF-layout row dequantizer for K-quant embeddings (Q4_K / Q5_K / Q6_K):
+// decodes 256 elements per superblock in HVX, bit-matching ftt::quantized::decode<F>.
+template <kq_encoding F>
+inline void kq_gguf_row(const unsigned char *row, int64_t hidden, float *out) {
+    constexpr int64_t blk_bytes = kq_format<F>::block_bytes;
+    const int64_t n_blocks = hidden / 256;
+    const HVX_Vector v15 = Q6_V_vsplat_R(15);
+    const HVX_Vector v3 = Q6_V_vsplat_R(3);
+    const HVX_Vector v1 = Q6_V_vsplat_R(1);
+    const HVX_Vector v32 = Q6_V_vsplat_R(32);
+    const HVX_VectorPred q_lo16 = Q6_Q_vsetq_R(64);
+    (void)v3; (void)v1; (void)v32; (void)q_lo16;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const unsigned char *blk = row + b * blk_bytes;
+        float *dst = out + b * 256;
+        if constexpr (F == kq_encoding::q6_k) {
+            HVX_Vector ql_w[4], qh_w[4];
+            kq_bytes_to_words(kq_load(blk), ql_w);
+            alignas(128) unsigned char qhb[128];
+            memcpy(qhb, blk + 128, 64);
+            kq_bytes_to_words(*reinterpret_cast<const HVX_Vector *>(qhb), qh_w);
+            const signed char *sc = reinterpret_cast<const signed char *>(blk + 192);
+            const float d = ::ftt::quantized::load_f16(blk + 208);
+            for (int half = 0; half < 2; ++half) {
+                const HVX_Vector qh_v = qh_w[half];
+                const signed char *sc_h = sc + half * 8;
+                for (int g = 0; g < 4; ++g) {
+                    const HVX_Vector ql_v = ql_w[half * 2 + (g & 1)];
+                    const HVX_Vector low = (g < 2) ? Q6_V_vand_VV(ql_v, v15) : Q6_Vuw_vlsr_VuwR(ql_v, 4);
+                    const HVX_Vector high = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(qh_v, 2 * g), v3);
+                    const HVX_Vector code = Q6_Vw_vsub_VwVw(Q6_V_vor_VV(low, Q6_Vw_vasl_VwR(high, 4)), v32);
+                    const HVX_Vector sv = Q6_V_vmux_QVV(
+                        q_lo16, hvx_f32(d * float(sc_h[2 * g])), hvx_f32(d * float(sc_h[2 * g + 1])));
+                    *reinterpret_cast<HVX_UVector *>(dst + (half * 4 + g) * 32) =
+                        Q6_Vsf_vmpy_VsfVsf(sv, Q6_Vsf_equals_Vw(code));
+                }
+            }
+        } else {
+            const float d = ::ftt::quantized::load_f16(blk);
+            const float dmin = ::ftt::quantized::load_f16(blk + 2);
+            const unsigned char *scales = blk + 4;
+            HVX_Vector qs_w[4], qh_w[4];
+            constexpr int nibbles_off = (F == kq_encoding::q5_k) ? 48 : 16;
+            kq_bytes_to_words(kq_load(blk + nibbles_off), qs_w);
+            if constexpr (F == kq_encoding::q5_k) {
+                alignas(128) unsigned char qhb[128];
+                memcpy(qhb, blk + 16, 32);
+                kq_bytes_to_words(*reinterpret_cast<const HVX_Vector *>(qhb), qh_w);
+            }
+            for (int t = 0; t < 4; ++t) {
+                for (int hi = 0; hi < 2; ++hi) {
+                    const int g = 2 * t + hi;
+                    const unsigned int a = scales[g % 4];
+                    const unsigned int bv = scales[4 + g % 4];
+                    const unsigned int c = scales[8 + g % 4];
+                    const unsigned int sc_u = g < 4 ? (a & 63u) : ((c & 15u) | ((a >> 2) & 48u));
+                    const unsigned int mn_u = g < 4 ? (bv & 63u) : ((c >> 4) | ((bv >> 2) & 48u));
+                    HVX_Vector code = hi ? Q6_Vuw_vlsr_VuwR(qs_w[t], 4) : Q6_V_vand_VV(qs_w[t], v15);
+                    if constexpr (F == kq_encoding::q5_k) {
+                        const HVX_Vector hb = Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(qh_w[0], g), v1);
+                        code = Q6_V_vor_VV(code, Q6_Vw_vasl_VwR(hb, 4));
+                    }
+                    const HVX_Vector sv = hvx_f32(d * float(sc_u));
+                    const HVX_Vector mv = hvx_f32(dmin * float(mn_u));
+                    *reinterpret_cast<HVX_UVector *>(dst + g * 32) =
+                        Q6_Vsf_vsub_VsfVsf(Q6_Vsf_vmpy_VsfVsf(sv, Q6_Vsf_equals_Vw(code)), mv);
+                }
+            }
+        }
+    }
+}
+
 } // namespace hexagon
 } // namespace ftt

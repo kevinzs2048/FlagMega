@@ -1,5 +1,8 @@
 #include <ftt/arch/hexagon/gdn_hvx.h>
 #include <ftt/arch/hexagon/hc_fusion.h>
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+#include <ftt/arch/hexagon/hmx_w8a8.h>
+#endif
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "norm_stats" and call.variant == "local" %}
@@ -41,10 +44,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
         static ftt::dim_t ftt_row_stride, ftt_row_base;
         static ftt::dim_t ftt_result_offset[{{ call.outer_capacity }}]{% if call.use_mean %}, ftt_result_offset_square[{{ call.outer_capacity }}]{% endif %};
+        static ftt::dim_t ftt_res_min_off, ftt_res_max_off;
         if (!ftt_dense) {
             bool ok = true;
             ftt_row_base = ftt_source_at(0, 0);
             ftt_row_stride = {{ "ftt_source_at(1, 0) - ftt_row_base" if call.outer_capacity > 1 else (call.reduction_capacity ~ "LL") }};
+            ftt_res_min_off = 0x7fffffffLL;
+            ftt_res_max_off = -1LL;
             for (ftt::dim_t norm_outer_index = 0; ok && norm_outer_index < {{ call.outer_capacity }}LL; ++norm_outer_index) {
                 auto *const ftt_source = {{ call.source | cppexpr }};
                 ok = reinterpret_cast<const void *>(ftt_source) == reinterpret_cast<const void *>({{ call.source | cppexpr | replace("norm_outer_index", "0LL") }})
@@ -53,9 +59,15 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ok = ({{ call.source_active | cppexpr }})
                         && ftt_source_at(norm_outer_index, norm_reduction_offsets)
                                == ftt_row_base + norm_outer_index * ftt_row_stride + norm_reduction_offsets;
-                ftt_result_offset[norm_outer_index] = {{ call.result_offsets[0] | cppexpr }};
+                const ftt::dim_t ro0 = {{ call.result_offsets[0] | cppexpr }};
+                ftt_result_offset[norm_outer_index] = ro0;
+                if (ro0 < ftt_res_min_off) ftt_res_min_off = ro0;
+                if (ro0 > ftt_res_max_off) ftt_res_max_off = ro0;
 {% if call.use_mean %}
-                ftt_result_offset_square[norm_outer_index] = {{ call.result_offsets[1] | cppexpr }};
+                const ftt::dim_t ro1 = {{ call.result_offsets[1] | cppexpr }};
+                ftt_result_offset_square[norm_outer_index] = ro1;
+                if (ro1 < ftt_res_min_off) ftt_res_min_off = ro1;
+                if (ro1 > ftt_res_max_off) ftt_res_max_off = ro1;
 {% endif %}
             }
             ftt_dense = ok ? 1 : -1;
@@ -114,9 +126,18 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     && ftt_board.columns == {{ call.reduction_capacity }}LL && ftt_row_stride == {{ call.reduction_capacity }}LL) {
                     for (ftt::dim_t row = 0; row < {{ call.outer_capacity }}LL; ++row)
                         ftt_result[ftt_result_offset[row]] = ftt::store_as(ftt_result, ftt::hexagon::g_row_stats[row]);
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                    if (ftt_res_max_off >= ftt_res_min_off)
+                        ftt::hexagon::hmx_w8a8::l2_dirty_mark(ftt_result + ftt_res_min_off,
+                            uint64_t(ftt_res_max_off - ftt_res_min_off + 1) * sizeof(*ftt_result));
+#endif
                     return;
                 }
 {% endif %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+                    ftt_source + ftt_row_base, uint64_t({{ call.outer_capacity }}LL) * uint64_t(ftt_row_stride) * 4u);
+#endif
                 ftt::hexagon::parallel_for({{ call.outer_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
                     // Rows into L2 ahead, eight at a time (each row a DDR stream).
                     constexpr uint64_t ftt_row_bytes = uint64_t({{ call.reduction_capacity }}) * 4;
@@ -162,6 +183,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
                     }
                 });
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                if (ftt_res_max_off >= ftt_res_min_off)
+                    ftt::hexagon::hmx_w8a8::l2_dirty_mark(ftt_result + ftt_res_min_off,
+                        uint64_t(ftt_res_max_off - ftt_res_min_off + 1) * sizeof(*ftt_result));
+#endif
                 return;
             }
         }

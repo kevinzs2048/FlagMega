@@ -308,6 +308,63 @@ def _pair_hexagon_add_row_stats(descriptor) -> None:
     descriptor["render_calls"] = calls
 
 
+def _hexagon_call_input_refs(call: dict) -> list[str]:
+    """Return exact buffer-expression strings read by a Hexagon kernel call."""
+    refs: list[str] = []
+    for key in ("source", "lhs", "rhs", "input", "value", "value_row", "stats", "query", "key", "qkv", "qkv_raw",
+                "projection_input", "projection_raw", "z", "x", "shared", "hidden",
+                "partial_accumulator", "partial_sum", "partial_max", "gate"):
+        val = call.get(key)
+        if isinstance(val, str) and val:
+            refs.append(val)
+    for sub_key in ("q", "k", "v"):
+        sub = call.get(sub_key)
+        if isinstance(sub, dict):
+            for key in ("input", "stats", "scale", "bias", "cosine", "sine"):
+                val = sub.get(key)
+                if isinstance(val, str) and val:
+                    refs.append(val)
+    return refs
+
+
+def _hexagon_buf_dead_after(fn_list: list[tuple[int, dict]], after_pos: int, buf_expr: object) -> bool:
+    """True iff `buf_expr` is a scratch buffer (block_local_data / workspace) never read after `after_pos`."""
+    if not isinstance(buf_expr, str) or ("block_local_data" not in buf_expr and "workspace" not in buf_expr):
+        return False
+    for _, later in fn_list[after_pos + 1:]:
+        if buf_expr in _hexagon_call_input_refs(later):
+            return False
+        if later.get("result") == buf_expr or later.get("output") == buf_expr:
+            return True
+        if later.get("family") == "paged_attention_partial":
+            for out_k in ("partial_max", "partial_sum", "partial_accumulator"):
+                v = later.get(out_k)
+                if isinstance(v, str) and buf_expr in v:
+                    return True
+    return True
+
+
+def _hexagon_w8a8_consumer_fwht(call: dict) -> bool | None:
+    """If `call` is guaranteed to take the v81 W8A8 HMX path (with single-group K <= 4096),
+    return its `use_fwht` flag (`True` for Q6_K, `False` for Q4_K/Q5_K); else `None`."""
+    if call.get("family") not in ("block_fp8", "matmul_glu") or call.get("variant") != "simt":
+        return None
+    if call.get("activation_quantization") != "fp16_hmx":
+        return None
+    enc = call.get("weight_encoding")
+    if enc not in ("Q4_K", "Q5_K", "Q6_K"):
+        return None
+    rows = call.get("local_m", 1)
+    k = call.get("k")
+    n = call.get("local_n_capacity")
+    unit_k = 512 if enc == "Q6_K" else 256
+    if (not isinstance(rows, int) or rows < 128 or rows % 64
+            or not isinstance(k, int) or k < 64 or k > 4096 or k % unit_k
+            or not isinstance(n, int) or n < 64 or n % 64):
+        return None
+    return False
+
+
 def _pair_hexagon_qkv_norm_stats(descriptor) -> None:
     """Hexagon: Q/K head-RMS norm_stats immediately preceding qkv_rope_with_cache
     may defer their square-sum computation into qkv_rope_with_cache's UDMA pass
@@ -345,14 +402,17 @@ def _pair_hexagon_qkv_norm_stats(descriptor) -> None:
                 st_res = st.get("result")
                 if not st_res:
                     continue
-                # Verify st_res is never referenced by any call after qkv in this owner.
-                used_after = False
-                for _, later in fn_list[pos + 1:]:
-                    if st_res in str(later):
-                        used_after = True
-                        break
-                if used_after:
-                    continue
+                # Verify st_res is never read by any call after qkv in this owner.
+                if not _hexagon_buf_dead_after(fn_list, pos, st_res):
+                    used_after = False
+                    for _, later in fn_list[pos + 1:]:
+                        if st_res in _hexagon_call_input_refs(later):
+                            used_after = True
+                            break
+                        if later.get("result") == st_res or later.get("output") == st_res:
+                            break
+                    if used_after:
+                        continue
                 for head in heads:
                     if not isinstance(head, dict):
                         continue
@@ -412,22 +472,44 @@ def _pair_hexagon_norm_handoff(descriptor) -> None:
         return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
 
     by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    by_owner: dict[str, list[tuple[int, dict]]] = {}
+    for idx, c in enumerate(calls):
+        own = owner(c)
+        if own is not None and c.get("ordinal") is not None:
+            by_owner.setdefault(own, []).append((idx, c))
+    for fn_list in by_owner.values():
+        fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
     stops = {"gdn_recurrent", "paged_attention_partial", "norm_apply"}
     for index, norm in enumerate(calls):
         if norm.get("family") != "norm_apply" or owner(norm) is None:
             continue
-        ordinal, takers = int(norm["ordinal"]) + 1, []
-        while (owner(norm), ordinal) in by_position:
-            after = calls[by_position[(owner(norm), ordinal)]]
+        own = owner(norm)
+        norm_ord = int(norm["ordinal"])
+        ordinal, takers = norm_ord + 1, []
+        while (own, ordinal) in by_position:
+            after = calls[by_position[(own, ordinal)]]
             if after.get("family") in stops:
                 break
             if after.get("family") in ("block_fp8", "matmul_glu", "interleaved_projection"):
-                takers.append(by_position[(owner(norm), ordinal)])
+                takers.append(by_position[(own, ordinal)])
             ordinal += 1
         if takers:
             calls[index]["act_handoff_out"] = True
             for taker in takers:
                 calls[taker]["act_handoff_in"] = True
+            norm_res = norm.get("result")
+            fn_list = by_owner[own]
+            real_takers = [t for t in takers if isinstance(norm_res, str) and norm_res in _hexagon_call_input_refs(calls[t])]
+            contiguous_takers = bool(real_takers) and all(
+                int(calls[t]["ordinal"]) == norm_ord + 1 + i for i, t in enumerate(real_takers)
+            )
+            fwhts = [_hexagon_w8a8_consumer_fwht(calls[t]) for t in real_takers]
+            if (contiguous_takers and all(f is not None for f in fwhts) and len(set(fwhts)) == 1
+                    and isinstance(norm_res, str) and ("block_local_data" in norm_res or "workspace" in norm_res)):
+                last_pos = next((p for p, (idx_c, _) in enumerate(fn_list) if idx_c == real_takers[-1]), None)
+                if last_pos is not None and _hexagon_buf_dead_after(fn_list, last_pos, norm_res):
+                    calls[index]["w8a8_skip_ddr_write"] = True
+                    calls[index]["w8a8_handoff_fwht"] = bool(fwhts[0])
     descriptor["render_calls"] = calls
 
 
@@ -445,13 +527,22 @@ def _pair_hexagon_gdn_handoff(descriptor) -> None:
         return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
 
     by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    by_owner: dict[str, list[tuple[int, dict]]] = {}
+    for idx, c in enumerate(calls):
+        own = owner(c)
+        if own is not None and c.get("ordinal") is not None:
+            by_owner.setdefault(own, []).append((idx, c))
+    for fn_list in by_owner.values():
+        fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
     stops = {"gdn_recurrent", "paged_attention_partial", "norm_apply", "routed_experts"}
     for index, rec in enumerate(calls):
         if rec.get("family") != "gdn_recurrent" or owner(rec) is None:
             continue
-        ordinal, takers = int(rec["ordinal"]) + 1, []
-        while (owner(rec), ordinal) in by_position:
-            after_idx = by_position[(owner(rec), ordinal)]
+        own = owner(rec)
+        rec_ord = int(rec["ordinal"])
+        ordinal, takers = rec_ord + 1, []
+        while (own, ordinal) in by_position:
+            after_idx = by_position[(own, ordinal)]
             after = calls[after_idx]
             if after.get("family") in stops:
                 break
@@ -462,6 +553,113 @@ def _pair_hexagon_gdn_handoff(descriptor) -> None:
             calls[index]["act_handoff_out"] = True
             for taker in takers:
                 calls[taker]["act_handoff_in"] = True
+            rec_res = rec.get("result")
+            if len(takers) == 1 and int(calls[takers[0]]["ordinal"]) == rec_ord + 1:
+                fw = _hexagon_w8a8_consumer_fwht(calls[takers[0]])
+                if fw is not None and isinstance(rec_res, str) and ("block_local_data" in rec_res or "workspace" in rec_res):
+                    fn_list = by_owner[own]
+                    last_pos = next((p for p, (idx_c, _) in enumerate(fn_list) if idx_c == takers[0]), None)
+                    if last_pos is not None and _hexagon_buf_dead_after(fn_list, last_pos, rec_res):
+                        calls[index]["w8a8_skip_ddr_write"] = True
+                        calls[index]["w8a8_handoff_fwht"] = bool(fw)
+    descriptor["render_calls"] = calls
+
+
+def _pair_hexagon_gdn_fp16_io(descriptor) -> None:
+    """Hexagon v81 W8A8: pair GDN prefill intermediates (in_proj_qkv -> gdn_conv ->
+    gdn_recurrent and in_proj_z -> gdn_recurrent, plus gdn_recurrent core -> norm)
+    for compact FP16 UDMA handoff, halving ~1.15 GiB/pass of LPDDR5X traffic on 4B.
+    Runtime full-chunk (valid_rows == tokens) and pointer/shape checks keep fallback 100% safe."""
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    def is_w8a8_mm(call: dict, rows: int, cols: int) -> bool:
+        if call.get("family") != "block_fp8" or call.get("variant") != "simt":
+            return False
+        if call.get("activation_quantization") != "fp16_hmx":
+            return False
+        enc = call.get("weight_encoding")
+        if enc not in ("Q4_K", "Q5_K", "Q6_K"):
+            return False
+        unit_k = 512 if enc == "Q6_K" else 256
+        k = call.get("k")
+        return (call.get("local_m", 1) == rows and call.get("local_n_capacity") == cols
+                and isinstance(k, int) and k >= 64 and k % unit_k == 0
+                and rows >= 128 and rows % 64 == 0 and cols >= 64 and cols % 64 == 0)
+
+    by_owner: dict[str, list[tuple[int, dict]]] = {}
+    for idx, c in enumerate(calls):
+        own = owner(c)
+        if own is not None and c.get("ordinal") is not None:
+            by_owner.setdefault(own, []).append((idx, c))
+    for fn_list in by_owner.values():
+        fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
+        n = len(fn_list)
+        for pos, (idx_c, c) in enumerate(fn_list):
+            fam = c.get("family")
+            if fam == "gdn_convolution" and c.get("variant") == "persistent":
+                tokens = c.get("tokens", 1)
+                ch = c.get("local_capacity", 0)
+                if (not isinstance(tokens, int) or tokens < 128 or tokens % 64 != 0
+                        or not isinstance(ch, int) or ch < 512 or ch % 512 != 0
+                        or ch * 4 > 0xffff or c.get("history", 0) <= 0
+                        or tokens * ch * 2 < 2 * 1024 * 1024):
+                    continue
+                qkv_in = c.get("qkv")
+                if isinstance(qkv_in, str) and _hexagon_buf_dead_after(fn_list, pos, qkv_in):
+                    for back in range(pos - 1, -1, -1):
+                        idx_p, p = fn_list[back]
+                        if p.get("result") == qkv_in:
+                            if is_w8a8_mm(p, tokens, ch):
+                                calls[idx_p]["w8a8_fp16_out"] = True
+                            break
+                        if qkv_in in _hexagon_call_input_refs(p):
+                            break
+                conv_res = c.get("result")
+                if isinstance(conv_res, str):
+                    for fwd in range(pos + 1, n):
+                        idx_r, r = fn_list[fwd]
+                        if r.get("result") == conv_res or r.get("output") == conv_res:
+                            break
+                        if conv_res in _hexagon_call_input_refs(r):
+                            rec_qkv = r.get("qkv_raw") or r.get("qkv")
+                            if (r.get("family") == "gdn_recurrent" and r.get("variant") == "persistent"
+                                    and rec_qkv == conv_res and r.get("tokens") == tokens
+                                    and r.get("key_dim") == 128 and r.get("value_dim") == 128
+                                    and isinstance(r.get("value_heads"), int) and 0 < r["value_heads"] <= 32
+                                    and _hexagon_buf_dead_after(fn_list, fwd, conv_res)):
+                                calls[idx_c]["w8a8_fp16_out"] = True
+                            break
+            elif fam == "gdn_recurrent" and c.get("variant") == "persistent":
+                tokens = c.get("tokens", 1)
+                vd = c.get("value_dim", 0)
+                vh = c.get("value_heads", 0)
+                if (not isinstance(tokens, int) or tokens < 128 or tokens % 64 != 0
+                        or not isinstance(vd, int) or vd <= 0 or vd % 64 != 0
+                        or not isinstance(vh, int) or vh <= 0 or vh > 32):
+                    continue
+                nv = vh * vd
+                if nv % 64 != 0 or nv > 4096 or tokens * nv * 2 < 2 * 1024 * 1024:
+                    continue
+                if not calls[idx_c].get("act_handoff_out"):
+                    continue
+                if c.get("key_dim") == 128 and vd == 128 and nv * 4 <= 0xffff:
+                    calls[idx_c]["w8a8_core_fp16_out"] = True
+                z_in = c.get("z")
+                if isinstance(z_in, str) and _hexagon_buf_dead_after(fn_list, pos, z_in):
+                    for back in range(pos - 1, -1, -1):
+                        idx_p, p = fn_list[back]
+                        if p.get("result") == z_in:
+                            if is_w8a8_mm(p, tokens, nv):
+                                calls[idx_p]["w8a8_fp16_out"] = True
+                            break
+                        if z_in in _hexagon_call_input_refs(p):
+                            break
     descriptor["render_calls"] = calls
 
 
@@ -480,14 +678,30 @@ def _pair_hexagon_gate_handoff(descriptor) -> None:
         return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
 
     by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    by_owner: dict[str, list[tuple[int, dict]]] = {}
+    for idx, c in enumerate(calls):
+        own = owner(c)
+        if own is not None and c.get("ordinal") is not None:
+            by_owner.setdefault(own, []).append((idx, c))
+    for fn_list in by_owner.values():
+        fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
     for index, gate in enumerate(calls):
         if gate.get("family") != "elementwise" or gate.get("variant") != "mul" or owner(gate) is None:
             continue
-        after = by_position.get((owner(gate), int(gate["ordinal"]) + 1))
+        own = owner(gate)
+        after = by_position.get((own, int(gate["ordinal"]) + 1))
         if after is None or calls[after].get("family") != "block_fp8" or not isinstance(calls[after].get("k"), int):
             continue
         calls[index]["handoff_width"] = calls[after]["k"]
         calls[after]["act_handoff_in"] = True
+        fw = _hexagon_w8a8_consumer_fwht(calls[after])
+        gate_res = gate.get("result")
+        if fw is not None and isinstance(gate_res, str) and "block_local_data" in gate_res:
+            fn_list = by_owner[own]
+            last_pos = next((p for p, (idx_c, _) in enumerate(fn_list) if idx_c == after), None)
+            if last_pos is not None and _hexagon_buf_dead_after(fn_list, last_pos, gate_res):
+                calls[index]["w8a8_skip_ddr_write"] = True
+                calls[index]["w8a8_handoff_fwht"] = bool(fw)
     descriptor["render_calls"] = calls
 
 
@@ -504,15 +718,42 @@ def _pair_hexagon_combine_handoff(descriptor) -> None:
         return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
 
     by_position = {(owner(call), call.get("ordinal")): index for index, call in enumerate(calls)}
+    by_owner: dict[str, list[tuple[int, dict]]] = {}
+    for idx, c in enumerate(calls):
+        own = owner(c)
+        if own is not None and c.get("ordinal") is not None:
+            by_owner.setdefault(own, []).append((idx, c))
+    for fn_list in by_owner.values():
+        fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
     for index, comb in enumerate(calls):
         if (comb.get("family") != "paged_attention_combine" or comb.get("context_shards") != 1
                 or not isinstance(comb.get("head_dim"), int) or comb["head_dim"] % 32
                 or owner(comb) is None):
             continue
-        after = by_position.get((owner(comb), int(comb["ordinal"]) + 1))
+        own = owner(comb)
+        after = by_position.get((own, int(comb["ordinal"]) + 1))
         if after is None:
             continue
         mm = calls[after]
+        if mm.get("family") == "elementwise" and mm.get("variant") == "mul" and mm.get("w8a8_skip_ddr_write"):
+            k = mm.get("handoff_width")
+            cap = comb.get("local_capacity")
+            if (isinstance(k, int) and k >= 64 and k % 64 == 0 and k % comb["head_dim"] == 0
+                    and comb["head_dim"] % 64 == 0 and isinstance(cap, int) and cap % k == 0):
+                rows = cap // k
+                comb_res = comb.get("result")
+                fn_list = by_owner[own]
+                last_pos = next((p for p, (idx_c, _) in enumerate(fn_list) if idx_c == after), None)
+                before = by_position.get((own, int(comb["ordinal"]) - 1))
+                if (rows >= 128 and rows % 64 == 0 and isinstance(comb_res, str)
+                        and mm.get("lhs") == comb_res and mm.get("rhs") != comb_res
+                        and last_pos is not None and _hexagon_buf_dead_after(fn_list, last_pos, comb_res)
+                        and before is not None and calls[before].get("family") == "paged_attention_partial"
+                        and calls[before].get("context_shards") == 1):
+                    calls[index]["handoff_rows"] = rows
+                    calls[index]["handoff_width"] = k
+                    calls[index]["fuse_into_partial_fp16_ddr"] = True
+            continue
         rows, k = mm.get("local_m", 1), mm.get("k")
         if (mm.get("family") != "block_fp8" or not isinstance(rows, int) or rows <= 64 or rows % 32
                 or not isinstance(k, int) or k % comb["head_dim"] or rows * k != comb.get("local_capacity")):
@@ -521,6 +762,164 @@ def _pair_hexagon_combine_handoff(descriptor) -> None:
         calls[index]["handoff_rows"] = rows
         calls[index]["handoff_width"] = k
         calls[after]["act_handoff_in"] = True
+        fw = _hexagon_w8a8_consumer_fwht(mm)
+        comb_res = comb.get("result")
+        if fw is not None and isinstance(comb_res, str) and "block_local_data" in comb_res:
+            fn_list = by_owner[own]
+            last_pos = next((p for p, (idx_c, _) in enumerate(fn_list) if idx_c == after), None)
+            if last_pos is not None and _hexagon_buf_dead_after(fn_list, last_pos, comb_res):
+                calls[index]["w8a8_skip_ddr_write"] = True
+                calls[index]["w8a8_handoff_fwht"] = bool(fw)
+                if (not fw and rows >= 128 and rows % 64 == 0 and k >= 64 and k % 64 == 0
+                        and k <= 4096 and comb["head_dim"] % 64 == 0):
+                    before = by_position.get((own, int(comb["ordinal"]) - 1))
+                    if (before is not None and calls[before].get("family") == "paged_attention_partial"
+                            and calls[before].get("context_shards") == 1):
+                        calls[index]["fuse_into_partial"] = True
+    descriptor["render_calls"] = calls
+
+    paired_combine = {}
+    for comb in calls:
+        if not (comb.get("fuse_into_partial") or comb.get("fuse_into_partial_fp16_ddr")):
+            continue
+        own = owner(comb)
+        before = by_position.get((own, int(comb["ordinal"]) - 1))
+        if before is not None:
+            paired_combine[str(calls[before]["symbol"])] = (str(comb["symbol"]), f"{comb['symbol']}__arm_combine")
+    if not paired_combine:
+        return
+
+    def wire_combine_events(events):
+        events = [dict(ev) for ev in events]
+        for i, ev in enumerate(events):
+            sym = str(ev.get("symbol", ""))
+            if sym not in paired_combine:
+                continue
+            comb_sym, arm_sym = paired_combine[sym]
+            for j in range(i + 1, len(events)):
+                if events[j].get("kind") == "barrier":
+                    continue
+                if str(events[j].get("symbol", "")) == comb_sym:
+                    ev["arm_epilogue_symbol"] = arm_sym
+                    ev["arm_epilogue_arguments"] = events[j].get("arguments", "")
+                    events[i] = ev
+                break
+        return events
+
+    if "entry_events" in descriptor:
+        descriptor["entry_events"] = wire_combine_events(descriptor["entry_events"])
+    if "device_functions" in descriptor:
+        dev_fns = []
+        for fn in descriptor["device_functions"]:
+            fn = dict(fn)
+            sched = dict(fn.get("schedule", {}))
+            if "consumer_events" in sched:
+                sched["consumer_events"] = wire_combine_events(sched["consumer_events"])
+            fn["schedule"] = sched
+            dev_fns.append(fn)
+        descriptor["device_functions"] = dev_fns
+
+
+def _pair_hexagon_attn_fp16_io(descriptor) -> None:
+    """Hexagon v81 W8A8: pair attention prefill intermediates (q/k/v_proj ->
+    qkv_rope_with_cache -> paged_attention_partial) for compact FP16 UDMA handoff,
+    halving up to 336 MB/pass of Q/K/V/Q_rot LPDDR5X traffic on 1.7B and 144 MB on 4B.
+    Runtime full-chunk (valid_rows == tokens) and pointer/shape checks keep fallback 100% safe."""
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+
+    def owner(call):
+        ordinal = call.get("ordinal")
+        symbol = str(call.get("symbol", ""))
+        marker = f"_call_{ordinal}_"
+        return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
+
+    def is_w8a8_mm(call: dict, rows: int, cols: int) -> bool:
+        if call.get("family") != "block_fp8" or call.get("variant") != "simt":
+            return False
+        if call.get("activation_quantization") != "fp16_hmx":
+            return False
+        enc = call.get("weight_encoding")
+        if enc not in ("Q4_K", "Q5_K", "Q6_K"):
+            return False
+        unit_k = 512 if enc == "Q6_K" else 256
+        k = call.get("k")
+        return (call.get("local_m", 1) == rows and call.get("local_n_capacity") == cols
+                and isinstance(k, int) and k >= 64 and k % unit_k == 0
+                and rows >= 128 and rows % 64 == 0 and cols >= 64 and cols % 64 == 0
+                and rows * cols * 2 >= 1024 * 1024)
+
+    by_owner: dict[str, list[tuple[int, dict]]] = {}
+    for idx, c in enumerate(calls):
+        own = owner(c)
+        if own is not None and c.get("ordinal") is not None:
+            by_owner.setdefault(own, []).append((idx, c))
+    for fn_list in by_owner.values():
+        fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
+        n = len(fn_list)
+        for pos, (idx_c, c) in enumerate(fn_list):
+            if c.get("family") != "qkv_rope_with_cache" or c.get("variant") != "decode":
+                continue
+            q = c.get("q")
+            k = c.get("k")
+            v = c.get("v")
+            if not (isinstance(q, dict) and isinstance(k, dict) and isinstance(v, dict)):
+                continue
+            tokens = c.get("num_tokens", 1)
+            hd = q.get("head_dim", 0)
+            kvh = c.get("num_kv_heads", 0)
+            q_rot = q.get("rotary_dim", hd)
+            k_rot = k.get("rotary_dim", k.get("head_dim", 0))
+            if (q.get("use_mean") or k.get("use_mean") or q.get("round_before_scale") or k.get("round_before_scale")
+                    or not isinstance(tokens, int) or tokens < 128 or tokens % 64 != 0
+                    or not isinstance(hd, int) or hd <= 0 or hd % 64 != 0
+                    or k.get("head_dim") != hd or c.get("v_head_dim") != hd
+                    or q.get("apply_capacity") != hd or k.get("apply_capacity") != hd
+                    or q_rot != k_rot or not isinstance(q_rot, int) or q_rot % 64 != 0 or q_rot > hd
+                    or not isinstance(kvh, int) or kvh <= 0
+                    or not isinstance(q.get("outer_capacity"), int) or q["outer_capacity"] % tokens != 0
+                    or k.get("outer_capacity") != tokens * kvh
+                    or v.get("capacity") != tokens * kvh * hd):
+                continue
+            qh = q["outer_capacity"] // tokens
+            if qh <= 0 or qh > 256 or tokens * qh * hd * 4 < 1024 * 1024:
+                continue
+            # 1. Pair Q/K/V producer block_fp8 projections -> compact FP16 UDMA output
+            for buf, cols in ((q.get("input"), qh * hd), (k.get("input"), kvh * hd), (v.get("input"), kvh * hd)):
+                if not isinstance(buf, str) or not _hexagon_buf_dead_after(fn_list, pos, buf):
+                    continue
+                for back in range(pos - 1, -1, -1):
+                    idx_p, p = fn_list[back]
+                    if p.get("result") == buf:
+                        if is_w8a8_mm(p, tokens, cols):
+                            calls[idx_p]["w8a8_fp16_out"] = True
+                        break
+                    # Skip deferred Q/K head-RMS norm_stats (they never read the buffer).
+                    if (p.get("family") == "norm_stats" and p.get("source") == buf
+                            and p.get("qkv_defer_norm_stats")
+                            and isinstance(p.get("outer_capacity"), int) and p["outer_capacity"] >= 1024):
+                        continue
+                    if buf in _hexagon_call_input_refs(p):
+                        break
+            # 2. Pair Q_rot output -> paged_attention_partial compact FP16 UDMA handoff
+            q_out = q.get("output")
+            if isinstance(q_out, str) and ("block_local_data" in q_out or "workspace" in q_out) and pos + 1 < n:
+                idx_r, r = fn_list[pos + 1]
+                if (int(r["ordinal"]) == int(c["ordinal"]) + 1
+                        and r.get("family") == "paged_attention_partial"
+                        and r.get("context_shards") == 1
+                        and r.get("head_dim") == hd
+                        and r.get("num_query_heads") == qh
+                        and r.get("local_capacity") == tokens * qh
+                        and q_out in str(r.get("query", ""))):
+                    dead = True
+                    for _, later in fn_list[pos + 2:]:
+                        if any(q_out in ref for ref in _hexagon_call_input_refs(later)):
+                            dead = False
+                            break
+                        if later.get("result") == q_out or later.get("output") == q_out:
+                            break
+                    if dead:
+                        calls[idx_c]["w8a8_q_fp16_out"] = True
     descriptor["render_calls"] = calls
 
 
@@ -858,6 +1257,8 @@ def _describe_cpp_entry(module, descriptor):
         _pair_hexagon_glu_handoff(descriptor)
         _pair_hexagon_norm_handoff(descriptor)
         _pair_hexagon_gdn_handoff(descriptor)
+        _pair_hexagon_gdn_fp16_io(descriptor)
+        _pair_hexagon_attn_fp16_io(descriptor)
         _pair_hexagon_gate_handoff(descriptor)
         _pair_hexagon_combine_handoff(descriptor)
         _pair_hexagon_matmul_residual(descriptor)

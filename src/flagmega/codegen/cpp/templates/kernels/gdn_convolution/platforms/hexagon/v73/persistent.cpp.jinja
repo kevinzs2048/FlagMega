@@ -39,6 +39,12 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ok = ftt_source_at(t, c) == t * ftt_x_rows + c && ftt_result_at(t, c) == t * ftt_r_rows + c;
             ftt_dense = ok ? 1 : -1;
         }
+{% if call.w8a8_fp16_out | default(false) %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        if (ftt_dense > 0 && ftt_tokens == {{ call.tokens }}LL && ftt_r_rows == {{ call.local_capacity }}LL)
+            ftt::hexagon::hmx_w8a8::g_gdn_conv_fp16_out_arm = true;
+#endif
+{% endif %}
         if (ftt_dense > 0
             && ftt::hexagon::gdn_conv_decode<{{ call.history }}, {{ "true" if call.current_first else "false" }},
                    {{ "true" if call.round_products else "false" }}, {{ "true" if call.round_before_activation else "false" }}>(

@@ -52,6 +52,165 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     (void)qkv_cache_physical_block;
     bool ftt_qkv_flushed = false;
     (void)ftt_qkv_flushed;
+    bool ftt_qkv_all_done = false;
+{% set ftt_q_rot = call.q.rotary_dim | default(call.q.head_dim) %}
+{% set ftt_k_rot = call.k.rotary_dim | default(call.k.head_dim) %}
+{% if not call.q.use_mean and not call.k.use_mean and not call.q.round_before_scale and not call.k.round_before_scale
+      and call.q.head_dim == call.k.head_dim and call.q.head_dim == call.v_head_dim
+      and call.q.head_dim % 64 == 0 and call.q.apply_capacity == call.q.head_dim and call.k.apply_capacity == call.k.head_dim
+      and ftt_q_rot == ftt_k_rot and ftt_q_rot % 64 == 0 and ftt_q_rot <= call.q.head_dim
+      and call.num_tokens >= 64 and call.num_tokens % 4 == 0
+      and call.q.outer_capacity % call.num_tokens == 0
+      and call.k.outer_capacity == call.num_tokens * call.num_kv_heads
+      and call.v.capacity == call.num_tokens * call.num_kv_heads * call.v_head_dim %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_HEXAGON_KV_TOKEN_MAJOR)
+    {
+        auto *const fq_in = {{ call.q.input | cppexpr }};
+        auto *const fq_st = {{ call.q.stats | cppexpr }};
+        auto *const fq_sc = {{ call.q.scale | cppexpr }};
+        auto *const fq_bi = {{ call.q.bias | cppexpr }};
+        auto *const fq_cs = {{ call.q.cosine | cppexpr }};
+        auto *const fq_sn = {{ call.q.sine | cppexpr }};
+        auto *const fq_out = {{ call.q.output | cppexpr }};
+        auto *const fk_in = {{ call.k.input | cppexpr }};
+        auto *const fk_st = {{ call.k.stats | cppexpr }};
+        auto *const fk_sc = {{ call.k.scale | cppexpr }};
+        auto *const fk_bi = {{ call.k.bias | cppexpr }};
+        auto *const fk_cs = {{ call.k.cosine | cppexpr }};
+        auto *const fk_sn = {{ call.k.sine | cppexpr }};
+        auto *const fv_in = {{ call.v.input | cppexpr }};
+        if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fq_in)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fq_st)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fq_sc)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fq_bi)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fq_cs)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fq_sn)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fq_out)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fk_in)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fk_st)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fk_sc)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fk_bi)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fk_cs)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fk_sn)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(fv_in)>>, float>
+                      && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_kv_cache)>>, _Float16>) {
+            constexpr ftt::dim_t f_dim = {{ call.q.head_dim }}LL, f_rot = {{ ftt_q_rot }}LL;
+            constexpr ftt::dim_t f_qh = {{ call.q.outer_capacity // call.num_tokens }}LL;
+            constexpr ftt::dim_t f_kvh = {{ call.num_kv_heads }}LL;
+            static int f_checked;  // 0 unchecked, 1 ok, -1 no
+            static bool f_q_bias, f_k_bias;
+            static ftt::dim_t f_qin0, f_qdst0, f_qsq0, f_cos0, f_cos_step, f_kin0, f_ksq0, f_vin0;
+            if (!f_checked) {
+                bool ok = true;
+                f_q_bias = false; f_k_bias = false;
+                for (ftt::dim_t e = 0; e < f_dim; ++e) {
+                    if (fq_bi[e] != 0.0f) f_q_bias = true;
+                    if (fk_bi[e] != 0.0f) f_k_bias = true;
+                }
+                // Check Q linear layout
+                {
+                    ftt::dim_t qkv_q_outer_index = 0, qkv_q_element_offsets = 0;
+                    f_qin0 = {{ call.q.input_offset | cppexpr }};
+                    f_qdst0 = {{ call.q.output_offset | cppexpr }};
+                    f_qsq0 = {{ call.q.stats_square_sum_offset | cppexpr }};
+                    f_cos0 = {{ call.q.cosine_offset | cppexpr }};
+                    qkv_q_outer_index = f_qh;
+                    f_cos_step = ({{ call.q.cosine_offset | cppexpr }}) - f_cos0;
+                    for (qkv_q_outer_index = 0; ok && qkv_q_outer_index < {{ call.q.outer_capacity }}LL; ++qkv_q_outer_index) {
+                        ok = ({{ call.q.compute_active | cppexpr }}) && ({{ call.q.stats_active | cppexpr }})
+                            && ({{ call.q.stats_square_sum_offset | cppexpr }}) == f_qsq0 + qkv_q_outer_index;
+                        const ftt::dim_t exp_cos = f_cos0 + (qkv_q_outer_index / f_qh) * f_cos_step;
+                        for (qkv_q_element_offsets = 0; ok && qkv_q_element_offsets < f_dim; ++qkv_q_element_offsets) {
+                            const ftt::dim_t e = qkv_q_element_offsets;
+                            const ftt::dim_t partner = e < f_rot ? (e < f_rot / 2 ? e + f_rot / 2 : e - f_rot / 2) : e;
+                            ok = ({{ call.q.apply_active | cppexpr }}) && ({{ call.q.output_active | cppexpr }}) && ({{ call.q.writer_active | cppexpr }})
+                                && ({{ call.q.input_offset | cppexpr }}) == f_qin0 + qkv_q_outer_index * f_dim + e
+                                && ({{ call.q.partner_offset | cppexpr }}) == f_qin0 + qkv_q_outer_index * f_dim + partner
+                                && ({{ call.q.output_offset | cppexpr }}) == f_qdst0 + qkv_q_outer_index * f_dim + e
+                                && ({{ call.q.scale_offset | cppexpr }}) == e && ({{ call.q.bias_offset | cppexpr }}) == e
+                                && ({{ call.q.partner_scale_offset | cppexpr }}) == partner && ({{ call.q.partner_bias_offset | cppexpr }}) == partner
+                                && ({{ call.q.dimension | cppexpr }}) == e
+                                && (e >= f_rot || (({{ call.q.cosine_offset | cppexpr }}) == exp_cos + e && ({{ call.q.sine_offset | cppexpr }}) == exp_cos + e));
+                        }
+                    }
+                }
+                // Check K linear layout
+                if (ok) {
+                    ftt::dim_t qkv_k_outer_index = 0, qkv_k_element_offsets = 0;
+                    f_kin0 = {{ call.k.input_offset | cppexpr }};
+                    f_ksq0 = {{ call.k.stats_square_sum_offset | cppexpr }};
+                    for (qkv_k_outer_index = 0; ok && qkv_k_outer_index < {{ call.k.outer_capacity }}LL; ++qkv_k_outer_index) {
+                        ok = ({{ call.k.compute_active | cppexpr }}) && ({{ call.k.stats_active | cppexpr }})
+                            && ({{ call.k.stats_square_sum_offset | cppexpr }}) == f_ksq0 + qkv_k_outer_index
+                            && ({{ call.k.cache_token | cppexpr }}) == (qkv_k_outer_index / f_kvh)
+                            && ({{ call.k_cache_head | cppexpr }}) == (qkv_k_outer_index % f_kvh);
+                        const ftt::dim_t exp_cos = f_cos0 + (qkv_k_outer_index / f_kvh) * f_cos_step;
+                        for (qkv_k_element_offsets = 0; ok && qkv_k_element_offsets < f_dim; ++qkv_k_element_offsets) {
+                            const ftt::dim_t e = qkv_k_element_offsets;
+                            const ftt::dim_t partner = e < f_rot ? (e < f_rot / 2 ? e + f_rot / 2 : e - f_rot / 2) : e;
+                            ok = ({{ call.k.apply_active | cppexpr }}) && ({{ call.k.writer_active | cppexpr }})
+                                && ({{ call.k.input_offset | cppexpr }}) == f_kin0 + qkv_k_outer_index * f_dim + e
+                                && ({{ call.k.partner_offset | cppexpr }}) == f_kin0 + qkv_k_outer_index * f_dim + partner
+                                && ({{ call.k.scale_offset | cppexpr }}) == e && ({{ call.k.bias_offset | cppexpr }}) == e
+                                && ({{ call.k.partner_scale_offset | cppexpr }}) == partner && ({{ call.k.partner_bias_offset | cppexpr }}) == partner
+                                && ({{ call.k.dimension | cppexpr }}) == e
+                                && (e >= f_rot || (({{ call.k.cosine_offset | cppexpr }}) == exp_cos + e && ({{ call.k.sine_offset | cppexpr }}) == exp_cos + e));
+                        }
+                    }
+                }
+                // Check V linear layout
+                if (ok) {
+                    ftt::dim_t qkv_v_offsets = 0;
+                    f_vin0 = {{ call.v.input_offset | cppexpr }};
+                    constexpr ftt::dim_t f_v_tok = f_kvh * f_dim;
+                    for (qkv_v_offsets = 0; ok && qkv_v_offsets < {{ call.v.capacity }}LL; ++qkv_v_offsets) {
+                        ok = ({{ call.v.active | cppexpr }}) && ({{ call.v.compute_active | cppexpr }}) && ({{ call.v.writer_active | cppexpr }})
+                            && ({{ call.v.input_offset | cppexpr }}) == f_vin0 + qkv_v_offsets
+                            && ({{ call.v.cache_token | cppexpr }}) == (qkv_v_offsets / f_v_tok)
+                            && ({{ call.v_cache_head | cppexpr }}) == ((qkv_v_offsets / f_dim) % f_kvh)
+                            && ({{ call.v_cache_dim | cppexpr }}) == (qkv_v_offsets % f_dim);
+                    }
+                }
+                f_checked = ok ? 1 : -1;
+            }
+            if (f_checked > 0 && fq_cs == fk_cs && fq_sn == fk_sn) {
+                bool q_inl = false, k_inl = false;
+                int q_slot = -1, k_slot = -1;
+                for (int si = 0; si < 2; ++si) {
+                    auto &e = ftt::hexagon::g_qkv_defer_stats[si];
+                    if (e.stats_dst == fq_st + f_qsq0 && e.src == fq_in + f_qin0
+                        && e.rows == {{ call.q.outer_capacity }}LL && e.cols == f_dim) {
+                        q_inl = true; q_slot = si;
+                    } else if (e.stats_dst == fk_st + f_ksq0 && e.src == fk_in + f_kin0
+                               && e.rows == {{ call.k.outer_capacity }}LL && e.cols == f_dim) {
+                        k_inl = true; k_slot = si;
+                    }
+                }
+                const bool want_q_fp16 = {{ "true" if call.w8a8_q_fp16_out | default(false) else "false" }}
+                                         && (ftt::hexagon::valid_rows({{ call.num_tokens }}LL) == {{ call.num_tokens }}LL);
+                if (ftt::hexagon::hmx_w8a8::qkv_rope_udma_qkv_impl<int(f_dim), int(f_rot)>(
+                        fq_in + f_qin0, fq_st + f_qsq0, fq_sc, fq_bi, fq_out + f_qdst0,
+                        f_qh, {{ call.q.epsilon }}f, f_q_bias, q_inl,
+                        fk_in + f_kin0, fk_st + f_ksq0, fk_sc, fk_bi,
+                        f_kvh, {{ call.k.epsilon }}f, f_k_bias, k_inl,
+                        fv_in + f_vin0,
+                        fq_cs + f_cos0, fq_sn + f_cos0, f_cos_step,
+                        ftt_kv_cache, reinterpret_cast<const int *>(ftt_block_table),
+                        qkv_cache_position, {{ call.layer_id | cppexpr }}, {{ call.num_layers }}LL, {{ call.block_size }}LL,
+                        {{ call.num_tokens }}LL, want_q_fp16)) {
+                    if (q_slot >= 0) ftt::hexagon::g_qkv_defer_stats[q_slot].stats_dst = nullptr;
+                    if (k_slot >= 0) ftt::hexagon::g_qkv_defer_stats[k_slot].stats_dst = nullptr;
+                    ftt_qkv_all_done = true;
+                }
+            }
+        }
+    }
+#endif
+{% endif %}
+    if (!ftt_qkv_all_done) {
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        ftt::hexagon::hmx_w8a8::g_kv_udma_clean = false;
+#endif
 {% for head in (call.q, call.k) %}
 {% set prefix = "qkv_q" if loop.first else "qkv_k" %}
     {
@@ -637,6 +796,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
         }
 {{ entry.parallel_loop_end() }}
+    }
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (!ftt_qkv_all_done) {
+        ftt::hexagon::hmx_w8a8::ddr_bypass_reset();
+        ftt::hexagon::hmx_w8a8::g_kv_udma_clean = false;
+    }
+#endif
     }
 {# One owner publishes the cache position (the call's first token), and
    advances the sequence length by the call's tokens only after the final

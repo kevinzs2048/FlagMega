@@ -45,6 +45,12 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if call.act_handoff_in | default(false) %}
         ftt::hexagon::g_act_handoff.consume = ftt_direct > 0;  // the GLU before may have left the rows packed
 {% endif %}
+{% if call.w8a8_fp16_out | default(false) %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        ftt::hexagon::hmx_w8a8::g_fp16_out_arm = (ftt_direct > 0) && (ftt_direct_stride == {{ call.local_n_capacity }}LL)
+                                                 && (ftt::hexagon::valid_rows({{ rows }}LL) == {{ rows }}LL);
+#endif
+{% endif %}
         if (ftt_direct > 0 && ftt::hexagon::{{ ftt_pfx }}hmx_rows<{{ ftt_targ }}{{ call.k }}, {{ rows }}>(ftt_source_at,
                 [&](ftt::dim_t local_n_offsets) { const ftt::dim_t native_m = 0, linear_row = 0; (void)native_m; (void)linear_row;
                     return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); },

@@ -232,6 +232,7 @@ extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags;
 extern "C" __attribute__((weak)) int ftt_hexagon_chain_flags = 0;
 extern "C" __attribute__((weak)) unsigned int ftt_hexagon_panel_tag = 0;
 extern "C" __attribute__((weak)) uintptr_t ftt_hexagon_panel_base = 0;
+extern "C" __attribute__((weak)) void ftt_hexagon_ddr_bypass_reset(void);
 extern "C" int main(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *out, int out_len,
                                        unsigned long long *us) {
@@ -290,8 +291,10 @@ extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsi
     // buffers) so the entry reads what the CPU wrote and the CPU, and any other
     // session on this DSP, sees everything the entry wrote.
     if (status == 0) status = _ftt_hexagon_power_vote();
-    if (status == 0 && !(ftt_hexagon_chain_flags & 1))
+    if (status == 0 && !(ftt_hexagon_chain_flags & 1)) {
         qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+        if (ftt_hexagon_ddr_bypass_reset) ftt_hexagon_ddr_bypass_reset();
+    }
     if (status == 0) {
         if ((ftt_hexagon_launch_flags & ftt::hexagon::FTT_SPEC_COMMIT_FLAG) != 0) {
             const int accepted = (ftt_hexagon_launch_flags >> 4) & 0x3ff;

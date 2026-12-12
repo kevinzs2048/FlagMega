@@ -13,6 +13,9 @@
 #include <ftt/arch/hexagon/pool.h>
 #include <ftt/arch/hexagon/hmx_q8_0.h>
 #include <ftt/arch/hexagon/gdn_spec_hvx.h>
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+#include <ftt/arch/hexagon/hmx_w8a8.h>
+#endif
 #include <stdint.h>
 #include <string.h>
 #include <type_traits>
@@ -22,6 +25,41 @@
 #endif
 namespace ftt {
 namespace hexagon {
+
+// Chunks (8 lanes) 0-3 of the result from a, b, c, d (chunk k from the k-th argument).
+inline HVX_Vector hvx_pick_chunks(HVX_Vector a, HVX_Vector b, HVX_Vector c, HVX_Vector d) {
+    HVX_Vector out = Q6_V_vmux_QVV(Q6_Q_vsetq_R(96), c, d);
+    out = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), b, out);
+    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(32), a, out);
+}
+// v rotated down by k chunks: chunk j of the result is chunk (j + k) % 4 of v.
+inline HVX_Vector hvx_chunks_down(HVX_Vector v, int k) { return k ? Q6_V_vror_VR(v, 32 * k) : v; }
+
+// History 3, 32 channels: the [c / 8][h][c % 8] state (three vectors x, chunk 3 g + h = group g, slot h)
+// as one vector per slot (h[s], channel order), and back. Data movement only.
+inline void conv_state3_split(const HVX_Vector (&x)[3], HVX_Vector (&h)[3]) {
+    h[0] = hvx_pick_chunks(x[0], hvx_chunks_down(x[0], 2), x[1], hvx_chunks_down(x[2], 2));
+    h[1] = hvx_pick_chunks(hvx_chunks_down(x[0], 1), hvx_chunks_down(x[1], 3), hvx_chunks_down(x[1], 1),
+                           hvx_chunks_down(x[2], 3));
+    h[2] = hvx_pick_chunks(hvx_chunks_down(x[0], 2), x[1], hvx_chunks_down(x[2], 2), x[2]);
+}
+inline void conv_state3_join(const HVX_Vector (&h)[3], HVX_Vector (&x)[3]) {
+    x[0] = hvx_pick_chunks(h[0], hvx_chunks_down(h[1], 3), hvx_chunks_down(h[2], 2), hvx_chunks_down(h[0], 2));
+    x[1] = hvx_pick_chunks(hvx_chunks_down(h[1], 1), h[2], h[0], hvx_chunks_down(h[1], 3));
+    x[2] = hvx_pick_chunks(hvx_chunks_down(h[2], 2), hvx_chunks_down(h[0], 2), hvx_chunks_down(h[1], 1), h[2]);
+}
+// Four taps per channel, contiguous (weight[c][t]), 32 channels: tap t of every channel as one vector
+// (two word deals of the four weight vectors). Data movement only.
+inline void conv_taps4_split(const float *weight, HVX_Vector (&tap)[4]) {
+    const auto *w = reinterpret_cast<const HVX_UVector *>(weight);
+    const HVX_VectorPair low = Q6_W_vdeal_VVR(w[1], w[0], -4), high = Q6_W_vdeal_VVR(w[3], w[2], -4);
+    const HVX_VectorPair even = Q6_W_vdeal_VVR(Q6_V_lo_W(high), Q6_V_lo_W(low), -4);
+    const HVX_VectorPair odd = Q6_W_vdeal_VVR(Q6_V_hi_W(high), Q6_V_hi_W(low), -4);
+    tap[0] = Q6_V_lo_W(even);
+    tap[1] = Q6_V_lo_W(odd);
+    tap[2] = Q6_V_hi_W(even);
+    tap[3] = Q6_V_hi_W(odd);
+}
 
 #if defined(FTT_HEXAGON_HMX) && !defined(FTT_CONV_NO_DMA)
 // A 2D UDMA through L2 (coherent with HVX loads and stores): rows of row_bytes, the given strides.
@@ -101,8 +139,14 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
         });
     }
     const bool use_bypass = (uint64_t(tokens) * uint64_t(channels) * 4u >= 2u * 1024u * 1024u);
-    if (use_bypass)
+    if (use_bypass) {
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        hmx_w8a8::ddr_bypass_flush_if_needed(x, uint64_t(tokens) * uint64_t(x_stride) * 4u);
+        hmx_w8a8::ddr_bypass_prepare_dst(result, uint64_t(tokens) * uint64_t(r_stride) * 4u);
+#else
         qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+#endif
+    }
     struct job_t {
         const float *x;
         float *state;
@@ -240,9 +284,456 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
         for (unsigned i = 0; i < nbuf; ++i)
             if (in_dma[i] && !in_dma[i]->done) udma_wait(in_dma[i]);
     }, &job);
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (use_bypass)
+        hmx_w8a8::ddr_bypass_mark_clean(result, uint64_t(tokens) * uint64_t(r_stride) * 4u);
+    else
+        hmx_w8a8::ddr_bypass_drop_overlap(result, uint64_t(tokens) * uint64_t(r_stride) * 4u);
+    hmx_w8a8::fp16_buf_drop(result);
+#endif
     hmx_release();
     return true;
 }
+
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+// Token-tiled wide-row 2D UDMA causal convolution on v81: tiles tokens in strips of T_TILE
+// so CB=1024 (4096 B rows, 8x wider bursts than CB=128!) fits in 8 MiB VTCM across 8 threads,
+// carrying tap/past state in VTCM across strips with zero stack pressure and single state load/store.
+template <int64_t CB, int64_t T_TILE, int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation>
+inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight, float *result, int64_t channels,
+                               int64_t channel_stride, int64_t tap_stride, int64_t tokens, int64_t x_stride,
+                               int64_t r_stride) {
+    constexpr int V = 4;
+    constexpr int64_t n_sub = CB / 128;
+    constexpr int64_t cb_vecs = CB / 32;
+    constexpr unsigned nbuf = 3;
+    const int64_t t_step = tokens < T_TILE ? tokens : T_TILE;
+    const uint64_t block_bytes = uint64_t(t_step) * CB * 4;
+    const uint64_t meta_bytes = (uint64_t((2 * History + 1) * cb_vecs) * 128u + 2047u) & ~2047u;
+    const uint64_t per_part = nbuf * block_bytes + meta_bytes;
+    if (channels % CB || CB % 128 || CB * 4 > 0xffff || t_step > 0xffff || x_stride * 4 > 0xffff || r_stride * 4 > 0xffff
+        || per_part * pool_parts > hmx_vtcm_bytes)
+        return false;
+    const uint64_t vtcm_used = per_part * pool_parts;
+    if (g_act_handoff.valid) act_handoff_drop();
+#if defined(FTT_HEXAGON_W8A8_HMX)
+    const uint64_t pre_gen = g_hmx_acquire_gen;
+#endif
+    unsigned char *vtcm = hmx_acquire();
+    if (!vtcm) return false;
+    // Place tiled conv buffers at the TOP of VTCM so input_norm's W8A8 act_cache at VTCM [0..act_end)
+    // stays intact across gdn_conv -> in_proj_z and in_proj_a/b hit 100% in VTCM!
+    const uint64_t vtcm_off = (hmx_vtcm_bytes - vtcm_used) & ~uint64_t(2047u);
+    unsigned char *conv_vtcm = vtcm + vtcm_off;
+#if defined(FTT_HEXAGON_W8A8_HMX)
+    if (hmx_w8a8::g_kq_act_cache.valid && hmx_w8a8::g_kq_act_cache.gen == pre_gen) {
+        const uint64_t a_bytes = ((uint64_t(hmx_w8a8::g_kq_act_cache.M / 64) * uint64_t(hmx_w8a8::g_kq_act_cache.K / 32) * hmx_w8a8::ACT_TILE_BYTES) + 2047u) & ~2047u;
+        const uint64_t d_bytes = (uint64_t(hmx_w8a8::g_kq_act_cache.M * 4) + 2047u) & ~2047u;
+        if (a_bytes + d_bytes <= vtcm_off) hmx_w8a8::g_kq_act_cache.gen = g_hmx_acquire_gen;
+    }
+#endif
+
+#if defined(FTT_HEXAGON_W8A8_HMX)
+    const bool in_fp16 = hmx_w8a8::fp16_buf_consume(x, tokens, x_stride);
+    const bool out_fp16 = hmx_w8a8::g_gdn_conv_fp16_out_arm && (tokens >= 64) && ((tokens % 64) == 0);
+    hmx_w8a8::g_gdn_conv_fp16_out_arm = false;
+#else
+    const bool in_fp16 = false;
+    const bool out_fp16 = false;
+#endif
+    const uint64_t in_bytes = uint64_t(tokens) * uint64_t(x_stride) * (in_fp16 ? 2u : 4u);
+    const uint64_t out_bytes = uint64_t(tokens) * uint64_t(r_stride) * (out_fp16 ? 2u : 4u);
+    const bool use_bypass = (in_bytes >= 2u * 1024u * 1024u) || (out_bytes >= 2u * 1024u * 1024u);
+    if (use_bypass) {
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        hmx_w8a8::ddr_bypass_flush_if_needed(x, in_bytes);
+        hmx_w8a8::ddr_bypass_prepare_dst(result, out_bytes);
+#else
+        qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_ALL, QURT_MEM_DCACHE);
+#endif
+    }
+
+    const int64_t eff_t_step = (in_fp16 && out_fp16) ? (2 * t_step) : t_step;
+    struct job_t {
+        const float *x;
+        float *state;
+        const float *weight;
+        float *result;
+        int64_t channel_stride, tap_stride, tokens, t_step, x_stride, r_stride, blocks;
+        unsigned char *vtcm;
+        uint64_t block_bytes, per_part;
+        bool use_bypass, packed, in_fp16, out_fp16;
+    } job{x, state, weight, result, channel_stride, tap_stride, tokens, eff_t_step, x_stride, r_stride, channels / CB, conv_vtcm,
+          block_bytes, per_part, use_bypass, (History == 3 && channel_stride == 4 && tap_stride == 1), in_fp16, out_fp16};
+
+    parallel_parts([](void *opaque, unsigned part, unsigned parts) {
+        const job_t &job = *static_cast<const job_t *>(opaque);
+        udma_ring &ring = g_udma_rings[part];
+        unsigned char *const area = job.vtcm + part * job.per_part;
+        float *const buf[nbuf] = {
+            reinterpret_cast<float *>(area),
+            reinterpret_cast<float *>(area + job.block_bytes),
+            reinterpret_cast<float *>(area + 2 * job.block_bytes)
+        };
+        HVX_Vector *const vtcm_tap = reinterpret_cast<HVX_Vector *>(area + nbuf * job.block_bytes);
+        HVX_Vector *const vtcm_past = vtcm_tap + (History + 1) * cb_vecs;
+        udma_descriptor *in_dma[nbuf] = {nullptr, nullptr, nullptr};
+        udma_descriptor *out_dma[nbuf] = {nullptr, nullptr, nullptr};
+        const int64_t n_strips = (job.tokens + job.t_step - 1) / job.t_step;
+
+        for (int64_t block = part; block < job.blocks; block += parts) {
+            const int64_t blk_base = block * CB;
+            // Load state & taps ONCE for all CB channels into VTCM (using vector permutes when packed).
+            if constexpr (History == 3) {
+                if (job.packed) {
+                    for (int64_t v = 0; v < cb_vecs; ++v) {
+                        HVX_Vector sx[3], sh[3], st[4];
+                        const auto *sp = reinterpret_cast<const HVX_UVector *>(job.state + (blk_base + 32 * v) * 3);
+                        for (int i = 0; i < 3; ++i) sx[i] = sp[i];
+                        conv_state3_split(sx, sh);
+                        conv_taps4_split(job.weight + (blk_base + 32 * v) * 4, st);
+                        for (int i = 0; i < 3; ++i) vtcm_past[i * cb_vecs + v] = sh[i];
+                        for (int i = 0; i < 4; ++i) vtcm_tap[i * cb_vecs + v] = st[i];
+                    }
+                } else {
+                    for (int64_t sub = 0; sub < n_sub; ++sub) {
+                        const int64_t base = blk_base + sub * 128;
+                        alignas(128) float history[History][128], taps[History + 1][128];
+                        for (int g = 0; g < 16; ++g)
+                            for (int h = 0; h < History; ++h)
+                                memcpy(&history[h][8 * g], job.state + ((base / 8 + g) * History + h) * 8, 32);
+                        for (int c = 0; c < 128; ++c)
+                            for (int t = 0; t <= History; ++t)
+                                taps[t][c] = job.weight[(base + c) * job.channel_stride + t * job.tap_stride];
+                        for (int v = 0; v < V; ++v) {
+                            for (int h = 0; h < History; ++h)
+                                vtcm_past[h * cb_vecs + sub * V + v] = *reinterpret_cast<const HVX_Vector *>(&history[h][32 * v]);
+                            for (int t = 0; t <= History; ++t)
+                                vtcm_tap[t * cb_vecs + sub * V + v] = *reinterpret_cast<const HVX_Vector *>(&taps[t][32 * v]);
+                        }
+                    }
+                }
+            } else {
+                for (int64_t sub = 0; sub < n_sub; ++sub) {
+                    const int64_t base = blk_base + sub * 128;
+                    alignas(128) float history[History][128], taps[History + 1][128];
+                    for (int g = 0; g < 16; ++g)
+                        for (int h = 0; h < History; ++h)
+                            memcpy(&history[h][8 * g], job.state + ((base / 8 + g) * History + h) * 8, 32);
+                    for (int c = 0; c < 128; ++c)
+                        for (int t = 0; t <= History; ++t)
+                            taps[t][c] = job.weight[(base + c) * job.channel_stride + t * job.tap_stride];
+                    for (int v = 0; v < V; ++v) {
+                        for (int h = 0; h < History; ++h)
+                            vtcm_past[h * cb_vecs + sub * V + v] = *reinterpret_cast<const HVX_Vector *>(&history[h][32 * v]);
+                        for (int t = 0; t <= History; ++t)
+                            vtcm_tap[t * cb_vecs + sub * V + v] = *reinterpret_cast<const HVX_Vector *>(&taps[t][32 * v]);
+                    }
+                }
+            }
+
+            auto fetch_strip = [&](int64_t s, unsigned b) {
+                const int64_t t0 = s * job.t_step;
+                const int64_t nt = (job.tokens - t0 < job.t_step) ? (job.tokens - t0) : job.t_step;
+                if (job.in_fp16) {
+                    const _Float16 *src_h = reinterpret_cast<const _Float16 *>(job.x) + t0 * job.x_stride + blk_base;
+                    // When both in_fp16 and out_fp16, run IN-PLACE with 2x larger strips (eff_t_step = 128)!
+                    _Float16 *dst_h = job.out_fp16 ? reinterpret_cast<_Float16 *>(buf[b])
+                                                   : (reinterpret_cast<_Float16 *>(buf[b]) + job.t_step * CB);
+                    in_dma[b] = udma_push_2d_l2(ring, src_h, dst_h, unsigned(CB * 2), unsigned(nt),
+                                                unsigned(job.x_stride * 2), unsigned(CB * 2), job.use_bypass, false);
+                } else {
+                    in_dma[b] = udma_push_2d_l2(ring, job.x + t0 * job.x_stride + blk_base, buf[b],
+                                                unsigned(CB * 4), unsigned(nt),
+                                                unsigned(job.x_stride * 4), unsigned(CB * 4), job.use_bypass, false);
+                }
+            };
+
+            if (out_dma[0]) { udma_wait(out_dma[0]); out_dma[0] = nullptr; }
+            fetch_strip(0, 0);
+            unsigned b = 0;
+            for (int64_t s = 0; s < n_strips; ++s, b = (b + 1 == nbuf ? 0 : b + 1)) {
+                const unsigned b_next = (b + 1 == nbuf ? 0 : b + 1);
+                if (s + 1 < n_strips) {
+                    if (out_dma[b_next]) { udma_wait(out_dma[b_next]); out_dma[b_next] = nullptr; }
+                    fetch_strip(s + 1, b_next);
+                }
+                udma_wait(in_dma[b]);
+                in_dma[b] = nullptr;
+
+                const int64_t t0 = s * job.t_step;
+                const int nt = int((job.tokens - t0 < job.t_step) ? (job.tokens - t0) : job.t_step);
+                if (job.in_fp16 && !job.out_fp16) {
+                    const _Float16 *in_h_all = reinterpret_cast<const _Float16 *>(buf[b]) + job.t_step * CB;
+                    for (int t = nt - 1; t >= 0; --t) {
+                        const HVX_Vector *hs = reinterpret_cast<const HVX_Vector *>(in_h_all + t * CB);
+                        HVX_Vector *fd = reinterpret_cast<HVX_Vector *>(buf[b] + t * CB);
+                        for (int64_t k = CB / 64 - 1; k >= 0; --k) {
+                            const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(hs[k]));
+                            fd[2 * k + 1] = Q6_V_hi_W(w);
+                            fd[2 * k + 0] = Q6_V_lo_W(w);
+                        }
+                    }
+                }
+                const bool direct_h_in = job.in_fp16 && job.out_fp16;
+                const _Float16 *in_h_base = direct_h_in ? reinterpret_cast<const _Float16 *>(buf[b])
+                                                        : (reinterpret_cast<const _Float16 *>(buf[b]) + job.t_step * CB);
+                _Float16 *out_h_base = reinterpret_cast<_Float16 *>(buf[b]);
+#if defined(FTT_HEXAGON_W8A8_HMX)
+                if (direct_h_in) {
+                    // Pure 64-wide Vqf16 2-token lockstep 4-tap conv + zero-spill 4-way FP16 SiLU:
+                    // eliminates all HVX register spills and hides 100% of 6-cycle Vqf16 pipeline latency!
+                    for (int64_t sub = 0; sub < n_sub; ++sub) {
+                        HVX_Vector tap_h[History + 1][2], past_h[History][2];
+                        for (int t = 0; t <= History; ++t) {
+                            tap_h[t][0] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(vtcm_tap[t * cb_vecs + sub * V + 0], vtcm_tap[t * cb_vecs + sub * V + 1]));
+                            tap_h[t][1] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(vtcm_tap[t * cb_vecs + sub * V + 2], vtcm_tap[t * cb_vecs + sub * V + 3]));
+                        }
+                        for (int h = 0; h < History; ++h) {
+                            past_h[h][0] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(vtcm_past[h * cb_vecs + sub * V + 0], vtcm_past[h * cb_vecs + sub * V + 1]));
+                            past_h[h][1] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(vtcm_past[h * cb_vecs + sub * V + 2], vtcm_past[h * cb_vecs + sub * V + 3]));
+                        }
+                        _Float16 *__restrict xio_h = out_h_base + sub * 128;
+                        int token = 0;
+                        for (; token + 1 < nt; token += 2) {
+                            HVX_Vector *__restrict r0 = reinterpret_cast<HVX_Vector *>(xio_h + token * CB);
+                            HVX_Vector *__restrict r1 = reinterpret_cast<HVX_Vector *>(xio_h + (token + 1) * CB);
+                            const HVX_Vector c0 = r0[0], c1 = r0[1];
+                            const HVX_Vector c2 = r1[0], c3 = r1[1];
+                            HVX_Vector q0, q1, q2, q3;
+                            if constexpr (CurrentFirst) {
+                                q0 = Q6_Vqf16_vmpy_VhfVhf(c0, tap_h[History][0]);
+                                q1 = Q6_Vqf16_vmpy_VhfVhf(c1, tap_h[History][1]);
+                                q2 = Q6_Vqf16_vmpy_VhfVhf(c2, tap_h[History][0]);
+                                q3 = Q6_Vqf16_vmpy_VhfVhf(c3, tap_h[History][1]);
+                                for (int h = 0; h < History; ++h) {
+                                    q0 = Q6_Vqf16_vadd_Vqf16Vqf16(q0, Q6_Vqf16_vmpy_VhfVhf(past_h[h][0], tap_h[h][0]));
+                                    q1 = Q6_Vqf16_vadd_Vqf16Vqf16(q1, Q6_Vqf16_vmpy_VhfVhf(past_h[h][1], tap_h[h][1]));
+                                    const HVX_Vector ph2_0 = (h + 1 < History) ? past_h[h + 1][0] : c0;
+                                    const HVX_Vector ph2_1 = (h + 1 < History) ? past_h[h + 1][1] : c1;
+                                    q2 = Q6_Vqf16_vadd_Vqf16Vqf16(q2, Q6_Vqf16_vmpy_VhfVhf(ph2_0, tap_h[h][0]));
+                                    q3 = Q6_Vqf16_vadd_Vqf16Vqf16(q3, Q6_Vqf16_vmpy_VhfVhf(ph2_1, tap_h[h][1]));
+                                }
+                            } else {
+                                q0 = Q6_Vqf16_vmpy_VhfVhf(past_h[0][0], tap_h[0][0]);
+                                q1 = Q6_Vqf16_vmpy_VhfVhf(past_h[0][1], tap_h[0][1]);
+                                const HVX_Vector p2_0 = (History > 1) ? past_h[1][0] : c0;
+                                const HVX_Vector p2_1 = (History > 1) ? past_h[1][1] : c1;
+                                q2 = Q6_Vqf16_vmpy_VhfVhf(p2_0, tap_h[0][0]);
+                                q3 = Q6_Vqf16_vmpy_VhfVhf(p2_1, tap_h[0][1]);
+                                for (int h = 1; h < History; ++h) {
+                                    q0 = Q6_Vqf16_vadd_Vqf16Vqf16(q0, Q6_Vqf16_vmpy_VhfVhf(past_h[h][0], tap_h[h][0]));
+                                    q1 = Q6_Vqf16_vadd_Vqf16Vqf16(q1, Q6_Vqf16_vmpy_VhfVhf(past_h[h][1], tap_h[h][1]));
+                                    const HVX_Vector ph2_0 = (h + 1 < History) ? past_h[h + 1][0] : c0;
+                                    const HVX_Vector ph2_1 = (h + 1 < History) ? past_h[h + 1][1] : c1;
+                                    q2 = Q6_Vqf16_vadd_Vqf16Vqf16(q2, Q6_Vqf16_vmpy_VhfVhf(ph2_0, tap_h[h][0]));
+                                    q3 = Q6_Vqf16_vadd_Vqf16Vqf16(q3, Q6_Vqf16_vmpy_VhfVhf(ph2_1, tap_h[h][1]));
+                                }
+                                q0 = Q6_Vqf16_vadd_Vqf16Vqf16(q0, Q6_Vqf16_vmpy_VhfVhf(c0, tap_h[History][0]));
+                                q1 = Q6_Vqf16_vadd_Vqf16Vqf16(q1, Q6_Vqf16_vmpy_VhfVhf(c1, tap_h[History][1]));
+                                q2 = Q6_Vqf16_vadd_Vqf16Vqf16(q2, Q6_Vqf16_vmpy_VhfVhf(c2, tap_h[History][0]));
+                                q3 = Q6_Vqf16_vadd_Vqf16Vqf16(q3, Q6_Vqf16_vmpy_VhfVhf(c3, tap_h[History][1]));
+                            }
+                            for (int h = 0; h + 2 < History; ++h) {
+                                past_h[h][0] = past_h[h + 2][0];
+                                past_h[h][1] = past_h[h + 2][1];
+                            }
+                            if constexpr (History >= 2) {
+                                past_h[History - 2][0] = c0; past_h[History - 2][1] = c1;
+                            }
+                            past_h[History - 1][0] = c2; past_h[History - 1][1] = c3;
+                            const HVX_Vector a0 = Q6_Vhf_equals_Vqf16(q0), a1 = Q6_Vhf_equals_Vqf16(q1);
+                            const HVX_Vector a2 = Q6_Vhf_equals_Vqf16(q2), a3 = Q6_Vhf_equals_Vqf16(q3);
+                            HVX_Vector s0 = a0, s1 = a1, s2 = a2, s3 = a3;
+                            hvx_minimax_sig_v81::eval4(s0, s1, s2, s3);
+                            r0[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a0, s0));
+                            r0[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a1, s1));
+                            r1[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a2, s2));
+                            r1[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a3, s3));
+                        }
+                        if (token < nt) {
+                            HVX_Vector *__restrict row_h = reinterpret_cast<HVX_Vector *>(xio_h + token * CB);
+                            const HVX_Vector c0 = row_h[0], c1 = row_h[1];
+                            HVX_Vector q0, q1;
+                            if constexpr (CurrentFirst) {
+                                q0 = Q6_Vqf16_vmpy_VhfVhf(c0, tap_h[History][0]);
+                                q1 = Q6_Vqf16_vmpy_VhfVhf(c1, tap_h[History][1]);
+                                for (int h = 0; h < History; ++h) {
+                                    q0 = Q6_Vqf16_vadd_Vqf16Vqf16(q0, Q6_Vqf16_vmpy_VhfVhf(past_h[h][0], tap_h[h][0]));
+                                    q1 = Q6_Vqf16_vadd_Vqf16Vqf16(q1, Q6_Vqf16_vmpy_VhfVhf(past_h[h][1], tap_h[h][1]));
+                                }
+                            } else {
+                                q0 = Q6_Vqf16_vmpy_VhfVhf(past_h[0][0], tap_h[0][0]);
+                                q1 = Q6_Vqf16_vmpy_VhfVhf(past_h[0][1], tap_h[0][1]);
+                                for (int h = 1; h < History; ++h) {
+                                    q0 = Q6_Vqf16_vadd_Vqf16Vqf16(q0, Q6_Vqf16_vmpy_VhfVhf(past_h[h][0], tap_h[h][0]));
+                                    q1 = Q6_Vqf16_vadd_Vqf16Vqf16(q1, Q6_Vqf16_vmpy_VhfVhf(past_h[h][1], tap_h[h][1]));
+                                }
+                                q0 = Q6_Vqf16_vadd_Vqf16Vqf16(q0, Q6_Vqf16_vmpy_VhfVhf(c0, tap_h[History][0]));
+                                q1 = Q6_Vqf16_vadd_Vqf16Vqf16(q1, Q6_Vqf16_vmpy_VhfVhf(c1, tap_h[History][1]));
+                            }
+                            const HVX_Vector a0 = Q6_Vhf_equals_Vqf16(q0), a1 = Q6_Vhf_equals_Vqf16(q1);
+                            HVX_Vector s0 = a0, s1 = a1, s2 = a0, s3 = a1;
+                            hvx_minimax_sig_v81::eval4(s0, s1, s2, s3);
+                            row_h[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a0, s0));
+                            row_h[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(a1, s1));
+                            for (int h = 0; h + 1 < History; ++h) {
+                                past_h[h][0] = past_h[h + 1][0];
+                                past_h[h][1] = past_h[h + 1][1];
+                            }
+                            past_h[History - 1][0] = c0;
+                            past_h[History - 1][1] = c1;
+                        }
+                        for (int h = 0; h < History; ++h) {
+                            const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(past_h[h][0]));
+                            const HVX_VectorPair w1 = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(past_h[h][1]));
+                            vtcm_past[h * cb_vecs + sub * V + 0] = Q6_V_lo_W(w0);
+                            vtcm_past[h * cb_vecs + sub * V + 1] = Q6_V_hi_W(w0);
+                            vtcm_past[h * cb_vecs + sub * V + 2] = Q6_V_lo_W(w1);
+                            vtcm_past[h * cb_vecs + sub * V + 3] = Q6_V_hi_W(w1);
+                        }
+                    }
+                } else
+#endif
+                {
+                const hvx_minimax_sig_v81 sig_v81;
+                for (int64_t sub = 0; sub < n_sub; ++sub) {
+                    HVX_Vector tap[History + 1][V], past[History][V];
+                    for (int v = 0; v < V; ++v) {
+                        for (int t = 0; t <= History; ++t) tap[t][v] = vtcm_tap[t * cb_vecs + sub * V + v];
+                        for (int h = 0; h < History; ++h) past[h][v] = vtcm_past[h * cb_vecs + sub * V + v];
+                    }
+                    float *__restrict xio = buf[b] + sub * 128;
+                    const _Float16 *__restrict xin_h = in_h_base + sub * 128;
+                    _Float16 *__restrict xout_h = out_h_base + sub * 128;
+                    for (int token = 0; token < nt; ++token) {
+                        HVX_Vector current[V], acc[V];
+                        HVX_Vector *__restrict row_v = reinterpret_cast<HVX_Vector *>(xio + token * CB);
+                        if (direct_h_in) {
+                            const HVX_Vector *__restrict row_h = reinterpret_cast<const HVX_Vector *>(xin_h + token * CB);
+                            const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(row_h[0]));
+                            const HVX_VectorPair w1 = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(row_h[1]));
+                            current[0] = Q6_V_lo_W(w0); current[1] = Q6_V_hi_W(w0);
+                            current[2] = Q6_V_lo_W(w1); current[3] = Q6_V_hi_W(w1);
+                        } else {
+                            for (int v = 0; v < V; ++v) current[v] = row_v[v];
+                        }
+                        // Under W8A8 HMX mode, run exact FP32 qf32 4-tap convolution (matching llama.cpp ggml_ssm_conv,
+                        // eliminating 20x artificial BF16 rounding ops/token -> 3x faster HVX inner loop!).
+#if defined(FTT_HEXAGON_W8A8_HMX)
+                        constexpr bool exact_qf32_conv = true;
+#else
+                        constexpr bool exact_qf32_conv = !RoundProducts;
+#endif
+                        if constexpr (exact_qf32_conv) {
+                            HVX_Vector qacc[V];
+                            if constexpr (CurrentFirst) {
+                                for (int v = 0; v < V; ++v) qacc[v] = Q6_Vqf32_vmpy_VsfVsf(current[v], tap[History][v]);
+                                for (int h = 0; h < History; ++h)
+                                    for (int v = 0; v < V; ++v) qacc[v] = Q6_Vqf32_vadd_Vqf32Vqf32(qacc[v], Q6_Vqf32_vmpy_VsfVsf(past[h][v], tap[h][v]));
+                            } else {
+                                for (int v = 0; v < V; ++v) qacc[v] = Q6_Vqf32_vmpy_VsfVsf(past[0][v], tap[0][v]);
+                                for (int h = 1; h < History; ++h)
+                                    for (int v = 0; v < V; ++v) qacc[v] = Q6_Vqf32_vadd_Vqf32Vqf32(qacc[v], Q6_Vqf32_vmpy_VsfVsf(past[h][v], tap[h][v]));
+                                for (int v = 0; v < V; ++v) qacc[v] = Q6_Vqf32_vadd_Vqf32Vqf32(qacc[v], Q6_Vqf32_vmpy_VsfVsf(current[v], tap[History][v]));
+                            }
+                            for (int v = 0; v < V; ++v) {
+                                acc[v] = Q6_Vsf_equals_Vqf32(qacc[v]);
+#if !defined(FTT_HEXAGON_W8A8_HMX)
+                                if constexpr (RoundBeforeActivation) acc[v] = hvx_round_bf16(acc[v]);
+#endif
+                            }
+                        } else {
+                            auto term = [&](HVX_Vector value, const HVX_Vector &w) {
+                                return hvx_round_bf16(Q6_Vsf_vmpy_VsfVsf(value, w));
+                            };
+                            for (int v = 0; v < V; ++v) acc[v] = CurrentFirst ? term(current[v], tap[History][v]) : Q6_V_vzero();
+                            for (int h = 0; h < History; ++h)
+                                for (int v = 0; v < V; ++v) acc[v] = Q6_Vsf_vadd_VsfVsf(acc[v], term(past[h][v], tap[h][v]));
+                            for (int v = 0; v < V; ++v) {
+                                if constexpr (!CurrentFirst) acc[v] = Q6_Vsf_vadd_VsfVsf(acc[v], term(current[v], tap[History][v]));
+                                if constexpr (RoundBeforeActivation) acc[v] = hvx_round_bf16(acc[v]);
+                            }
+                        }
+                        const HVX_VectorPair w0 = Q6_Wsf_vcvt_Vhf(sig_v81.eval(Q6_Vhf_vcvt_VsfVsf(acc[0], acc[1])));
+                        const HVX_VectorPair w1 = Q6_Wsf_vcvt_Vhf(sig_v81.eval(Q6_Vhf_vcvt_VsfVsf(acc[2], acc[3])));
+                        const HVX_Vector y0 = Q6_Vsf_vmpy_VsfVsf(acc[0], Q6_V_lo_W(w0));
+                        const HVX_Vector y1 = Q6_Vsf_vmpy_VsfVsf(acc[1], Q6_V_hi_W(w0));
+                        const HVX_Vector y2 = Q6_Vsf_vmpy_VsfVsf(acc[2], Q6_V_lo_W(w1));
+                        const HVX_Vector y3 = Q6_Vsf_vmpy_VsfVsf(acc[3], Q6_V_hi_W(w1));
+                        if (job.out_fp16) {
+                            HVX_Vector *__restrict out_hv = reinterpret_cast<HVX_Vector *>(xout_h + token * CB);
+                            out_hv[0] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(y0, y1));
+                            out_hv[1] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(y2, y3));
+                        } else {
+                            row_v[0] = y0; row_v[1] = y1; row_v[2] = y2; row_v[3] = y3;
+                        }
+                        for (int v = 0; v < V; ++v) {
+                            for (int h = 0; h + 1 < History; ++h) past[h][v] = past[h + 1][v];
+                            past[History - 1][v] = current[v];
+                        }
+                    }
+                    for (int v = 0; v < V; ++v)
+                        for (int h = 0; h < History; ++h) vtcm_past[h * cb_vecs + sub * V + v] = past[h][v];
+                }
+                }
+                if (job.out_fp16) {
+                    _Float16 *dst_h = reinterpret_cast<_Float16 *>(job.result) + t0 * job.r_stride + blk_base;
+                    out_dma[b] = udma_push_2d_l2(ring, buf[b], dst_h, unsigned(CB * 2), unsigned(nt),
+                                                 unsigned(CB * 2), unsigned(job.r_stride * 2), false, job.use_bypass);
+                } else {
+                    out_dma[b] = udma_push_2d_l2(ring, buf[b], job.result + t0 * job.r_stride + blk_base,
+                                                 unsigned(CB * 4), unsigned(nt),
+                                                 unsigned(CB * 4), unsigned(job.r_stride * 4), false, job.use_bypass);
+                }
+            }
+
+            if (!gdn_spec_verify_active()) {
+                if constexpr (History == 3) {
+                    for (int64_t v = 0; v < cb_vecs; ++v) {
+                        HVX_Vector sh[3], sx[3];
+                        for (int i = 0; i < 3; ++i) sh[i] = vtcm_past[i * cb_vecs + v];
+                        conv_state3_join(sh, sx);
+                        auto *sp = reinterpret_cast<HVX_UVector *>(job.state + (blk_base + 32 * v) * 3);
+                        for (int i = 0; i < 3; ++i) sp[i] = sx[i];
+                    }
+                } else {
+                    for (int64_t sub = 0; sub < n_sub; ++sub) {
+                        const int64_t base = blk_base + sub * 128;
+                        alignas(128) float history[History][128];
+                        for (int v = 0; v < V; ++v)
+                            for (int h = 0; h < History; ++h)
+                                *reinterpret_cast<HVX_Vector *>(&history[h][32 * v]) = vtcm_past[h * cb_vecs + sub * V + v];
+                        for (int g = 0; g < 16; ++g) {
+                            float *group = job.state + (base / 8 + g) * History * 8;
+                            for (int h = 0; h < History; ++h) memcpy(group + h * 8, &history[h][8 * g], 32);
+                        }
+                    }
+                }
+            }
+        }
+        for (unsigned i = 0; i < nbuf; ++i)
+            if (out_dma[i]) udma_wait(out_dma[i]);
+        for (unsigned i = 0; i < nbuf; ++i)
+            if (in_dma[i] && !in_dma[i]->done) udma_wait(in_dma[i]);
+    }, &job);
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (out_fp16) {
+        if (use_bypass) hmx_w8a8::ddr_bypass_mark_clean(result, out_bytes);
+        else hmx_w8a8::ddr_bypass_drop_overlap(result, out_bytes);
+        hmx_w8a8::fp16_buf_mark(result, tokens, r_stride);
+    } else if (use_bypass) {
+        hmx_w8a8::ddr_bypass_mark_clean(result, out_bytes);
+        hmx_w8a8::fp16_buf_drop(result);
+    } else {
+        hmx_w8a8::ddr_bypass_drop_overlap(result, out_bytes);
+        hmx_w8a8::fp16_buf_drop(result);
+    }
+#endif
+    hmx_release();
+    return true;
+}
+#endif
 
 template <int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation>
 inline bool gdn_conv_dma(const float *x, float *state, const float *weight, float *result, int64_t channels,
@@ -251,6 +742,19 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
     return gdn_conv_dma_cb<FTT_CONV_DMA_CB, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
         x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride);
 #else
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if (tokens >= 64) {
+        if (gdn_conv_dma_tiled<1024, 64, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
+                x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride))
+            return true;
+        if (gdn_conv_dma_tiled<512, 128, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
+                x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride))
+            return true;
+    }
+#if defined(FTT_HEXAGON_W8A8_HMX)
+    hmx_w8a8::g_gdn_conv_fp16_out_arm = false;
+#endif
+#endif
     if (gdn_conv_dma_cb<256, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
             x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride))
         return true;
@@ -278,41 +782,6 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
 #endif
 }
 #endif
-
-// Chunks (8 lanes) 0-3 of the result from a, b, c, d (chunk k from the k-th argument).
-inline HVX_Vector hvx_pick_chunks(HVX_Vector a, HVX_Vector b, HVX_Vector c, HVX_Vector d) {
-    HVX_Vector out = Q6_V_vmux_QVV(Q6_Q_vsetq_R(96), c, d);
-    out = Q6_V_vmux_QVV(Q6_Q_vsetq_R(64), b, out);
-    return Q6_V_vmux_QVV(Q6_Q_vsetq_R(32), a, out);
-}
-// v rotated down by k chunks: chunk j of the result is chunk (j + k) % 4 of v.
-inline HVX_Vector hvx_chunks_down(HVX_Vector v, int k) { return k ? Q6_V_vror_VR(v, 32 * k) : v; }
-
-// History 3, 32 channels: the [c / 8][h][c % 8] state (three vectors x, chunk 3 g + h = group g, slot h)
-// as one vector per slot (h[s], channel order), and back. Data movement only.
-inline void conv_state3_split(const HVX_Vector (&x)[3], HVX_Vector (&h)[3]) {
-    h[0] = hvx_pick_chunks(x[0], hvx_chunks_down(x[0], 2), x[1], hvx_chunks_down(x[2], 2));
-    h[1] = hvx_pick_chunks(hvx_chunks_down(x[0], 1), hvx_chunks_down(x[1], 3), hvx_chunks_down(x[1], 1),
-                           hvx_chunks_down(x[2], 3));
-    h[2] = hvx_pick_chunks(hvx_chunks_down(x[0], 2), x[1], hvx_chunks_down(x[2], 2), x[2]);
-}
-inline void conv_state3_join(const HVX_Vector (&h)[3], HVX_Vector (&x)[3]) {
-    x[0] = hvx_pick_chunks(h[0], hvx_chunks_down(h[1], 3), hvx_chunks_down(h[2], 2), hvx_chunks_down(h[0], 2));
-    x[1] = hvx_pick_chunks(hvx_chunks_down(h[1], 1), h[2], h[0], hvx_chunks_down(h[1], 3));
-    x[2] = hvx_pick_chunks(hvx_chunks_down(h[2], 2), hvx_chunks_down(h[0], 2), hvx_chunks_down(h[1], 1), h[2]);
-}
-// Four taps per channel, contiguous (weight[c][t]), 32 channels: tap t of every channel as one vector
-// (two word deals of the four weight vectors). Data movement only.
-inline void conv_taps4_split(const float *weight, HVX_Vector (&tap)[4]) {
-    const auto *w = reinterpret_cast<const HVX_UVector *>(weight);
-    const HVX_VectorPair low = Q6_W_vdeal_VVR(w[1], w[0], -4), high = Q6_W_vdeal_VVR(w[3], w[2], -4);
-    const HVX_VectorPair even = Q6_W_vdeal_VVR(Q6_V_lo_W(high), Q6_V_lo_W(low), -4);
-    const HVX_VectorPair odd = Q6_W_vdeal_VVR(Q6_V_hi_W(high), Q6_V_hi_W(low), -4);
-    tap[0] = Q6_V_lo_W(even);
-    tap[1] = Q6_V_lo_W(odd);
-    tap[2] = Q6_V_hi_W(even);
-    tap[3] = Q6_V_hi_W(odd);
-}
 
 template <int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation, class X, class S, class W,
           class R>

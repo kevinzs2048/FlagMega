@@ -11,6 +11,38 @@
    exp(shard_max - merged_max). The two-pass structure is what makes the merge
    numerically stable -- rescaling against a running maximum instead would
    change the result. #}
+{% if call.fuse_into_partial | default(false) or call.fuse_into_partial_fp16_ddr | default(false) %}
+static FTT_DEVICE void {{ call.symbol }}__arm_combine({{ entry.device_signature(call) }}) {
+{{ entry.mesh_coordinates() }}
+{{ entry.thread_identity() }}
+    auto *const ftt_result = {{ call.result | cppexpr }};
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+        constexpr ftt::dim_t ftt_ho_rows = {{ call.handoff_rows }}LL;
+        constexpr ftt::dim_t ftt_ho_width = {{ call.handoff_width }}LL;
+        if (ftt::hexagon::valid_rows(ftt_ho_rows) == ftt_ho_rows) {
+            const ftt::dim_t attention_output_offsets = 0;
+            const ftt::dim_t attention_part = 0;
+            const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
+            (void)attention_output_offsets; (void)attention_part; (void)attention_index;
+            const ftt::dim_t ftt_rbase = {{ call.result_offset | cppexpr }};
+            ftt::hexagon::hmx_w8a8::g_attn_combine_arm = {
+                ftt_result + ftt_rbase, ftt_ho_rows, ftt_ho_width,
+                {{ "true" if call.w8a8_skip_ddr_write | default(false) else "false" }},
+                {{ "true" if call.w8a8_handoff_fwht | default(false) else "false" }},
+                {{ "true" if call.fuse_into_partial_fp16_ddr | default(false) else "false" }},
+                true, false
+            };
+        } else {
+            ftt::hexagon::hmx_w8a8::g_attn_combine_arm.armed = false;
+            ftt::hexagon::hmx_w8a8::g_attn_combine_arm.consumed = false;
+        }
+    }
+#else
+    (void)ftt_result;
+#endif
+}
+{% endif %}
 static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
@@ -56,6 +88,16 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_dense = ok ? 1 : -1;
         }
         if (ftt_dense > 0) {
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+                if (ftt::hexagon::hmx_w8a8::g_attn_combine_arm.consumed
+                    && ftt::hexagon::hmx_w8a8::g_attn_combine_arm.dst == ftt_result + ftt_result_base) {
+                    ftt::hexagon::hmx_w8a8::g_attn_combine_arm.consumed = false;
+                    ftt::hexagon::hmx_w8a8::g_attn_combine_arm.dst = nullptr;
+                    return;
+                }
+            }
+#endif
 {% if call.act_handoff_out | default(false) and call.head_dim % 32 == 0 and call.handoff_rows is defined and call.handoff_width is defined %}
             if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
                           && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_partial_accumulator)>>, float>) {
@@ -64,7 +106,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                 if (ftt::hexagon::hmx_w8a8::paged_attention_combine_w8a8_handoff_impl(
                         ftt_partial_accumulator + ftt_acc_base, ftt_partial_sum + ftt_sum_base,
-                        ftt_result + ftt_result_base, ftt_ho_rows, ftt_ho_width, ftt_dim, true))
+                        ftt_result + ftt_result_base, ftt_ho_rows, ftt_ho_width, ftt_dim, true,
+                        {{ "true" if call.w8a8_skip_ddr_write | default(false) else "false" }},
+                        {{ "true" if call.w8a8_handoff_fwht | default(false) else "false" }}))
                     return;
 #endif
                 constexpr ftt::dim_t ftt_ho_heads = ftt_ho_width / ftt_dim;
