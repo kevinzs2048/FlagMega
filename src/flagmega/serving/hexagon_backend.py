@@ -941,11 +941,11 @@ class HexagonPipelineBackend:
                         # AFTER rdata is mapped (zero VA fragmentation, zero mmap overhead on Decode!).
                         for pf_p in parts_in_sess:
                             rb = int(pf_p.manifest.get("rdata", {}).get("nbytes", 0))
-                            need = int(rb * 1.55)
+                            need = int(rb * 1.65)
                             headroom = max(0, (3648 << 20) - rb - mapped_b)
                             target = (min(need, headroom, 2048 << 20) // (64 << 20)) * (64 << 20)
                             if target > 0:
-                                reg = sess.register_w8a8_arena(target, bind_program=pf_p.program)
+                                reg = sess.register_w8a8_arena(target, max_slab_bytes=512 << 20, bind_program=pf_p.program)
                                 max_arena_b = max(max_arena_b, reg)
                         # Eliminate Decode HAP_mmap overhead:
                         # - If all rdata + persistent buffers + max W8A8 arena fit simultaneously (e.g. 1.7B),

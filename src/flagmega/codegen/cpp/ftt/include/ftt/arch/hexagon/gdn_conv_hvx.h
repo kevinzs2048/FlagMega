@@ -661,13 +661,7 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
                         const HVX_Vector y1 = Q6_Vsf_vmpy_VsfVsf(acc[1], Q6_V_hi_W(w0));
                         const HVX_Vector y2 = Q6_Vsf_vmpy_VsfVsf(acc[2], Q6_V_lo_W(w1));
                         const HVX_Vector y3 = Q6_Vsf_vmpy_VsfVsf(acc[3], Q6_V_hi_W(w1));
-                        if (job.out_fp16) {
-                            HVX_Vector *__restrict out_hv = reinterpret_cast<HVX_Vector *>(xout_h + token * CB);
-                            out_hv[0] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(y0, y1));
-                            out_hv[1] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(y2, y3));
-                        } else {
-                            row_v[0] = y0; row_v[1] = y1; row_v[2] = y2; row_v[3] = y3;
-                        }
+                        row_v[0] = y0; row_v[1] = y1; row_v[2] = y2; row_v[3] = y3;
                         for (int v = 0; v < V; ++v) {
                             for (int h = 0; h + 1 < History; ++h) past[h][v] = past[h + 1][v];
                             past[History - 1][v] = current[v];
@@ -675,6 +669,19 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
                     }
                     for (int v = 0; v < V; ++v)
                         for (int h = 0; h < History; ++h) vtcm_past[h * cb_vecs + sub * V + v] = past[h][v];
+                }
+                if (job.out_fp16) {
+                    // Compact FP32 buf[b] -> FP16 out_h_base in forward (t, k) order AFTER all sub-blocks
+                    // finish reading FP32 inputs (avoids sub=0..3 overwriting sub=4..7 unread FP32 rows!).
+                    for (int t = 0; t < nt; ++t) {
+                        const HVX_Vector *fs = reinterpret_cast<const HVX_Vector *>(buf[b] + t * CB);
+                        HVX_Vector *hd = reinterpret_cast<HVX_Vector *>(out_h_base + t * CB);
+                        for (int64_t k = 0; k < CB / 64; ++k) {
+                            const HVX_Vector f0 = fs[2 * k];
+                            const HVX_Vector f1 = fs[2 * k + 1];
+                            hd[k] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(f0, f1));
+                        }
+                    }
                 }
                 }
                 if (job.out_fp16) {
