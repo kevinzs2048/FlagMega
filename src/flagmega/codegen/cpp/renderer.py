@@ -312,11 +312,16 @@ def _hexagon_call_input_refs(call: dict) -> list[str]:
     """Return exact buffer-expression strings read by a Hexagon kernel call."""
     refs: list[str] = []
     for key in ("source", "lhs", "rhs", "input", "value", "value_row", "stats", "query", "key", "qkv", "qkv_raw",
-                "projection_input", "projection_raw", "z", "x", "shared", "hidden",
+                "projection_input", "projection_raw", "z", "x", "shared", "hidden", "slots", "weight", "indices", "logits",
                 "partial_accumulator", "partial_sum", "partial_max", "gate"):
         val = call.get(key)
         if isinstance(val, str) and val:
             refs.append(val)
+    ptrs = call.get("pointers")
+    if isinstance(ptrs, dict):
+        for val in ptrs.values():
+            if isinstance(val, str) and val:
+                refs.append(val)
     for sub_key in ("q", "k", "v"):
         sub = call.get(sub_key)
         if isinstance(sub, dict):
@@ -346,23 +351,23 @@ def _hexagon_buf_dead_after(fn_list: list[tuple[int, dict]], after_pos: int, buf
 
 def _hexagon_w8a8_consumer_fwht(call: dict) -> bool | None:
     """If `call` is guaranteed to take the v81 W8A8 HMX path (with single-group K <= 4096),
-    return its `use_fwht` flag (`True` for Q6_K, `False` for Q4_K/Q5_K); else `None`."""
+    return its `use_fwht` flag (`True` for Q6_K/Q8_0, `False` for Q4_K/Q5_K); else `None`."""
     if call.get("family") not in ("block_fp8", "matmul_glu") or call.get("variant") != "simt":
         return None
     if call.get("activation_quantization") != "fp16_hmx":
         return None
     enc = call.get("weight_encoding")
-    if enc not in ("Q4_K", "Q5_K", "Q6_K"):
+    if enc not in ("Q4_K", "Q5_K", "Q6_K", "Q8_0"):
         return None
     rows = call.get("local_m", 1)
     k = call.get("k")
     n = call.get("local_n_capacity")
-    unit_k = 512 if enc == "Q6_K" else 256
+    unit_k = 64 if enc == "Q8_0" else (512 if enc == "Q6_K" else 256)
     if (not isinstance(rows, int) or rows < 128 or rows % 64
             or not isinstance(k, int) or k < 64 or k > 4096 or k % unit_k
             or not isinstance(n, int) or n < 64 or n % 64):
         return None
-    return False
+    return enc in ("Q6_K", "Q8_0")
 
 
 def _pair_hexagon_qkv_norm_stats(descriptor) -> None:

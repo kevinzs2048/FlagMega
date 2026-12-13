@@ -1,6 +1,9 @@
 // flagmega-kernel: update_paged_attention_kv_cache/decode platform=hexagon/v73
 #include <ftt/arch/hexagon/pool.h>
 #include <ftt/arch/hexagon/math_hvx.h>
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+#include <ftt/arch/hexagon/hmx_w8a8.h>
+#endif
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family in ("update_paged_attention_kv_cache", "update_paged_attention_kv_cache_pair") and call.variant == "decode" %}
@@ -11,6 +14,11 @@ static FTT_DEVICE void {{ call.symbol }}__write({{ entry.device_signature(call) 
     auto *const cache_block_table = {{ call.block_table | cppexpr }};
     auto *const cache_slots = {{ call.slots | cppexpr }};
     auto *const cache_kv = {{ call.kv_cache | cppexpr }};
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+        cache_slots, uint64_t({{ call.local_capacity }}LL) * sizeof(*cache_slots));
+    ftt::hexagon::hmx_w8a8::g_kv_udma_clean = false;
+#endif
     const ftt::dim_t cache_position = static_cast<ftt::dim_t>(cache_sequence_lengths[0]);
 {% if call.head_dim % 64 == 0 and call.local_capacity == call.num_tokens * call.num_kv_heads * call.head_dim %}
     if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(cache_slots)>>, float>

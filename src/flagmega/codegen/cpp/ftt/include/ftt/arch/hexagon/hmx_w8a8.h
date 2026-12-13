@@ -1136,6 +1136,7 @@ __attribute__((noinline)) inline bool q8_0_hmx_w8a8_gemm_packed(const float *A, 
                                       const float *const *row_sources = nullptr,
                                       bool bypass_src = true) {
     if (M <= 0 || M % 64 || N <= 0 || N % 64 || K <= 0 || K % 64) return false;
+    constexpr uint32_t local_kg_tiles = KGROUP_TILES;
     const uint32_t n_mats = W_up ? 2u : 1u;
     const uint32_t n_row_tiles_64 = uint32_t(M / 64);
     const uint32_t n_col_tiles = uint32_t(N / 32);
@@ -1452,35 +1453,8 @@ inline bool w8a8_can_run(int64_t M, int64_t N, int64_t K, bool is_glu) {
     return (rem / 2) >= n_mats * (pair_wt_bias_aligned + per_pair_out);
 }
 
-template <int64_t K, int64_t M, class SourceAt>
-inline bool q8_0_hmx_w8a8_rows(SourceAt source_at, const unsigned char *base, int64_t rows,
-                               float *out, int64_t out_stride, float *const *panel_out) {
-    if (!w8a8_can_run(M, rows, K, false)) return false;
-    if (!prepare_q8_0_w8a8_once(base, rows, K)) return false;
-    const float *sources[M];
-    for (int64_t m = 0; m < M; ++m) sources[m] = source_at(m);
-    g_act_handoff.valid = false;
-    g_act_handoff.consume = false;
-    g_act_handoff.produce = false;
-    return q8_0_hmx_w8a8_gemm_packed(sources[0], base, out, M, rows, K, out_stride,
-                                     nullptr, panel_out, sources, /*bypass_src=*/false);
-}
-
-template <int64_t K, int64_t M, class SourceAt>
-inline bool q8_0_hmx_w8a8_glu(SourceAt source_at, const unsigned char *gate_base,
-                              const unsigned char *up_base, int64_t rows,
-                              float *out, int64_t out_stride) {
-    if (!w8a8_can_run(M, rows, K, true)) return false;
-    if (!prepare_q8_0_w8a8_once(gate_base, rows, K)) return false;
-    if (!prepare_q8_0_w8a8_once(up_base, rows, K)) return false;
-    const float *sources[M];
-    for (int64_t m = 0; m < M; ++m) sources[m] = source_at(m);
-    g_act_handoff.valid = false;
-    g_act_handoff.consume = false;
-    g_act_handoff.produce = false;
-    return q8_0_hmx_w8a8_gemm_packed(sources[0], gate_base, out, M, rows, K, out_stride,
-                                     up_base, nullptr, sources, /*bypass_src=*/false);
-}
+// Note: `q8_0_hmx_w8a8_rows` and `q8_0_hmx_w8a8_glu` are defined below `kq_hmx_w8a8_dispatch`
+// so they reuse the non-destructive arena/OTF W8A8 engine with FWHT-32 (never mutating Decode rdata!).
 
 // ============================================================================
 // Native Hexagon v79/v81 K-Quant (Q4_K / Q5_K / Q6_K) INT8 W8A8 HMX Engine
@@ -1680,7 +1654,9 @@ template <bool UseFwht>
 __attribute__((noinline)) inline void kq_quantize_activations_all(
     const float *const *sources, bool contiguous, uint8_t *vtcm, uint8_t *vtcm_act, float *vtcm_da,
     uint32_t act_bytes, uint32_t da_bytes, int64_t M, int64_t K,
-    uint32_t n_row_tiles_64, uint32_t n_k_tiles, uint32_t n_groups) {
+    uint32_t n_row_tiles_64, uint32_t n_k_tiles, uint32_t n_groups,
+    uint32_t kg_tiles = KGROUP_TILES) {
+    const uint32_t kgroup_elems = kg_tiles * 32u;
     const uint32_t total_quads = n_row_tiles_64 * 16;
     const uint32_t quad_bytes = uint32_t(4 * K * 4);
     const uint32_t quad_aligned = (quad_bytes + 2047u) & ~2047u;
@@ -1716,8 +1692,8 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
                 float *base = reinterpret_cast<float *>(sbuf[cur]);
                 uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
                 for (uint32_t g = 0; g < n_groups; ++g) {
-                    const uint32_t kt0 = g * KGROUP_TILES;
-                    const uint32_t n_kt = (kt0 + KGROUP_TILES <= n_k_tiles) ? KGROUP_TILES : (n_k_tiles - kt0);
+                    const uint32_t kt0 = g * kg_tiles;
+                    const uint32_t n_kt = (kt0 + kg_tiles <= n_k_tiles) ? kg_tiles : (n_k_tiles - kt0);
                     const uint32_t k0 = kt0 * 32;
                     kq_quantize_act_quad_vtcm<UseFwht>(tile_row_base, vtcm_da + size_t(g) * M + r0,
                         base + 0 * K + k0, base + 1 * K + k0, base + 2 * K + k0, base + 3 * K + k0,
@@ -1727,8 +1703,8 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
         };
         parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(worker) *>(o))(p, ps); }, &worker);
     } else {
-        // Large-K or non-contiguous fallback: stage one group (<= min(K, KGROUP)) per quad into VTCM (100% L2-coherent).
-        const uint32_t max_grp_k = uint32_t(K < int64_t(KGROUP) ? K : int64_t(KGROUP));
+        // Large-K or non-contiguous fallback: stage one group (<= min(K, kgroup_elems)) per quad into VTCM (100% L2-coherent).
+        const uint32_t max_grp_k = uint32_t(K < int64_t(kgroup_elems) ? K : int64_t(kgroup_elems));
         const uint32_t grp_quad_aligned = (4 * max_grp_k * 4 + 2047u) & ~2047u;
         uint8_t *sbase = vtcm + hmx_vtcm_bytes - pool_parts * grp_quad_aligned;
         auto worker = [&](unsigned part, unsigned parts) {
@@ -1740,8 +1716,8 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
                 const int64_t r0 = int64_t(q) * 4;
                 uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
                 for (uint32_t g = 0; g < n_groups; ++g) {
-                    const uint32_t kt0 = g * KGROUP_TILES;
-                    const uint32_t n_kt = (kt0 + KGROUP_TILES <= n_k_tiles) ? KGROUP_TILES : (n_k_tiles - kt0);
+                    const uint32_t kt0 = g * kg_tiles;
+                    const uint32_t n_kt = (kt0 + kg_tiles <= n_k_tiles) ? kg_tiles : (n_k_tiles - kt0);
                     const uint32_t k0 = kt0 * 32;
                     const uint32_t k_cnt = n_kt * 32;
                     for (int r = 0; r < 4; ++r) memcpy(sb + r * k_cnt, sources[r0 + r] + k0, k_cnt * 4);
@@ -1922,7 +1898,7 @@ __attribute__((always_inline)) inline void kq_asym_q6_emit_vec(
     }
 }
 
-template <kq_encoding F, bool UseFwht>
+template <kq_encoding F, bool UseFwht, bool I8Layout = false>
 __attribute__((noinline)) inline void rescale_q45k_superblock_vtcm(
     const unsigned char *__restrict panel_units, uint32_t n_units,
     uint8_t *__restrict dst_wt, size_t dst_tile_stride,
@@ -1987,7 +1963,7 @@ __attribute__((noinline)) inline void rescale_q45k_superblock_vtcm(
                 HVX_Vector fa_lo[8], fa_hi[8], fb_lo[8], fb_hi[8];
                 HVX_Vector qh_cur = Q6_V_vzero();
                 for (int v = 0; v < 8; ++v) {
-                    const HVX_Vector n = q8_panel_to_wb(src[v]);
+                    const HVX_Vector n = (I8Layout && F == kq_encoding::q4_k) ? src[v] : q8_panel_to_wb(src[v]);
                     HVX_Vector lo_b = Q6_V_vand_VV(n, m15);
                     HVX_Vector hi_b = Q6_Vub_vlsr_VubR(n, 4);
                     if constexpr (F == kq_encoding::q5_k) {
@@ -2115,6 +2091,70 @@ __attribute__((noinline)) inline void rescale_q6k_superblock_vtcm(
         }
     }
     kq_emit_scales_and_bias(v_max_dsc, UseFwht ? (8.0f / 127.0f) : (32.0f / 127.0f), v_sum_w, v_l1_w, dst_scales, bias_out);
+}
+
+template <bool UseFwht>
+__attribute__((noinline)) inline void rescale_q8_0_superblock_vtcm(
+    const unsigned char *__restrict panel_pairs, uint32_t n_pairs,
+    uint8_t *__restrict dst_wt, size_t dst_tile_stride,
+    float *__restrict dst_scales, HVX_Vector *__restrict bias_out) {
+    const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
+    HVX_Vector v_max_d0 = Q6_V_vzero(), v_max_d1 = Q6_V_vzero();
+    for (uint32_t p = 0; p < n_pairs; ++p) {
+        const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(*reinterpret_cast<const HVX_UVector *>(panel_pairs + p * q8_0_pair_bytes + 2048));
+        v_max_d0 = Q6_Vsf_vmax_VsfVsf(v_max_d0, Q6_V_vand_VV(Q6_V_lo_W(d), abs_mask));
+        v_max_d1 = Q6_Vsf_vmax_VsfVsf(v_max_d1, Q6_V_vand_VV(Q6_V_hi_W(d), abs_mask));
+    }
+    const HVX_Vector v_max_sf = Q6_Vsf_vmax_VsfVsf(v_max_d0, v_max_d1);
+    const HVX_VectorPred q_pos = Q6_Q_vcmp_gt_VsfVsf(v_max_sf, hvx_f32(1e-30f));
+    const HVX_Vector v_inv127 = Q6_V_vmux_QVV(q_pos, Q6_Vsf_vmpy_VsfVsf(hvx_reciprocal(v_max_sf), hvx_f32(127.0f)), Q6_V_vzero());
+
+    const HVX_Vector magic = hvx_f32(12582912.0f), magic_i = Q6_V_vsplat_R(0x4b400000);
+    const HVX_Vector v_ones = Q6_Vb_vsplat_R(1), v_neg1_h = Q6_Vh_vsplat_R(-1);
+    const HVX_VectorPair vp_tie = Q6_W_vcombine_VV(v_neg1_h, v_neg1_h);
+
+    HVX_Vector v_sum_w = Q6_V_vzero(), v_l1_w = Q6_V_vzero();
+    auto scale_to_mb4 = [&](HVX_Vector d_sf) -> HVX_Vector {
+        const HVX_Vector mi = Q6_Vw_vsub_VwVw(Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(d_sf, v_inv127), magic), magic_i);
+        const HVX_Vector mh = Q6_Vh_vpacke_VwVw(mi, mi);
+        return Q6_Vh_vshuff_Vh(Q6_Vb_vshuff_Vb(Q6_Vb_vpacke_VhVh(mh, mh)));
+    };
+
+#pragma clang loop pipeline(disable) unroll(disable)
+    for (uint32_t p = 0; p < n_pairs; ++p) {
+        const unsigned char *pair_ptr = panel_pairs + p * q8_0_pair_bytes;
+        const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(*reinterpret_cast<const HVX_UVector *>(pair_ptr + 2048));
+        const HVX_Vector mb[2] = {scale_to_mb4(Q6_V_lo_W(d)), scale_to_mb4(Q6_V_hi_W(d))};
+        for (int j = 0; j < 2; ++j) {
+            const unsigned char *src_tile = pair_ptr + j * 1024;
+            auto *dst_tile = reinterpret_cast<HVX_Vector *>(dst_wt + size_t(2 * p + j) * dst_tile_stride);
+            const HVX_Vector m_b4 = mb[j];
+            HVX_Vector f_lo[8], f_hi[8];
+            for (int v = 0; v < 8; ++v) {
+                const HVX_Vector q = q8_panel_to_wb(*reinterpret_cast<const HVX_UVector *>(src_tile + v * 128));
+                const HVX_VectorPair pr = (v & 1) ? Q6_Wh_vmpyacc_WhVbVb(vp_tie, q, m_b4) : Q6_Wh_vmpy_VbVb(q, m_b4);
+                if constexpr (!UseFwht) {
+                    const HVX_Vector w = Q6_Vb_vasr_VhVhR_rnd_sat(Q6_V_hi_W(pr), Q6_V_lo_W(pr), 7);
+                    dst_tile[v] = w;
+                    v_sum_w = Q6_Vw_vrmpyacc_VwVbVb(v_sum_w, w, v_ones);
+                    v_l1_w  = Q6_Vw_vrmpyacc_VwVubVb(v_l1_w, Q6_Vb_vabs_Vb(w), v_ones);
+                } else {
+                    const HVX_Vector vr = Q6_Vh_vsplat_R((v & 1) ? 7 : 8);
+                    const HVX_Vector xe = Q6_V_vsplat_R(k_kq_rs_xor_h_even[v]);
+                    const HVX_Vector xo = Q6_V_vsplat_R(k_kq_rs_xor_h_odd[v]);
+                    HVX_Vector l = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh(Q6_V_lo_W(pr), vr), 4);
+                    HVX_Vector h = Q6_Vh_vasr_VhR(Q6_Vh_vadd_VhVh(Q6_V_hi_W(pr), vr), 4);
+                    l = Q6_Vh_vsub_VhVh(Q6_V_vxor_VV(l, xe), xe);
+                    h = Q6_Vh_vsub_VhVh(Q6_V_vxor_VV(h, xo), xo);
+                    kq_fwht32_s12_from_i16(l, h, f_lo[v], f_hi[v]);
+                }
+            }
+            if constexpr (UseFwht) {
+                kq_fwht32_s345_store(f_lo, f_hi, dst_tile, v_sum_w, v_l1_w, 6);
+            }
+        }
+    }
+    kq_emit_scales_and_bias(v_max_sf, UseFwht ? (32.0f / 127.0f) : (128.0f / 127.0f), v_sum_w, v_l1_w, dst_scales, bias_out);
 }
 
 // Hoisted-constant v81 minimax FP16 sigmoid (64 elems = 2 FP32 rows, ZERO Newton-Raphson).
@@ -2848,7 +2888,8 @@ __attribute__((noinline)) inline const unsigned char *kq_w8a8_get_or_pack_impl(
     uint32_t pack_off = 0u;
     if (g_kq_act_cache.valid && g_kq_act_cache.gen == pre_gen) {
         const uint32_t a_b = (uint32_t(g_kq_act_cache.M / 64) * uint32_t(g_kq_act_cache.K / 32) * ACT_TILE_BYTES + 2047u) & ~2047u;
-        const uint32_t d_b = (uint32_t(g_kq_act_cache.M * 4) + 2047u) & ~2047u;
+        const uint32_t g_ng = (uint32_t(g_kq_act_cache.K / 32) + KGROUP_TILES - 1u) / KGROUP_TILES;
+        const uint32_t d_b = (uint32_t(g_ng * g_kq_act_cache.M * 4) + 2047u) & ~2047u;
         if (a_b + d_b + scratch_per_part <= hmx_vtcm_bytes) {
             pack_off = a_b + d_b;
             g_kq_act_cache.gen = g_hmx_acquire_gen;
@@ -2900,6 +2941,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
     float *out, int64_t M, int64_t N, int64_t K, int64_t out_stride,
     float *const *panel_out, bool use_ep, const float *ep_res, float *ep_dst, bool ep_stats, bool use_fwht) {
     if (M <= 0 || M % 64 || N <= 0 || N % 64 || K <= 0 || K % 64) return false;
+    constexpr uint32_t local_kg_tiles = KGROUP_TILES;
     const uint32_t n_mats = W_up ? 2u : 1u;
     const uint32_t n_row_tiles_64 = uint32_t(M / 64);
     const uint32_t n_col_tiles = uint32_t(N / 32);
@@ -2979,7 +3021,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
                                slot_base[1] + slot_wt_bytes + slot_out_bytes };
     const int64_t stage_row_elems = int64_t(c_pairs) * 64;
 
-    const bool use_glu_fp16 = (W_up == nullptr) && use_fwht && contiguous
+    const bool use_glu_fp16 = (W_up == nullptr) && use_fwht && contiguous && (local_kg_tiles == KGROUP_TILES)
                               && g_glu_fp16_fwht.valid && g_glu_fp16_fwht.ptr == sources[0]
                               && g_glu_fp16_fwht.M == M && g_glu_fp16_fwht.K == K;
     bool hit_act = false;
@@ -2993,7 +3035,8 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
             return false;
         }
     } else {
-        const bool act_cand = contiguous && g_kq_act_cache.valid && g_kq_act_cache.gen == pre_gen
+        const bool act_cand = contiguous && (local_kg_tiles == KGROUP_TILES) && g_kq_act_cache.valid
+                              && g_kq_act_cache.gen == pre_gen
                               && g_kq_act_cache.src0 == sources[0] && g_kq_act_cache.M == M && g_kq_act_cache.K == K
                               && g_kq_act_cache.fwht == use_fwht;
         if (act_cand) {
@@ -3004,11 +3047,11 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
             if (use_fwht)
                 kq_quantize_activations_all<true>(
                     sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
-                    M, K, n_row_tiles_64, n_k_tiles, n_groups);
+                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles);
             else
                 kq_quantize_activations_all<false>(
                     sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
-                    M, K, n_row_tiles_64, n_k_tiles, n_groups);
+                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles);
         }
     }
 
@@ -3331,7 +3374,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
         ddr_bypass_drop_panel_or_out(use_ep ? ep_dst : out, panel_out, M, N, out_stride);
     }
 
-    const bool can_cache_act = !use_glu_fp16 && contiguous && (out != sources[0]) && (!use_ep || ep_dst != sources[0]);
+    const bool can_cache_act = !use_glu_fp16 && (local_kg_tiles == KGROUP_TILES) && contiguous && (out != sources[0]) && (!use_ep || ep_dst != sources[0]);
     if (can_cache_act && (hit_act || !ddr_bypass_is_clean(sources[0], uint64_t(M) * uint64_t(K) * 4u))) {
         if (!hit_act) act_sig = kq_act_quick_sig(sources, M, K);
         g_kq_act_cache = {g_hmx_acquire_gen, sources[0], M, K, use_fwht, act_sig, true};
@@ -3348,7 +3391,11 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
     float *out, int64_t M, int64_t N, int64_t K, int64_t out_stride,
     float *const *panel_out, bool use_ep, const float *ep_res, float *ep_dst, bool ep_stats,
     uint32_t unit_k, uint32_t unit_bytes, bool use_fwht, kq_rescale_fn_t rescale_fn) {
-    const uint32_t kg_units = KGROUP / unit_k;
+    // For large-K (>4096) OTF projections (e.g. K=8192 Q8_0/Q6_K), use 2048-elem K-groups (64 tiles):
+    // shrinks per-worker UDMA staging 4x (4.28 MB -> 1.12 MB) so M=512 fits in 1 pass + higher precision!
+    const uint32_t local_kg_tiles = (K > 4096 && KGROUP_TILES > 64u && (2048u % unit_k) == 0u) ? 64u : KGROUP_TILES;
+    const uint32_t local_kgroup = local_kg_tiles * 32u;
+    const uint32_t kg_units = local_kgroup / unit_k;
     if (M <= 0 || M % 64 || N <= 0 || N % 64 || K <= 0 || K % unit_k) return false;
 
     const uint32_t n_mats = W_up ? 2u : 1u;
@@ -3408,7 +3455,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
         parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(zero_sq) *>(o))(p, ps); }, &zero_sq);
     }
 
-    const bool use_glu_fp16 = (W_up == nullptr) && use_fwht && contiguous
+    const bool use_glu_fp16 = (W_up == nullptr) && use_fwht && contiguous && (local_kg_tiles == KGROUP_TILES)
                               && g_glu_fp16_fwht.valid && g_glu_fp16_fwht.ptr == sources[0]
                               && g_glu_fp16_fwht.M == M && g_glu_fp16_fwht.K == K;
     bool hit_act = false;
@@ -3422,7 +3469,8 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
             return false;
         }
     } else {
-        const bool act_cand = contiguous && g_kq_act_cache.valid && g_kq_act_cache.gen == pre_gen
+        const bool act_cand = contiguous && (local_kg_tiles == KGROUP_TILES) && g_kq_act_cache.valid
+                              && g_kq_act_cache.gen == pre_gen
                               && g_kq_act_cache.src0 == sources[0] && g_kq_act_cache.M == M && g_kq_act_cache.K == K
                               && g_kq_act_cache.fwht == use_fwht;
         if (act_cand) {
@@ -3433,11 +3481,11 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
             if (use_fwht)
                 kq_quantize_activations_all<true>(
                     sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
-                    M, K, n_row_tiles_64, n_k_tiles, n_groups);
+                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles);
             else
                 kq_quantize_activations_all<false>(
                     sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
-                    M, K, n_row_tiles_64, n_k_tiles, n_groups);
+                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles);
         }
     }
     if (use_ep) ddr_bypass_ensure_hvx_readable(ep_res, uint64_t(M) * uint64_t(N) * 4u);
@@ -3482,7 +3530,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
             const uint32_t sp = task / n_groups, g = task % n_groups;
             const uint32_t u0 = g * kg_units;
             const uint32_t n_u = (u0 + kg_units <= n_units_total) ? kg_units : (n_units_total - u0);
-            const uint32_t kt0 = g * KGROUP_TILES;
+            const uint32_t kt0 = g * local_kg_tiles;
             uint8_t *dst_wt = wt_base + (size_t(sp >> 1) * n_k_tiles + kt0) * (2 * WT_TILE_BYTES) + (sp & 1) * WT_TILE_BYTES;
             auto *dst_bias = reinterpret_cast<HVX_Vector *>(bias_base + ((size_t(sp) * n_groups + g) * 2) * BIAS_BANK_BYTES);
             float *dst_dw = dw_base + (size_t(sp) * n_groups + g) * 32;
@@ -3511,8 +3559,8 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
         const uint32_t cvt_p_hi = cvt_ctrl(0, 0, 1), cvt_p_lo = cvt_ctrl(1, 1, 0);
         const uint32_t cvt_s_hi = cvt_ctrl(2, 0, 1), cvt_s_lo = cvt_ctrl(3, 1, 0);
         for (uint32_t g = 0; g < n_groups; ++g) {
-            const uint32_t kt0 = g * KGROUP_TILES;
-            const uint32_t tiles_in_g = (kt0 + KGROUP_TILES <= n_k_tiles) ? KGROUP_TILES : (n_k_tiles - kt0);
+            const uint32_t kt0 = g * local_kg_tiles;
+            const uint32_t tiles_in_g = (kt0 + local_kg_tiles <= n_k_tiles) ? local_kg_tiles : (n_k_tiles - kt0);
             for (uint32_t p = 0; p < n_hmx_pairs; ++p) {
                 const uint32_t j = p * 2;
                 const uint8_t *wt_pair = wt_base + (size_t(p) * n_k_tiles + kt0) * (2 * WT_TILE_BYTES);
@@ -3624,7 +3672,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(persistent_otf) *>(o))(p, ps); }, &persistent_otf);
 
     ddr_bypass_drop_panel_or_out(use_ep ? ep_dst : out, panel_out, M, N, out_stride);
-    const bool can_cache_act = !use_glu_fp16 && contiguous && (out != sources[0]) && (!use_ep || ep_dst != sources[0]);
+    const bool can_cache_act = !use_glu_fp16 && (local_kg_tiles == KGROUP_TILES) && contiguous && (out != sources[0]) && (!use_ep || ep_dst != sources[0]);
     if (can_cache_act && (hit_act || !ddr_bypass_is_clean(sources[0], uint64_t(M) * uint64_t(K) * 4u))) {
         if (!hit_act) act_sig = kq_act_quick_sig(sources, M, K);
         g_kq_act_cache = {g_hmx_acquire_gen, sources[0], M, K, use_fwht, act_sig, true};
@@ -3670,9 +3718,9 @@ __attribute__((noinline)) inline bool q8_0_w8a8_pair_32_impl(
     const uint32_t act_sig = contiguous ? kq_act_quick_sig(sources, M, K) : 0u;
     const bool hit_act = contiguous && g_kq_act_cache.valid && g_kq_act_cache.gen == pre_gen
                          && g_kq_act_cache.src0 == sources[0] && g_kq_act_cache.M == M && g_kq_act_cache.K == K
-                         && !g_kq_act_cache.fwht && g_kq_act_cache.sig == act_sig;
+                         && g_kq_act_cache.fwht && g_kq_act_cache.sig == act_sig;
     if (!hit_act) {
-        kq_quantize_activations_all<false>(
+        kq_quantize_activations_all<true>(
             sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
             M, K, n_row_tiles_64, n_k_tiles, n_groups);
     }
@@ -3706,7 +3754,7 @@ __attribute__((noinline)) inline bool q8_0_w8a8_pair_32_impl(
             uint8_t *sb = st_base + size_t(t) * max_grp_bytes;
             memcpy(sb, src_p + size_t(p0) * q8_0_pair_bytes, size_t(np) * q8_0_pair_bytes);
             const uint32_t kt0 = g * KGROUP_TILES;
-            rescale_q8_0_panel_superblock_vtcm(
+            rescale_q8_0_superblock_vtcm<true>(
                 sb, np, wt_base + size_t(kt0) * (2 * WT_TILE_BYTES) + sub * WT_TILE_BYTES, 2 * WT_TILE_BYTES,
                 dw_base + (size_t(sub) * n_groups + g) * 32,
                 reinterpret_cast<HVX_Vector *>(bias_base + ((size_t(sub) * n_groups + g) * 2) * BIAS_BANK_BYTES));
@@ -3768,7 +3816,7 @@ __attribute__((noinline)) inline bool q8_0_w8a8_pair_32_impl(
 
     ddr_bypass_drop_overlap(out_a, uint64_t(M) * 32u * 4u);
     ddr_bypass_drop_overlap(out_b, uint64_t(M) * 32u * 4u);
-    g_kq_act_cache = {g_hmx_acquire_gen, sources[0], M, K, false, act_sig, contiguous};
+    g_kq_act_cache = {g_hmx_acquire_gen, sources[0], M, K, true, act_sig, contiguous};
     hmx_release();
     return true;
 }
@@ -3885,7 +3933,7 @@ inline bool kq_hmx_w8a8_run(SourceAt source_at, const unsigned char *base, const
 #if defined(FTT_W8A8_FWHT_ALL)
             true;
 #else
-            (K > 4096);
+            (K > 4096) || (F == kq_encoding::q6_k);
 #endif
         const float *sources[M];
         bool contiguous = true;
@@ -3898,6 +3946,83 @@ inline bool kq_hmx_w8a8_run(SourceAt source_at, const unsigned char *base, const
             sources, contiguous, base, base_b, M, rows, K, out, out_stride, panel_out,
             static_cast<uint32_t>(F), uint32_t(32 * fmt::unit_tiles), uint32_t(fmt::unit_bytes),
             use_fwht, kq_rescale_fn<F, use_fwht>());
+    }
+}
+
+template <int64_t K, int64_t M, class SourceAt>
+inline bool q8_0_hmx_w8a8_rows(SourceAt source_at, const unsigned char *base, int64_t rows,
+                               float *out, int64_t out_stride, float *const *panel_out) {
+    if constexpr (M < 128 || (M % 64) != 0 || K <= 0 || (K % 64) != 0) {
+        (void)source_at; (void)base; (void)rows; (void)out; (void)out_stride; (void)panel_out;
+        g_fp16_out_arm = false;
+        return false;
+    } else {
+        if (rows <= 0 || (rows % 64) != 0) { g_fp16_out_arm = false; return false; }
+        if (!prepare_q8_0(base, rows, K)) { g_fp16_out_arm = false; return false; }
+        const float *sources[M];
+        bool contiguous = true;
+        for (int64_t m = 0; m < M; ++m) {
+            sources[m] = source_at(m);
+            if (m > 0 && sources[m] != sources[0] + m * K) contiguous = false;
+        }
+        return kq_hmx_w8a8_dispatch(
+            sources, contiguous, base, nullptr, M, rows, K, out, out_stride, panel_out,
+            static_cast<uint32_t>(kq_encoding::q8_0), 64u, uint32_t(q8_0_pair_bytes),
+            /*use_fwht=*/true, &rescale_q8_0_superblock_vtcm<true>);
+    }
+}
+
+template <int64_t K, int64_t M, class SourceAt>
+inline bool q8_0_hmx_w8a8_glu(SourceAt source_at, const unsigned char *gate_base,
+                              const unsigned char *up_base, int64_t rows,
+                              float *out, int64_t out_stride) {
+    if constexpr (M < 128 || (M % 64) != 0 || K <= 0 || (K % 64) != 0) {
+        (void)source_at; (void)gate_base; (void)up_base; (void)rows; (void)out; (void)out_stride;
+        g_fp16_out_arm = false;
+        return false;
+    } else {
+        if (rows <= 0 || (rows % 64) != 0) { g_fp16_out_arm = false; return false; }
+        if (!prepare_q8_0(gate_base, rows, K) || !prepare_q8_0(up_base, rows, K)) {
+            g_fp16_out_arm = false;
+            return false;
+        }
+        const float *sources[M];
+        bool contiguous = true;
+        for (int64_t m = 0; m < M; ++m) {
+            sources[m] = source_at(m);
+            if (m > 0 && sources[m] != sources[0] + m * K) contiguous = false;
+        }
+        return kq_hmx_w8a8_dispatch(
+            sources, contiguous, gate_base, up_base, M, rows, K, out, out_stride, nullptr,
+            static_cast<uint32_t>(kq_encoding::q8_0), 64u, uint32_t(q8_0_pair_bytes),
+            /*use_fwht=*/true, &rescale_q8_0_superblock_vtcm<true>);
+    }
+}
+
+__attribute__((always_inline)) inline void kq_quantize_act_quad_groups(
+    uint8_t *tile_row_base, float *vtcm_da, int64_t M, int64_t r0,
+    float *b0, float *b1, float *b2, float *b3,
+    uint32_t rg, uint32_t n_k_tiles, uint32_t n_groups, bool use_fwht,
+    bool has_mx, HVX_Vector mx0, HVX_Vector mx1, HVX_Vector mx2, HVX_Vector mx3) {
+    if (n_groups == 1u) {
+        if (use_fwht)
+            kq_quantize_act_quad_vtcm<true>(tile_row_base, vtcm_da + r0, b0, b1, b2, b3, rg, 0, n_k_tiles);
+        else if (has_mx)
+            kq_quantize_act_quad_finish(tile_row_base, vtcm_da + r0, b0, b1, b2, b3, rg, 0, n_k_tiles, mx0, mx1, mx2, mx3);
+        else
+            kq_quantize_act_quad_vtcm<false>(tile_row_base, vtcm_da + r0, b0, b1, b2, b3, rg, 0, n_k_tiles);
+        return;
+    }
+    for (uint32_t g = 0; g < n_groups; ++g) {
+        const uint32_t kt0 = g * KGROUP_TILES;
+        const uint32_t n_kt = (kt0 + KGROUP_TILES <= n_k_tiles) ? KGROUP_TILES : (n_k_tiles - kt0);
+        const uint32_t k0 = kt0 * 32;
+        if (use_fwht)
+            kq_quantize_act_quad_vtcm<true>(tile_row_base, vtcm_da + size_t(g) * M + r0,
+                b0 + k0, b1 + k0, b2 + k0, b3 + k0, rg, kt0, n_kt);
+        else
+            kq_quantize_act_quad_vtcm<false>(tile_row_base, vtcm_da + size_t(g) * M + r0,
+                b0 + k0, b1 + k0, b2 + k0, b3 + k0, rg, kt0, n_kt);
     }
 }
 
@@ -4043,8 +4168,9 @@ __attribute__((noinline)) inline bool norm_apply_w8a8_handoff_impl(
     if (M < 128 || (M % 64) != 0 || N <= 0 || (N % 64) != 0 || N > 4096) return false;
     const uint32_t n_row_tiles_64 = uint32_t(M / 64);
     const uint32_t n_k_tiles = uint32_t(N / 32);
+    const uint32_t n_groups = (n_k_tiles + KGROUP_TILES - 1u) / KGROUP_TILES;
     const uint32_t act_bytes = (n_row_tiles_64 * n_k_tiles * ACT_TILE_BYTES + 2047u) & ~2047u;
-    const uint32_t da_bytes = (uint32_t(M * 4) + 2047u) & ~2047u;
+    const uint32_t da_bytes = (uint32_t(n_groups * M * 4) + 2047u) & ~2047u;
     const uint32_t quad_bytes = uint32_t(4 * N * 4);
     const uint32_t quad_aligned = (quad_bytes + 2047u) & ~2047u;
     const uint32_t stage_per_part = 2 * quad_aligned;
@@ -4164,10 +4290,8 @@ __attribute__((noinline)) inline bool norm_apply_w8a8_handoff_impl(
             }
             if (skip_ddr_write) kq_write_sig_quad_rows(dst, M, N, q, total_quads, b0, b3);
             uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
-            if (use_fwht)
-                kq_quantize_act_quad_vtcm<true>(tile_row_base, vtcm_da + r0, b0, b1, b2, b3, rg, 0, n_k_tiles);
-            else
-                kq_quantize_act_quad_finish(tile_row_base, vtcm_da + r0, b0, b1, b2, b3, rg, 0, n_k_tiles, mx0, mx1, mx2, mx3);
+            kq_quantize_act_quad_groups(tile_row_base, vtcm_da, M, r0, b0, b1, b2, b3,
+                rg, n_k_tiles, n_groups, use_fwht, true, mx0, mx1, mx2, mx3);
         }
     };
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(worker) *>(o))(p, ps); }, &worker);
@@ -4205,8 +4329,9 @@ __attribute__((noinline)) inline bool paged_attention_combine_w8a8_handoff_impl(
     const bool skip_ddr = do_w8a8_handoff && skip_ddr_write;
     const uint32_t n_row_tiles_64 = uint32_t(M / 64);
     const uint32_t n_k_tiles = uint32_t(N / 32);
+    const uint32_t n_groups = (n_k_tiles + KGROUP_TILES - 1u) / KGROUP_TILES;
     const uint32_t act_bytes = do_w8a8_handoff ? ((n_row_tiles_64 * n_k_tiles * ACT_TILE_BYTES + 2047u) & ~2047u) : 0u;
-    const uint32_t da_bytes = do_w8a8_handoff ? ((uint32_t(M * 4) + 2047u) & ~2047u) : 0u;
+    const uint32_t da_bytes = do_w8a8_handoff ? ((uint32_t(n_groups * M * 4) + 2047u) & ~2047u) : 0u;
     const uint32_t quad_bytes = uint32_t(4 * N * 4);
     const uint32_t quad_aligned = (quad_bytes + 2047u) & ~2047u;
     const uint32_t stage_per_part = 2 * quad_aligned;
@@ -4283,10 +4408,9 @@ __attribute__((noinline)) inline bool paged_attention_combine_w8a8_handoff_impl(
             if (do_w8a8_handoff) {
                 if (skip_ddr) kq_write_sig_quad_rows(dst, M, N, q, total_quads, b0, b3);
                 uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
-                if (use_fwht)
-                    kq_quantize_act_quad_vtcm<true>(tile_row_base, vtcm_da + r0, b0, b1, b2, b3, rg, 0, n_k_tiles);
-                else
-                    kq_quantize_act_quad_vtcm<false>(tile_row_base, vtcm_da + r0, b0, b1, b2, b3, rg, 0, n_k_tiles);
+                const HVX_Vector vz = Q6_V_vzero();
+                kq_quantize_act_quad_groups(tile_row_base, vtcm_da, M, r0, b0, b1, b2, b3,
+                    rg, n_k_tiles, n_groups, use_fwht, false, vz, vz, vz, vz);
             }
         }
     };
@@ -4312,8 +4436,9 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
     if (M < 128 || (M % 64) != 0 || N <= 0 || (N % 64) != 0 || N > 4096) return false;
     const uint32_t n_row_tiles_64 = uint32_t(M / 64);
     const uint32_t n_k_tiles = uint32_t(N / 32);
+    const uint32_t n_groups = (n_k_tiles + KGROUP_TILES - 1u) / KGROUP_TILES;
     const uint32_t act_bytes = (n_row_tiles_64 * n_k_tiles * ACT_TILE_BYTES + 2047u) & ~2047u;
-    const uint32_t da_bytes = (uint32_t(M * 4) + 2047u) & ~2047u;
+    const uint32_t da_bytes = (uint32_t(n_groups * M * 4) + 2047u) & ~2047u;
     const uint32_t quad_bytes = uint32_t(4 * N * 4);
     const uint32_t quad_aligned = (quad_bytes + 2047u) & ~2047u;
     const uint32_t slot_bytes = 2 * quad_aligned;  // lhs + rhs per buffer
@@ -4332,10 +4457,28 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
     const bool lhs_fp16 = fp16_buf_consume(lhs, M, N);
     const uint32_t lhs_quad_bytes = uint32_t(4 * N * (lhs_fp16 ? 2 : 4));
     const uint32_t lhs_stage_off = lhs_fp16 ? (quad_bytes / 2u) : 0u;
+    const uint64_t lhs_total_bytes = uint64_t(M) * uint64_t(N) * (lhs_fp16 ? 2u : 4u);
     const bool use_bypass = (uint64_t(M) * uint64_t(N) * 4u >= 2u * 1024u * 1024u);
-    if (use_bypass)
-        ddr_bypass_flush_if_needed2(lhs, uint64_t(M) * uint64_t(N) * (lhs_fp16 ? 2u : 4u),
-                                    rhs, uint64_t(M) * uint64_t(N) * 4u);
+    const void *lhs_src = lhs;
+    bool use_bypass_lhs = use_bypass;
+    if (lhs_fp16 && !skip_ddr_write && lhs == dst) {
+        // Avoid parallel in-place FP16->FP32 expansion overwriting unread FP16 rows.
+        ddr_bypass_ensure_hvx_readable(lhs, lhs_total_bytes);
+        unsigned char *snap = reinterpret_cast<unsigned char *>(row_scratch(0, (lhs_total_bytes + 3u) / 4u));
+        parallel_for(M, [&](int64_t r0, int64_t r1) {
+            memcpy(snap + uint64_t(r0) * uint64_t(N) * 2u,
+                   reinterpret_cast<const unsigned char *>(lhs) + uint64_t(r0) * uint64_t(N) * 2u,
+                   uint64_t(r1 - r0) * uint64_t(N) * 2u);
+        });
+        lhs_src = snap;
+        use_bypass_lhs = false;
+    }
+    if (use_bypass) {
+        if (use_bypass_lhs)
+            ddr_bypass_flush_if_needed2(lhs_src, lhs_total_bytes, rhs, uint64_t(M) * uint64_t(N) * 4u);
+        else
+            ddr_bypass_flush_if_needed(rhs, uint64_t(M) * uint64_t(N) * 4u);
+    }
     const bool use_nt = !((reinterpret_cast<uintptr_t>(dst) | (N * 4)) & 127)
                         && (uint64_t(M) * uint64_t(N) * 4u > 2u * 1024u * 1024u);
     const uint32_t total_quads = n_row_tiles_64 * 16;
@@ -4348,8 +4491,8 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
         udma_ring &ring = g_w8a8_udma_rings[part];
         udma_descriptor *pend[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
         auto issue = [&](uint32_t q, int b) {
-            const uint8_t *ls_p = reinterpret_cast<const uint8_t *>(lhs) + uint64_t(q) * lhs_quad_bytes;
-            pend[b][0] = udma_push_contig_v81(ring, ls_p, sbuf[b] + lhs_stage_off, lhs_quad_bytes, use_bypass);
+            const uint8_t *ls_p = reinterpret_cast<const uint8_t *>(lhs_src) + uint64_t(q) * lhs_quad_bytes;
+            pend[b][0] = udma_push_contig_v81(ring, ls_p, sbuf[b] + lhs_stage_off, lhs_quad_bytes, use_bypass_lhs);
             pend[b][1] = udma_push_contig_v81(ring, rhs + int64_t(q) * 4 * N, sbuf[b] + quad_aligned, quad_bytes, use_bypass);
         };
         const HVX_VectorPred q_all = hvx_pred_all_true();
@@ -4441,12 +4584,9 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
             }
             if (skip_ddr_write) kq_write_sig_quad_rows(dst, M, N, q, total_quads, lb0, lb0 + 3 * N);
             uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
-            if (use_fwht)
-                kq_quantize_act_quad_vtcm<true>(tile_row_base, vtcm_da + r0,
-                    lb0, lb0 + N, lb0 + 2 * N, lb0 + 3 * N, rg, 0, n_k_tiles);
-            else
-                kq_quantize_act_quad_finish(tile_row_base, vtcm_da + r0,
-                    lb0, lb0 + N, lb0 + 2 * N, lb0 + 3 * N, rg, 0, n_k_tiles, mx[0], mx[1], mx[2], mx[3]);
+            kq_quantize_act_quad_groups(tile_row_base, vtcm_da, M, r0,
+                lb0, lb0 + N, lb0 + 2 * N, lb0 + 3 * N,
+                rg, n_k_tiles, n_groups, use_fwht, true, mx[0], mx[1], mx[2], mx[3]);
         }
     };
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(worker) *>(o))(p, ps); }, &worker);
@@ -4474,8 +4614,9 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
     if (tokens < 128 || (tokens % 64) != 0 || N <= 0 || (N % 64) != 0 || N > 4096) return false;
     const uint32_t n_row_tiles_64 = uint32_t(tokens / 64);
     const uint32_t n_k_tiles = uint32_t(N / 32);
+    const uint32_t n_groups = (n_k_tiles + KGROUP_TILES - 1u) / KGROUP_TILES;
     const uint32_t act_bytes = (n_row_tiles_64 * n_k_tiles * ACT_TILE_BYTES + 2047u) & ~2047u;
-    const uint32_t da_bytes = (uint32_t(tokens * 4) + 2047u) & ~2047u;
+    const uint32_t da_bytes = (uint32_t(n_groups * tokens * 4) + 2047u) & ~2047u;
     const uint32_t quad_bytes = uint32_t(4 * N * 4);
     const uint32_t quad_aligned = (quad_bytes + 2047u) & ~2047u;
     const uint32_t slot_bytes = 2 * quad_aligned;  // x + z per buffer
@@ -4499,14 +4640,32 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
     uint8_t *sbase = vtcm + hmx_vtcm_bytes - stage_total;
 
     const bool use_bypass = (x_total_bytes >= 2u * 1024u * 1024u) || (z_total_bytes >= 2u * 1024u * 1024u);
-    if (use_bypass)
-        ddr_bypass_flush_if_needed2(rows, x_total_bytes, z, z_total_bytes);
+    const void *x_src = rows;
+    bool use_bypass_x = use_bypass;
+    if (x_fp16 && !skip_ddr_write) {
+        // Parallel in-place FP16->FP32 expansion into `rows` would overwrite unread FP16 rows across threads.
+        ddr_bypass_ensure_hvx_readable(rows, x_total_bytes);
+        unsigned char *snap = reinterpret_cast<unsigned char *>(row_scratch(0, (x_total_bytes + 3u) / 4u));
+        parallel_for(tokens, [&](int64_t r0, int64_t r1) {
+            memcpy(snap + uint64_t(r0) * uint64_t(N) * 2u,
+                   reinterpret_cast<const unsigned char *>(rows) + uint64_t(r0) * uint64_t(N) * 2u,
+                   uint64_t(r1 - r0) * uint64_t(N) * 2u);
+        });
+        x_src = snap;
+        use_bypass_x = false;
+    }
+    if (use_bypass) {
+        if (use_bypass_x)
+            ddr_bypass_flush_if_needed2(x_src, x_total_bytes, z, z_total_bytes);
+        else
+            ddr_bypass_flush_if_needed(z, z_total_bytes);
+    }
     const bool use_nt = !((reinterpret_cast<uintptr_t>(rows) | (N * 4)) & 127)
                         && (uint64_t(tokens) * uint64_t(N) * 4u >= 2u * 1024u * 1024u);
     const uint32_t total_quads = n_row_tiles_64 * 16;
     constexpr int vectors = ValueDim / 32;
     constexpr int vectors_h = ValueDim / 64;
-    const bool fast_fp16 = x_fp16 && z_fp16 && !use_fwht && skip_ddr_write && (heads <= 32);
+    const bool fast_fp16 = x_fp16 && z_fp16 && !use_fwht && skip_ddr_write && (heads <= 32) && (n_groups == 1u);
 
     auto worker = [&](unsigned part, unsigned parts) {
         const uint32_t q_begin = total_quads * part / parts;
@@ -4517,8 +4676,8 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
         udma_descriptor *pend[2][2] = {{nullptr, nullptr}, {nullptr, nullptr}};
         auto issue = [&](uint32_t q, int b) {
             if (x_fp16)
-                pend[b][0] = udma_push_contig_v81(ring, reinterpret_cast<const _Float16 *>(rows) + int64_t(q) * 4 * N,
-                                                  sbuf[b] + x_quad_bytes, x_quad_bytes, use_bypass);
+                pend[b][0] = udma_push_contig_v81(ring, reinterpret_cast<const _Float16 *>(x_src) + int64_t(q) * 4 * N,
+                                                  sbuf[b] + x_quad_bytes, x_quad_bytes, use_bypass_x);
             else
                 pend[b][0] = udma_push_contig_v81(ring, rows + int64_t(q) * 4 * N, sbuf[b], quad_bytes, use_bypass);
             if (z_fp16)
@@ -4798,12 +4957,9 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
             }
             if (skip_ddr_write) kq_write_sig_quad_rows(rows, tokens, N, q, total_quads, xb0, xb0 + 3 * N);
             uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
-            if (use_fwht)
-                kq_quantize_act_quad_vtcm<true>(tile_row_base, vtcm_da + r0,
-                    xb0, xb0 + N, xb0 + 2 * N, xb0 + 3 * N, rg, 0, n_k_tiles);
-            else
-                kq_quantize_act_quad_finish(tile_row_base, vtcm_da + r0,
-                    xb0, xb0 + N, xb0 + 2 * N, xb0 + 3 * N, rg, 0, n_k_tiles, mx[0], mx[1], mx[2], mx[3]);
+            kq_quantize_act_quad_groups(tile_row_base, vtcm_da, tokens, r0,
+                xb0, xb0 + N, xb0 + 2 * N, xb0 + 3 * N,
+                rg, n_k_tiles, n_groups, use_fwht, true, mx[0], mx[1], mx[2], mx[3]);
         }
     };
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(worker) *>(o))(p, ps); }, &worker);

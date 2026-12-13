@@ -1,6 +1,9 @@
 // flagmega-kernel: rope/decode platform=hexagon/v73
 #include <ftt/arch/hexagon/pool.h>
 #include <ftt/arch/hexagon/math_hvx.h>
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+#include <ftt/arch/hexagon/hmx_w8a8.h>
+#endif
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% for call in render_calls %}
 {% if call.family == "rope" and call.variant == "decode" %}
@@ -11,6 +14,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const rope_cosine = {{ call.cosine | cppexpr }};
     auto *const rope_sine = {{ call.sine | cppexpr }};
     auto *const rope_result = {{ call.result | cppexpr }};
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+        rope_source, uint64_t({{ call.local_capacity }}LL) * sizeof(*rope_source));
+#endif
 {% if call.head_dim % 32 == 0 and call.rotary_dim % 64 == 0 and call.rotary_dim <= call.head_dim and call.local_capacity % call.head_dim == 0 %}
     if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(rope_source)>>, float>
                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(rope_cosine)>>, float>
@@ -119,6 +126,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             } else {
                 run_tokens(0, n_toks);
             }
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            ftt::hexagon::hmx_w8a8::ddr_bypass_drop_overlap(
+                rope_result, uint64_t({{ call.local_capacity }}LL) * sizeof(*rope_result));
+#endif
             return;
         }
     }
@@ -144,6 +155,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% else %}
     run_generic(0, {{ call.local_capacity }}LL);
 {% endif %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    ftt::hexagon::hmx_w8a8::ddr_bypass_drop_overlap(
+        rope_result, uint64_t({{ call.local_capacity }}LL) * sizeof(*rope_result));
+#endif
 }
 {% endif %}
 {% endfor %}

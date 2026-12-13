@@ -669,7 +669,12 @@ class HexagonPipelineBackend:
         prefill = list(prefill)
         sets = [prefill] if prefill and isinstance(prefill[0], (str, Path)) else [list(s) for s in prefill]
         w8_mb_env = os.environ.get("FLAGMEGA_HEXAGON_W8A8_CACHE_MB")
-        w8_enable = (os.environ.get("FLAGMEGA_HEXAGON_W8A8_HMX") == "1") or (w8_mb_env is not None)
+        w8_env = os.environ.get("FLAGMEGA_HEXAGON_W8A8_HMX")
+        if w8_env is None:
+            w8_default = "1" if os.environ.get("FLAGMEGA_HEXAGON_ARCH", "v81" if os.name == "nt" else "v73") == "v81" else "0"
+            w8_enable = (w8_default == "1") or (w8_mb_env is not None)
+        else:
+            w8_enable = (w8_env == "1") or (w8_mb_env is not None)
         self._dynamic_rdata_sessions: list[tuple[Any, list[Any]]] = []
         self._rdata_is_delayed: bool = os.environ.get("FLAGMEGA_HEXAGON_DELAYED_MMAP") == "1"
         self._w8_rdata_by_session: dict[int, list[Any]] = {}

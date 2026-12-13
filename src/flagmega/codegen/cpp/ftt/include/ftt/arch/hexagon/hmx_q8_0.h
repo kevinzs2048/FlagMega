@@ -208,7 +208,10 @@ inline void hmx_unlock() { hexkl_micro_hmx_unlock(); }
 // only while no pool worker runs: HVX work of the workers under an HMX lock
 // hung the DSP.
 inline void hmx_drop() {
-    if (g_hmx.resource) HAP_compute_res_release(g_hmx.resource);
+    if (g_hmx.resource) {
+        HAP_compute_res_release(g_hmx.resource);
+        ++g_hmx_acquire_gen;
+    }
     g_hmx.resource = 0;
 }
 

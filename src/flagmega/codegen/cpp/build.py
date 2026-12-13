@@ -145,7 +145,7 @@ def hexagon_v73_toolchain() -> CppToolchain:
             target_flags += ("-DFTT_POOL_PARTS=8",)
         if os.environ.get("FLAGMEGA_HEXAGON_Q4K_VRMPY", "0") == "1":
             target_flags += ("-DFTT_HEXAGON_Q4K_VRMPY=1",)
-        if os.environ.get("FLAGMEGA_HEXAGON_W8A8_HMX") == "1":
+        if os.environ.get("FLAGMEGA_HEXAGON_W8A8_HMX", "1" if arch == "v81" else "0") == "1":
             target_flags += ("-DFTT_HEXAGON_W8A8_HMX=1",)
         if os.environ.get("FLAGMEGA_HEXAGON_KERNEL_PROFILE") == "1":
             target_flags += ("-DFTT_KERNEL_PROFILE=1",)

@@ -2,6 +2,9 @@
 {# Top-k routed experts of native GGUF K-quant stacks, one token row at a time (ftt/arch/hexagon/moe_hvx.h):
    router, softmax, top-k, the selected experts' SwiGLU and the sigmoid-gated shared expert. #}
 #include <ftt/arch/hexagon/moe_hvx.h>
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+#include <ftt/arch/hexagon/hmx_w8a8.h>
+#endif
 {% import "entrypoints/_common.cpp.jinja" as entry with context %}
 {% if render_calls is defined %}
 {% for call in render_calls %}
@@ -35,6 +38,12 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>,
                   "routed_experts: FP32 router and result");
 {% if call.tokens > 1 %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+        ftt_value, uint64_t({{ call.tokens }}LL) * uint64_t({{ call.hidden }}LL) * sizeof(*ftt_value));
+    ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+        ftt_shared, uint64_t({{ call.tokens }}LL) * uint64_t({{ call.hidden }}LL) * sizeof(*ftt_shared));
+#endif
     // Several rows (prefill): routed together, each selected expert's panels streamed once per call.
     if (ftt::hexagon::moe_rows_reserve({{ call.tokens }}LL, {{ call.hidden }}LL, {{ call.intermediate }}LL,
                                        {{ call.top_k }}LL, {{ call.experts }}LL)) {
@@ -94,6 +103,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             {{ call.intermediate }}LL, {{ call.top_k }}, {{ "true" if call.normalize else "false" }},
             {{ "true" if call.scoring == "sigmoid" else "false" }},
             reinterpret_cast<const float *>(ftt_router_bias), float({{ "%.9g" | format(call.scaling) }}));
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        ftt::hexagon::hmx_w8a8::ddr_bypass_drop_overlap(
+            ftt_result, uint64_t({{ call.tokens }}LL) * uint64_t({{ call.hidden }}LL) * sizeof(*ftt_result));
+#endif
         return;
     }
 {% endif %}
