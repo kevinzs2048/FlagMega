@@ -14,10 +14,6 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const rope_cosine = {{ call.cosine | cppexpr }};
     auto *const rope_sine = {{ call.sine | cppexpr }};
     auto *const rope_result = {{ call.result | cppexpr }};
-#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
-        rope_source, uint64_t({{ call.local_capacity }}LL) * sizeof(*rope_source));
-#endif
 {% if call.head_dim % 32 == 0 and call.rotary_dim % 64 == 0 and call.rotary_dim <= call.head_dim and call.local_capacity % call.head_dim == 0 %}
     if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(rope_source)>>, float>
                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(rope_cosine)>>, float>
@@ -75,6 +71,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             const ftt::dim_t heads = ftt_heads;
             const ftt::dim_t n_toks = ftt_rows / heads;
             const ftt::dim_t c_stride = ftt_cos_stride;
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            if constexpr ((ftt_dim % 64) == 0 && (ftt_rot % 64) == 0) {
+                if (n_toks >= 128 && (n_toks % 8) == 0
+                    && ftt::hexagon::hmx_w8a8::rope_udma_q_v81_impl<int(ftt_dim), int(ftt_rot)>(
+                        src, cs_base, sn_base, dst, n_toks, heads, c_stride,
+                        {{ "true" if call.w8a8_q_fp16_out | default(false) else "false" }}))
+                    return;
+            }
+            ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+                rope_source, uint64_t({{ call.local_capacity }}LL) * sizeof(*rope_source));
+#endif
             constexpr ftt::dim_t n_vec = ftt_dim / 32;
             constexpr ftt::dim_t r_vec = ftt_rot / 32;
             constexpr ftt::dim_t half = ftt_rot / 64;
@@ -134,6 +141,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
     }
 {% endif %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
+        rope_source, uint64_t({{ call.local_capacity }}LL) * sizeof(*rope_source));
+#endif
     auto run_generic = [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
         for (ftt::dim_t rope_offsets = ftt_begin; rope_offsets < ftt_end; ++rope_offsets) {
             if (!({{ call.active | cppexpr }})) continue;

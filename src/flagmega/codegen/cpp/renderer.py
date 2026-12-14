@@ -589,9 +589,9 @@ def _pair_hexagon_gdn_fp16_io(descriptor) -> None:
         if call.get("activation_quantization") != "fp16_hmx":
             return False
         enc = call.get("weight_encoding")
-        if enc not in ("Q4_K", "Q5_K", "Q6_K"):
+        if enc not in ("Q4_K", "Q5_K", "Q6_K", "Q8_0"):
             return False
-        unit_k = 512 if enc == "Q6_K" else 256
+        unit_k = 64 if enc == "Q8_0" else (512 if enc == "Q6_K" else 256)
         k = call.get("k")
         return (call.get("local_m", 1) == rows and call.get("local_n_capacity") == cols
                 and isinstance(k, int) and k >= 64 and k % unit_k == 0
@@ -844,9 +844,9 @@ def _pair_hexagon_attn_fp16_io(descriptor) -> None:
         if call.get("activation_quantization") != "fp16_hmx":
             return False
         enc = call.get("weight_encoding")
-        if enc not in ("Q4_K", "Q5_K", "Q6_K"):
+        if enc not in ("Q4_K", "Q5_K", "Q6_K", "Q8_0"):
             return False
-        unit_k = 512 if enc == "Q6_K" else 256
+        unit_k = 64 if enc == "Q8_0" else (512 if enc == "Q6_K" else 256)
         k = call.get("k")
         return (call.get("local_m", 1) == rows and call.get("local_n_capacity") == cols
                 and isinstance(k, int) and k >= 64 and k % unit_k == 0
@@ -862,6 +862,52 @@ def _pair_hexagon_attn_fp16_io(descriptor) -> None:
         fn_list.sort(key=lambda item: int(item[1]["ordinal"]))
         n = len(fn_list)
         for pos, (idx_c, c) in enumerate(fn_list):
+            if c.get("family") == "rope" and c.get("variant") == "decode":
+                # Standalone RoPE (no-QK-Norm models such as MiniCPM5-15B): pair Q_proj -> rope -> paged_attention_partial
+                # for compact FP16 UDMA IO + g_q_max_board (eliminating L2 flushes, scan_q, and half of Q DDR traffic).
+                hd = c.get("head_dim", 0)
+                rot = c.get("rotary_dim", hd)
+                cap = c.get("local_capacity", 0)
+                q_out = c.get("result")
+                if (not isinstance(hd, int) or hd <= 0 or hd % 64 != 0
+                        or not isinstance(rot, int) or rot <= 0 or rot % 64 != 0 or rot > hd
+                        or not isinstance(cap, int) or cap * 4 < 2 * 1024 * 1024
+                        or not isinstance(q_out, str) or ("block_local_data" not in q_out and "workspace" not in q_out)
+                        or pos + 1 >= n):
+                    continue
+                idx_r, r = fn_list[pos + 1]
+                if (int(r["ordinal"]) != int(c["ordinal"]) + 1
+                        or r.get("family") != "paged_attention_partial"
+                        or r.get("context_shards") != 1
+                        or r.get("head_dim") != hd
+                        or q_out not in str(r.get("query", ""))):
+                    continue
+                qh = r.get("num_query_heads", 0)
+                if not isinstance(qh, int) or qh <= 0 or cap % (qh * hd) != 0:
+                    continue
+                tokens = cap // (qh * hd)
+                if tokens < 128 or tokens % 64 != 0 or r.get("local_capacity") != tokens * qh:
+                    continue
+                dead_out = True
+                for _, later in fn_list[pos + 2:]:
+                    if any(q_out in ref for ref in _hexagon_call_input_refs(later)):
+                        dead_out = False
+                        break
+                    if later.get("result") == q_out or later.get("output") == q_out:
+                        break
+                if dead_out:
+                    calls[idx_c]["w8a8_q_fp16_out"] = True
+                q_in = c.get("source")
+                if isinstance(q_in, str) and _hexagon_buf_dead_after(fn_list, pos, q_in):
+                    for back in range(pos - 1, -1, -1):
+                        idx_p, p = fn_list[back]
+                        if p.get("result") == q_in:
+                            if is_w8a8_mm(p, tokens, qh * hd):
+                                calls[idx_p]["w8a8_fp16_out"] = True
+                            break
+                        if q_in in _hexagon_call_input_refs(p):
+                            break
+                continue
             if c.get("family") != "qkv_rope_with_cache" or c.get("variant") != "decode":
                 continue
             q = c.get("q")

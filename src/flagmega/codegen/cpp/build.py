@@ -292,7 +292,7 @@ struct ftt_w8a8_arena_slab {{
     bool delayed;
     int bound_program;  // -1 = global permanent, >= 0 = per-program delayed HAP_mmap
 }};
-static ftt_w8a8_arena_slab g_w8a8_arenas[16] = {{}};
+static ftt_w8a8_arena_slab g_w8a8_arenas[32] = {{}};
 static unsigned int g_w8a8_arena_count = 0;
 static int g_w8a8_active_program = -1;
 unsigned int ftt_hexagon_w8a8_arena_epoch = 0;
@@ -349,7 +349,7 @@ static int ftt_w8a8_arena_ctrl(unsigned program, const unsigned char *in, int in
                 unsigned long long cap = 0;
                 memcpy(&fd, in + 4 + 16 * i, 4);
                 memcpy(&cap, in + 12 + 16 * i, 8);
-                if (fd < 0 || cap == 0 || g_w8a8_arena_count >= 16u) {{ status = 91; break; }}
+                if (fd < 0 || cap == 0 || g_w8a8_arena_count >= 32u) {{ status = 91; break; }}
                 if (bound_prog >= 0) {{
                     // Delayed per-program slab: verify HAP_mmap succeeds once, then unmap until bound_prog runs.
                     void *probe = HAP_mmap(nullptr, static_cast<int>(cap), HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);

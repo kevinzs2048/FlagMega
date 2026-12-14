@@ -243,7 +243,7 @@ class HexagonSession:
         remaining = int(total_bytes)
         registered = 0
         prog_word = 0xFFFE | (((int(bind_program) + 1) << 16) if bind_program is not None else 0)
-        while remaining > 0 and len(self._w8a8_arenas) < 16:
+        while remaining > 0 and len(self._w8a8_arenas) < 32:
             slab = min(remaining, int(max_slab_bytes))
             buf = None
             try:

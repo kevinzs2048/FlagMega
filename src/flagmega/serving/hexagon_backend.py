@@ -41,6 +41,36 @@ _NT_COPY_FN = None
 _NT_COPY_PROBED = False
 
 
+def _host_total_ram_gb() -> float:
+    """Return total physical host RAM in GiB (0.0 if unavailable)."""
+    try:
+        if os.name == "nt":
+            class _MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            st = _MEMSTAT()
+            st.dwLength = ctypes.sizeof(_MEMSTAT)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return float(st.ullTotalPhys) / float(1 << 30)
+        elif hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            psize = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and psize > 0:
+                return float(pages * psize) / float(1 << 30)
+    except Exception:
+        pass
+    return 0.0
+
+
 def _get_nt_copy_fn():
     """Return ctypes callable `flagmega_fast_copy_nt(dst, src, nbytes, workers)` if available."""
     global _NT_COPY_FN, _NT_COPY_PROBED
@@ -921,10 +951,15 @@ class HexagonPipelineBackend:
         # Single-session pipeline owns the DSP: set KEEP_VTCM (bit 1) to avoid ~120 us/tok VTCM acquire+release.
         unique_sessions = len({id(p.session) for p in self.parts if p.session is not None})
         self._keep_vtcm_flag = 2 if unique_sessions == 1 else 0
-        # Optional pre-packed W8A8 weight cache arena for dense small models (opt-in via env; zero impact on Decode/MoE).
+        # Pre-packed W8A8 weight cache arena:
+        # - Small dense models (total_rdata <= 4.5 GiB): cache up to 1.65x rdata per prefill part.
+        # - Large MoE models on >= 40 GiB hosts (e.g. 48 GB X2EE): selectively cache ONLY dense
+        #   projections (~64-256 MiB per prefill part, ~1.4-2.5 GiB total, 0 MoE cache) inside
+        #   delayed per-program slabs (0 impact on Decode, 0 allocation on <= 32 GB hosts).
         if w8_enable and w8_mb_env != "0" and self.prefill_tokens >= 128:
             total_rdata = sum(int(p.manifest.get("rdata", {}).get("nbytes", 0)) for p in self.parts if p.session is not None)
-            if w8_mb_env is not None or total_rdata <= (4608 << 20):
+            dense_only_large = (w8_mb_env is None and total_rdata > (4608 << 20) and _host_total_ram_gb() >= 40.0)
+            if w8_mb_env is not None or total_rdata <= (4608 << 20) or dense_only_large:
                 delayed_mode = os.environ.get("FLAGMEGA_HEXAGON_DELAYED_MMAP") == "1"
                 # Group prefill parts by session (largest prefill set) to detect multi-part single-session models (e.g. 4B).
                 pf_chain = self.prefill_sets.get(self.prefill_tokens, ())
@@ -941,7 +976,28 @@ class HexagonPipelineBackend:
                     mapped_b = sum(b.nbytes for b in sess._buffers.values() if id(b) not in rdata_ids)
                     sess_rdata_b = sum(b.nbytes for b in sess_rdata)
                     max_arena_b = 0
-                    if (delayed_mode or can_set_delayed) and w8_mb_env is None:
+                    if dense_only_large:
+                        if not (delayed_mode or can_set_delayed):
+                            continue
+                        # Keep >= 3.5 GiB MCDM safety margin below the ~31.06 GiB Windows cap.
+                        mcdm_cap_b = int(min(_host_total_ram_gb() * 0.62, 27.5) * (1 << 30))
+                        budget_rem = min(3072 << 20, max(0, mcdm_cap_b - total_rdata - mapped_b))
+                        for pf_p in parts_in_sess:
+                            if budget_rem < (64 << 20):
+                                break
+                            n_layers = len(pf_p.metadata.get("imported_layer_indices", ()))
+                            if n_layers <= 0:
+                                continue
+                            rb = int(pf_p.manifest.get("rdata", {}).get("nbytes", 0))
+                            # ~56-64 MiB per layer covers all dense projections (QKV/O/Gate/GDN/Shared) without MoE.
+                            need = min(256 << 20, max(64 << 20, ((n_layers * 56 + 63) // 64) * (64 << 20)))
+                            headroom = max(0, (3648 << 20) - rb - mapped_b)
+                            target = (min(need, headroom, budget_rem) // (64 << 20)) * (64 << 20)
+                            if target >= (64 << 20):
+                                reg = sess.register_w8a8_arena(target, max_slab_bytes=target, bind_program=pf_p.program)
+                                budget_rem = max(0, budget_rem - reg)
+                                max_arena_b = max(max_arena_b, reg)
+                    elif (delayed_mode or can_set_delayed) and w8_mb_env is None:
                         # Per-part delayed W8A8 arena: each prefill part gets its own slab mapped lazily
                         # AFTER rdata is mapped (zero VA fragmentation, zero mmap overhead on Decode!).
                         for pf_p in parts_in_sess:

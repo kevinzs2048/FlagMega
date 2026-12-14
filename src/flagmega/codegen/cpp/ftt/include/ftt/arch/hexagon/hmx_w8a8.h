@@ -5781,6 +5781,194 @@ __attribute__((noinline)) inline bool qkv_rope_udma_qkv_impl(
     }
 }
 
+// Fused 153 GB/s UDMA standalone RoPE (no-QK-Norm models such as MiniCPM5-15B):
+// - Streams FP16 or FP32 Q via 1D UDMA src_bypass=1 (zero L2 flush after W8A8 q_proj)
+// - Rotates in exact FP32 HVX and computes per-head max|Q_rot| -> publishes g_q_max_board (eliminates scan_q!)
+// - Writes compact FP16 Q_rot directly to VTCM (<= 2 MiB) or via 1D UDMA dst_bypass=1 (zero L2 flush in Attention!)
+template <int HeadDim, int RotDim>
+__attribute__((noinline)) inline bool rope_udma_q_v81_impl(
+    const float *q_src, const float *cos_tbl, const float *sin_tbl, float *q_dst,
+    int64_t tokens, int64_t q_heads, int64_t cos_step, bool want_q_fp16_out = false) {
+    if constexpr (HeadDim % 64 != 0 || RotDim % 64 != 0 || RotDim > HeadDim) {
+        (void)q_src; (void)cos_tbl; (void)sin_tbl; (void)q_dst;
+        (void)tokens; (void)q_heads; (void)cos_step; (void)want_q_fp16_out;
+        return false;
+    } else {
+    if (tokens < 128 || (tokens % 8) != 0 || q_heads <= 0 || q_heads > 256) return false;
+    const uint64_t q_fp32_bytes = uint64_t(tokens) * uint64_t(q_heads) * uint64_t(HeadDim) * 4u;
+    if (q_fp32_bytes < 1024u * 1024u) return false;
+    const bool q_in_fp16 = fp16_buf_consume(q_src, tokens, q_heads * HeadDim);
+    const bool q_out_fp16 = want_q_fp16_out && ((tokens % 64) == 0) && (q_src != q_dst || q_in_fp16);
+    constexpr int64_t B = 8;
+    const uint32_t q_grp_in_bytes = uint32_t(B * q_heads * HeadDim * (q_in_fp16 ? 2 : 4));
+    const uint32_t q_grp_out_bytes = uint32_t(B * q_heads * HeadDim * (q_out_fp16 ? 2 : 4));
+    const uint32_t q_grp_max_bytes = q_grp_in_bytes > q_grp_out_bytes ? q_grp_in_bytes : q_grp_out_bytes;
+    const uint32_t slot_bytes = (q_grp_max_bytes + 2047u) & ~2047u;
+    const uint32_t stage_per_part = 2u * slot_bytes;
+    const uint32_t stage_total = pool_parts * stage_per_part;
+    if (q_grp_max_bytes > 0x00ffffffu || stage_total > hmx_vtcm_bytes) return false;
+
+    unsigned char *vtcm = hmx_acquire();
+    if (!vtcm) return false;
+
+    const uint64_t q_in_total_bytes = uint64_t(tokens) * uint64_t(q_heads) * uint64_t(HeadDim) * (q_in_fp16 ? 2u : 4u);
+    const uint64_t q_out_total_bytes = uint64_t(tokens) * uint64_t(q_heads) * uint64_t(HeadDim) * (q_out_fp16 ? 2u : 4u);
+    constexpr uint32_t q_vtcm_off = 4u * 1024u * 1024u;
+    const bool q_to_vtcm = q_out_fp16 && (q_out_total_bytes <= 2u * 1024u * 1024u)
+                           && (uint64_t(q_vtcm_off) + q_out_total_bytes + stage_total <= hmx_vtcm_bytes);
+    ddr_bypass_flush_if_needed(q_src, q_in_total_bytes);
+    if (!q_to_vtcm) ddr_bypass_prepare_dst(q_dst, q_out_total_bytes);
+    uint8_t *sbase = vtcm + hmx_vtcm_bytes - stage_total;
+    alignas(64) float part_qm[pool_parts][256];
+    alignas(64) float q_sig_vals[3] = {0.0f, 0.0f, 0.0f};
+    constexpr int NV = HeadDim / 32;
+    constexpr int NVH = HeadDim / 64;
+    constexpr int NR = RotDim / 32;
+    constexpr int HALF = RotDim / 64;
+    const int64_t n_groups = tokens / B;
+    const uint32_t q_in_stage_off = (q_in_fp16 && !q_out_fp16) ? (q_grp_out_bytes / 2u) : 0u;
+
+    auto worker = [&](unsigned part, unsigned parts) {
+        const int64_t g_beg = n_groups * part / parts;
+        const int64_t g_end = n_groups * (part + 1) / parts;
+        for (int64_t h = 0; h < q_heads; ++h) part_qm[part][h] = 0.0f;
+        if (g_beg >= g_end) return;
+        uint8_t *sbuf[2] = { sbase + part * stage_per_part, sbase + part * stage_per_part + slot_bytes };
+        udma_ring &ring = g_w8a8_udma_rings[part];
+        udma_descriptor *pend[2] = {nullptr, nullptr};
+        udma_descriptor *out_last[2] = {nullptr, nullptr};
+        auto issue = [&](int64_t g, int b) {
+            const uint8_t *qs_b = reinterpret_cast<const uint8_t *>(q_src) + uint64_t(g) * q_grp_in_bytes;
+            pend[b] = udma_push_contig_v81(ring, qs_b, sbuf[b] + q_in_stage_off, q_grp_in_bytes, true);
+        };
+        const HVX_Vector sign_mask = Q6_V_vsplat_R(static_cast<int>(0x80000000u));
+        const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
+        HVX_Vector vmx[64];
+        const int64_t qh_reg = q_heads < 64 ? q_heads : 64;
+        for (int64_t h = 0; h < qh_reg; ++h) vmx[h] = Q6_V_vzero();
+
+        issue(g_beg, 0);
+        for (int64_t g = g_beg; g < g_end; ++g) {
+            const int cur = int((g - g_beg) & 1), nxt = cur ^ 1;
+            if (out_last[nxt]) { udma_wait(out_last[nxt]); out_last[nxt] = nullptr; }
+            if (g + 1 < g_end) issue(g + 1, nxt);
+            udma_wait(pend[cur]);
+            HVX_Vector *q_blk = reinterpret_cast<HVX_Vector *>(sbuf[cur]);
+            const HVX_Vector *q_in_blk = reinterpret_cast<const HVX_Vector *>(sbuf[cur] + q_in_stage_off);
+            for (int64_t dt = 0; dt < B; ++dt) {
+                const int64_t t = g * B + dt;
+                HVX_Vector cs_v[NR], sn_v[NR];
+                const float *cs = cos_tbl + t * cos_step;
+                const float *sn = sin_tbl + t * cos_step;
+                for (int i = 0; i < NR; ++i) {
+                    cs_v[i] = *reinterpret_cast<const HVX_UVector *>(cs + 32 * i);
+                    sn_v[i] = *reinterpret_cast<const HVX_UVector *>(sn + 32 * i);
+                }
+                const HVX_Vector *q_tok_in = q_in_blk + dt * q_heads * (q_in_fp16 ? NVH : NV);
+                HVX_Vector *q_tok_out = q_to_vtcm
+                    ? (reinterpret_cast<HVX_Vector *>(vtcm + q_vtcm_off) + t * q_heads * NVH)
+                    : (q_blk + dt * q_heads * (q_out_fp16 ? NVH : NV));
+                for (int64_t h = 0; h < q_heads; ++h) {
+                    HVX_Vector xh[NV];
+                    if (q_in_fp16) {
+                        const HVX_Vector *qh = q_tok_in + h * NVH;
+                        for (int i = 0; i < NVH; ++i) {
+                            const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(qh[i]));
+                            xh[2 * i + 0] = Q6_V_lo_W(w);
+                            xh[2 * i + 1] = Q6_V_hi_W(w);
+                        }
+                    } else {
+                        const HVX_Vector *qf = q_tok_in + h * NV;
+                        for (int i = 0; i < NV; ++i) xh[i] = qf[i];
+                    }
+                    HVX_Vector hm = (h < qh_reg) ? vmx[h] : Q6_V_vzero();
+                    HVX_Vector r_arr[NV];
+                    for (int i = 0; i < NV; ++i) {
+                        HVX_Vector r = xh[i];
+                        if (i < NR) {
+                            const HVX_Vector rot = (i < HALF) ? Q6_V_vxor_VV(xh[i + HALF], sign_mask) : xh[i - HALF];
+                            r = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(
+                                Q6_Vqf32_vmpy_VsfVsf(xh[i], cs_v[i]),
+                                Q6_Vqf32_vmpy_VsfVsf(rot, sn_v[i])));
+                        }
+                        hm = Q6_Vsf_vmax_VsfVsf(hm, Q6_V_vand_VV(r, abs_mask));
+                        r_arr[i] = r;
+                    }
+                    if (q_out_fp16) {
+                        HVX_Vector *oh = q_tok_out + h * NVH;
+                        for (int i = 0; i < NVH; ++i)
+                            oh[i] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(r_arr[2 * i], r_arr[2 * i + 1]));
+                    } else {
+                        HVX_Vector *of = q_tok_out + h * NV;
+                        for (int i = 0; i < NV; ++i) of[i] = r_arr[i];
+                    }
+                    if (h == 0 && (t == 0 || t == (tokens >> 1))) {
+                        int32_t bits = Q6_R_vextract_VR(r_arr[0], 0);
+                        float f; memcpy(&f, &bits, 4);
+                        if (t == 0) q_sig_vals[0] = f; else q_sig_vals[1] = f;
+                    }
+                    if (h == q_heads - 1 && t == tokens - 1) {
+                        int32_t bits = Q6_R_vextract_VR(r_arr[NV - 1], 124);
+                        float f; memcpy(&f, &bits, 4);
+                        q_sig_vals[2] = f;
+                    }
+                    if (h < qh_reg) vmx[h] = hm;
+                    else {
+                        hm = vmax_reduce_sf(hm);
+                        int32_t bits = Q6_R_vextract_VR(hm, 0);
+                        float f; memcpy(&f, &bits, 4);
+                        if (f > part_qm[part][h]) part_qm[part][h] = f;
+                    }
+                }
+            }
+            if (!q_to_vtcm) {
+                out_last[cur] = udma_push_contig_v81(
+                    ring, sbuf[cur], reinterpret_cast<uint8_t *>(q_dst) + uint64_t(g) * q_grp_out_bytes, q_grp_out_bytes, true);
+            }
+        }
+        if (out_last[0]) udma_wait(out_last[0]);
+        if (out_last[1]) udma_wait(out_last[1]);
+        for (int64_t h = 0; h < qh_reg; ++h) {
+            HVX_Vector hm = vmax_reduce_sf(vmx[h]);
+            int32_t bits = Q6_R_vextract_VR(hm, 0);
+            float f; memcpy(&f, &bits, 4);
+            part_qm[part][h] = f;
+        }
+    };
+    parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(worker) *>(o))(p, ps); }, &worker);
+
+    if (q_to_vtcm) {
+        g_q_rot_vtcm = {g_hmx_acquire_gen, q_dst, q_vtcm_off, tokens, q_heads * HeadDim, true};
+        fp16_buf_drop(q_dst);
+    } else {
+        g_q_rot_vtcm.valid = false;
+        ddr_bypass_mark_clean(q_dst, q_out_total_bytes);
+        if (q_out_fp16) fp16_buf_mark(q_dst, tokens, q_heads * HeadDim);
+        else fp16_buf_drop(q_dst);
+    }
+    g_q_max_board.q_ptr = q_dst;
+    g_q_max_board.tokens = tokens;
+    g_q_max_board.q_heads = q_heads;
+    g_q_max_board.head_dim = HeadDim;
+    for (int64_t h = 0; h < q_heads; ++h) {
+        float m = 0.0f;
+        for (unsigned p = 0; p < pool_parts; ++p) if (part_qm[p][h] > m) m = part_qm[p][h];
+        g_q_max_board.head_max[h] = m;
+    }
+    uint32_t qsig = 2166136261u;
+    for (int i = 0; i < 3; ++i) {
+        uint32_t b; memcpy(&b, &q_sig_vals[i], 4);
+        qsig = (qsig ^ b) * 16777619u;
+    }
+    g_q_max_board.sig = qsig;
+    g_q_max_board.valid = true;
+    g_kq_act_cache.valid = false;
+    g_act_handoff.valid = false;
+    hmx_release();
+    return true;
+    }
+}
+
 }  // namespace hmx_w8a8
 
 #endif
