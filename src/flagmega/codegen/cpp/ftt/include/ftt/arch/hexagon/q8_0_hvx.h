@@ -567,8 +567,9 @@ inline int32_t hvx_lane0_bits(HVX_Vector value) {
 
 // Columns [begin, end) (multiples of 64) of quantize_int16_block32_hvx: blocks are independent.
 // When `sums != nullptr`, computes bit-exact scale * sum(codes) in-register on HVX (zero scalar sum loop!).
+// When `bias16 != nullptr`, also writes 32 * sum(codes[0..15 / 16..31]) for zero-vsub unsigned Q6_K dot.
 inline void quantize_int16_block32_hvx_range(const float *source, int16_t *codes, float *scales, int64_t begin,
-                                             int64_t end, float *sums = nullptr) {
+                                             int64_t end, float *sums = nullptr, int32_t *bias16 = nullptr) {
     const HVX_Vector magnitude = Q6_V_vsplat_R(0x7fffffff), magic = Q6_V_vsplat_R(0x4b400000);
     const HVX_Vector high = Q6_V_vsplat_R(32767), low = Q6_V_vsplat_R(-32767);
     for (int64_t base = begin; base < end; base += 64) {
@@ -589,10 +590,16 @@ inline void quantize_int16_block32_hvx_range(const float *source, int16_t *codes
             const HVX_Vector rounded = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(x, Q6_V_vsplat_R(inverse_bits)), magic);
             HVX_Vector code = Q6_Vw_vsub_VwVw(rounded, magic);
             words[j] = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(code, high), low);
-            if (sums) {
+            if (sums || bias16) {
                 HVX_Vector s = words[j];
-                for (int bytes = 64; bytes >= 4; bytes >>= 1) s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, bytes));
-                sums[blk] = scale * static_cast<float>(hvx_lane0_bits(s));
+                for (int bytes = 32; bytes >= 4; bytes >>= 1) s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, bytes));
+                const int32_t s_lo16 = Q6_R_vextract_VR(s, 0);
+                const int32_t s_hi16 = Q6_R_vextract_VR(s, 64);
+                if (sums) sums[blk] = scale * static_cast<float>(s_lo16 + s_hi16);
+                if (bias16) {
+                    bias16[2 * blk + 0] = 32 * s_lo16;
+                    bias16[2 * blk + 1] = 32 * s_hi16;
+                }
             }
         }
         // Even halfwords (the low halves of the words): block 0 then block 1.
@@ -632,24 +639,30 @@ inline void quantize_int16_block32(const T *source, int16_t *codes, float *scale
 // quantize_int16_block32 of a decode activation on the pool (blocks split across 8 threads to parallelize
 // per-block scalar reciprocal!) with bit-exact in-register HVX sums (eliminates scalar sum loop!).
 template <int64_t K, class T>
-inline void quantize_int16_block32_pool(const T *source, int16_t *codes, float *scales, float *sums) {
+inline void quantize_int16_block32_pool(const T *source, int16_t *codes, float *scales, float *sums,
+                                        int32_t *bias16 = nullptr) {
     if constexpr (std::is_same_v<std::remove_cv_t<T>, float> && K % 64 == 0 && K >= 1024) {
         const float *x = source;
         parallel_for(K / 64, [&](int64_t begin, int64_t end) {
-            quantize_int16_block32_hvx_range(x, codes, scales, 64 * begin, 64 * end, sums);
+            quantize_int16_block32_hvx_range(x, codes, scales, 64 * begin, 64 * end, sums, bias16);
         });
         return;
     }
     if constexpr (std::is_same_v<std::remove_cv_t<T>, float> && K % 64 == 0) {
-        quantize_int16_block32_hvx_range(source, codes, scales, 0, K, sums);
+        quantize_int16_block32_hvx_range(source, codes, scales, 0, K, sums, bias16);
         return;
     }
     quantize_int16_block32<K>(source, codes, scales);
-    if (sums) {
+    if (sums || bias16) {
         for (int64_t b = 0; b < K / 32; ++b) {
-            int32_t total = 0;
-            for (int i = 0; i < 32; ++i) total += codes[b * 32 + i];
-            sums[b] = scales[b] * static_cast<float>(total);
+            int32_t s0 = 0, s1 = 0;
+            for (int i = 0; i < 16; ++i) s0 += codes[b * 32 + i];
+            for (int i = 16; i < 32; ++i) s1 += codes[b * 32 + i];
+            if (sums) sums[b] = scales[b] * static_cast<float>(s0 + s1);
+            if (bias16) {
+                bias16[2 * b + 0] = 32 * s0;
+                bias16[2 * b + 1] = 32 * s1;
+            }
         }
     }
 }
@@ -728,7 +741,8 @@ inline void q8_0_activation(const T *source, const uint32_t *&words, const float
     if constexpr (std::is_same_v<std::remove_cv_t<T>, float> && K <= 8192 && (K % 64) == 0) {
         if (g_norm_i16_act.source == source && g_norm_i16_act.k == K) {
             if (!g_norm_i16_act.ready) {
-                quantize_int16_block32_pool<K>(source, g_norm_i16_act.codes, g_norm_i16_act.scales, g_norm_i16_act.sums);
+                quantize_int16_block32_pool<K>(source, g_norm_i16_act.codes, g_norm_i16_act.scales,
+                                               g_norm_i16_act.sums, g_norm_i16_act.bias16);
                 g_norm_i16_act.ready = true;
             }
             words = reinterpret_cast<const uint32_t *>(g_norm_i16_act.codes);

@@ -111,7 +111,8 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot_q4k_i8(const kq_mat
 
 // int8_block32 codes (nearest, ties to even, |code| <= 127) in natural order, per-block scales and
 // scale * sum(codes); n % 128 == 0.
-inline void quantize_int8_block32(const float *x, int64_t n, int8_t *codes, float *scales, float *sums) {
+inline void quantize_int8_block32(const float *x, int64_t n, int8_t *codes, float *scales, float *sums,
+                                  int32_t *bias16 = nullptr) {
     const HVX_Vector magnitude = Q6_V_vsplat_R(0x7fffffff), magic = Q6_V_vsplat_R(0x4b400000);
     const HVX_Vector high = Q6_V_vsplat_R(127), low = Q6_V_vsplat_R(-127);
     for (int64_t base = 0; base < n; base += 128) {
@@ -129,10 +130,16 @@ inline void quantize_int8_block32(const float *x, int64_t n, int8_t *codes, floa
             const HVX_Vector rounded = Q6_Vsf_vadd_VsfVsf(Q6_Vsf_vmpy_VsfVsf(v, Q6_V_vsplat_R(inverse_bits)), magic);
             words[j] = Q6_Vw_vmax_VwVw(Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(rounded, magic), high), low);
             HVX_Vector s = words[j];
-            for (int bytes = 64; bytes >= 4; bytes >>= 1) s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, bytes));
-            const int32_t total = hvx_lane0_bits(s);
-            scales[(base + 32 * j) / 32] = scale;
-            sums[(base + 32 * j) / 32] = scale * float(total);
+            for (int bytes = 32; bytes >= 4; bytes >>= 1) s = Q6_Vw_vadd_VwVw(s, Q6_V_vror_VR(s, bytes));
+            const int32_t s_lo16 = Q6_R_vextract_VR(s, 0);
+            const int32_t s_hi16 = Q6_R_vextract_VR(s, 64);
+            const int64_t blk = (base + 32 * j) / 32;
+            scales[blk] = scale;
+            if (sums) sums[blk] = scale * float(s_lo16 + s_hi16);
+            if (bias16) {
+                bias16[2 * blk + 0] = 32 * s_lo16;
+                bias16[2 * blk + 1] = 32 * s_hi16;
+            }
         }
         const HVX_Vector h01 = Q6_Vh_vpacke_VwVw(words[1], words[0]), h23 = Q6_Vh_vpacke_VwVw(words[3], words[2]);
         *reinterpret_cast<HVX_UVector *>(codes + base) = Q6_Vb_vpacke_VhVh(h23, h01);
@@ -278,23 +285,30 @@ inline void moe_i8_prepare(const unsigned char *stack, int64_t rows, int64_t k) 
 }
 
 // The experts' unit product: int16_block32 codes on vdmpy, or (I8: activation_quantization int8_block32,
-// or FTT_HEXAGON_Q4K_VRMPY on v81+) Q4_K stacks with int8_block32 codes on vrmpy.
+// or FTT_HEXAGON_Q4K_VRMPY on v81+) Q4_K / Q6_K stacks with int8_block32 codes on vrmpy.
 template <kq_encoding F, bool I8>
 __attribute__((always_inline)) inline HVX_Vector moe_dot(const kq_matvec_job &mj, const unsigned char *unit, int64_t u,
                                                          HVX_Vector acc) {
 #if defined(FTT_HEXAGON_Q4K_VRMPY)
-    constexpr bool use_i8 = (F == kq_encoding::q4_k);
+    constexpr bool use_i8_q4k = (F == kq_encoding::q4_k);
 #else
-    constexpr bool use_i8 = (I8 && F == kq_encoding::q4_k);
+    constexpr bool use_i8_q4k = (I8 && F == kq_encoding::q4_k);
 #endif
-    if constexpr (use_i8)
+    if constexpr (use_i8_q4k)
         return kq_unit_dot_q4k_i8<true>(kq_matvec_job8{mj.words, mj.scales, mj.sums}, unit, u, acc);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if constexpr (I8 && F == kq_encoding::q6_k)
+        return kq_unit_dot_q6k_i8<true>(mj, unit, u, acc);
+#endif
     return kq_unit_dot<F, true>(mj, unit, u, acc);
 }
 template <kq_encoding F, bool I8> inline bool moe_prepare(const unsigned char *stack, int64_t rows, int64_t k) {
     if (!prepare_kq<F>(stack, rows, k)) return false;
 #if !defined(FTT_HEXAGON_Q4K_VRMPY)
     if constexpr (I8 && F == kq_encoding::q4_k) moe_i8_prepare(stack, rows, k);
+#endif
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if constexpr (I8 && F == kq_encoding::q6_k) kq_q6k_i8_prepare(stack, rows, k);
 #endif
     return true;
 }
@@ -307,6 +321,7 @@ struct moe_panel_task {
     const uint32_t *words;
     const float *scales, *sums;
     float *out;
+    const int32_t *bias16;
 };
 
 template <kq_encoding F, bool I8> struct moe_gather_job {
@@ -335,7 +350,7 @@ template <kq_encoding F, bool I8> inline void moe_gather_part(void *opaque, unsi
         const int b = int((t - first) % in_flight);
         udma_wait(pending[b]);
         const moe_panel_task &task = job.tasks[t];
-        const kq_matvec_job mj{nullptr, 0, 0, task.words, task.scales, task.sums, nullptr, nullptr};
+        const kq_matvec_job mj{nullptr, 0, 0, task.words, task.scales, task.sums, nullptr, nullptr, task.bias16};
         HVX_Vector acc = Q6_V_vzero();
         for (int64_t u = 0; u < job.units; ++u)
             acc = moe_dot<F, I8>(mj, slots + b * panel_bytes + u * fmt::unit_bytes, u, acc);
@@ -351,28 +366,49 @@ template <kq_encoding F, bool I8> inline void moe_run_gather(const moe_panel_tas
     parallel_parts(moe_gather_part<F, I8>, &job);
 }
 
-// int16_block32 codes, scales and scale * sum(codes) of n values (n % 64 == 0).
-inline void moe_quantize(const float *x, int64_t n, int16_t *codes, float *scales, float *sums) {
-    quantize_int16_block32_hvx_range(x, codes, scales, 0, n);
-    for (int64_t b = 0; b < n / 32; ++b) {
-        int32_t total = 0;
-        for (int i = 0; i < 32; ++i) total += codes[b * 32 + i];
-        sums[b] = scales[b] * float(total);
-    }
+// int16_block32 codes, scales, scale * sum(codes), and optional Q6_K bias16 of n values (n % 64 == 0).
+inline void moe_quantize(const float *x, int64_t n, int16_t *codes, float *scales, float *sums,
+                         int32_t *bias16 = nullptr) {
+    quantize_int16_block32_hvx_range(x, codes, scales, 0, n, sums, bias16);
 }
 
-// The codes a stack of encoding F reduces against: int8 for Q4_K when I8 (or FTT_HEXAGON_Q4K_VRMPY), else int16_block32.
-template <kq_encoding F, bool I8> inline void moe_quantize_for(const float *x, int64_t n, int16_t *codes, float *scales, float *sums) {
+// The codes a stack of encoding F reduces against: int8 for Q4_K (when I8 or FTT_HEXAGON_Q4K_VRMPY)
+// and Q6_K (when I8 on v79+), else int16_block32 (+ bias16 for Q6_K on v79+).
+// NOTE: `elem0` is an element offset into `codes_base` (1 byte/elem for int8, 2 bytes/elem for int16)!
+template <kq_encoding F, bool I8>
+inline void moe_quantize_for_at(const float *x, int64_t elem0, int64_t n, int16_t *codes_base, float *scales_base,
+                                float *sums_base, int32_t *bias16_base = nullptr) {
+    const int64_t blk0 = elem0 / 32;
 #if defined(FTT_HEXAGON_Q4K_VRMPY)
-    constexpr bool use_i8 = (F == kq_encoding::q4_k);
+    constexpr bool use_i8_q4k = (F == kq_encoding::q4_k);
 #else
-    constexpr bool use_i8 = (I8 && F == kq_encoding::q4_k);
+    constexpr bool use_i8_q4k = (I8 && F == kq_encoding::q4_k);
 #endif
-    if constexpr (use_i8) {
-        quantize_int8_block32(x, n, reinterpret_cast<int8_t *>(codes), scales, sums);
+    if constexpr (use_i8_q4k) {
+        quantize_int8_block32(x + elem0, n, reinterpret_cast<int8_t *>(codes_base) + elem0, scales_base + blk0,
+                              sums_base + blk0);
         return;
     }
-    moe_quantize(x, n, codes, scales, sums);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if constexpr (F == kq_encoding::q6_k) {
+        if constexpr (I8) {
+            quantize_int8_block32(x + elem0, n, reinterpret_cast<int8_t *>(codes_base) + elem0, scales_base + blk0,
+                                  sums_base + blk0, bias16_base ? bias16_base + blk0 * 2 : nullptr);
+            return;
+        }
+        moe_quantize(x + elem0, n, codes_base + elem0, scales_base + blk0, sums_base + blk0,
+                     bias16_base ? bias16_base + blk0 * 2 : nullptr);
+        return;
+    }
+#endif
+    (void)bias16_base;
+    moe_quantize(x + elem0, n, codes_base + elem0, scales_base + blk0, sums_base + blk0);
+}
+
+template <kq_encoding F, bool I8>
+inline void moe_quantize_for(const float *x, int64_t n, int16_t *codes, float *scales, float *sums,
+                             int32_t *bias16 = nullptr) {
+    moe_quantize_for_at<F, I8>(x, 0, n, codes, scales, sums, bias16);
 }
 
 struct moe_router_job {
@@ -483,10 +519,12 @@ struct moe_scratch {
     alignas(128) float x[moe_max_hidden];
     alignas(128) int16_t x_codes[moe_max_hidden];
     alignas(128) float x_scales[moe_max_hidden / 32], x_sums[moe_max_hidden / 32];
+    alignas(128) int32_t x_bias16[moe_max_hidden / 16];
     alignas(128) float logits[moe_max_experts];
     alignas(128) float gate[moe_max_top_k][moe_max_ff], up[moe_max_top_k][moe_max_ff], act[moe_max_top_k][moe_max_ff];
     alignas(128) int16_t act_codes[moe_max_top_k][moe_max_ff];
     alignas(128) float act_scales[moe_max_top_k][moe_max_ff / 32], act_sums[moe_max_top_k][moe_max_ff / 32];
+    alignas(128) int32_t act_bias16[moe_max_top_k][moe_max_ff / 16];
     alignas(128) float down[moe_max_top_k][moe_max_hidden];
     moe_panel_task tasks[moe_max_top_k * 2 * (moe_max_hidden / 32)];
 };
@@ -521,7 +559,14 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
     constexpr bool tok_use_i8_g = (I8 && Fg == kq_encoding::q4_k);
     constexpr bool tok_use_i8_u = (I8 && Fu == kq_encoding::q4_k);
 #endif
-    const bool reuse_x_i16 = (!tok_use_i8_g) && g_norm_i16_act.ready
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    constexpr bool tok_custom_g = tok_use_i8_g || (I8 && Fg == kq_encoding::q6_k);
+    constexpr bool tok_custom_u = tok_use_i8_u || (I8 && Fu == kq_encoding::q6_k);
+#else
+    constexpr bool tok_custom_g = tok_use_i8_g;
+    constexpr bool tok_custom_u = tok_use_i8_u;
+#endif
+    const bool reuse_x_i16 = (!tok_custom_g) && g_norm_i16_act.ready
         && (g_norm_i16_act.source == x_in) && (g_norm_i16_act.k == H);
     const float *x_aligned = x_in;
     if (!reuse_x_i16 || (reinterpret_cast<uintptr_t>(x_in) & 127)) {
@@ -533,6 +578,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
     const int16_t *const x_codes_use = reuse_x_i16 ? g_norm_i16_act.codes : s.x_codes;
     const float *const x_scales_use = reuse_x_i16 ? g_norm_i16_act.scales : s.x_scales;
     const float *const x_sums_use = reuse_x_i16 ? g_norm_i16_act.sums : s.x_sums;
+    const int32_t *const x_bias16_use = reuse_x_i16 ? g_norm_i16_act.bias16 : s.x_bias16;
     unsigned char *const vtcm = q8_0_vtcm();
     if (!vtcm) __builtin_trap();
     float shared_weight = shared_gate ? 0.0f : 1.0f;
@@ -550,19 +596,9 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
         const int64_t n128 = j.h / 128;
         const int64_t c0 = n128 * part / parts, c1 = n128 * (part + 1) / parts;
         if (c0 < c1) {
-            const int64_t elem0 = c0 * 128, elem_n = (c1 - c0) * 128, blk0 = elem0 / 32;
+            const int64_t elem0 = c0 * 128, elem_n = (c1 - c0) * 128;
             moe_scratch &sc = g_moe;
-#if defined(FTT_HEXAGON_Q4K_VRMPY)
-            constexpr bool use_i8 = (Fg == kq_encoding::q4_k);
-#else
-            constexpr bool use_i8 = (I8 && Fg == kq_encoding::q4_k);
-#endif
-            if constexpr (use_i8) {
-                quantize_int8_block32(sc.x + elem0, elem_n, reinterpret_cast<int8_t *>(sc.x_codes) + elem0,
-                                      sc.x_scales + blk0, sc.x_sums + blk0);
-            } else {
-                moe_quantize(sc.x + elem0, elem_n, sc.x_codes + elem0, sc.x_scales + blk0, sc.x_sums + blk0);
-            }
+            moe_quantize_for_at<Fg, I8>(sc.x, elem0, elem_n, sc.x_codes, sc.x_scales, sc.x_sums, sc.x_bias16);
         }
     }, &s1j);
     int ids[moe_max_top_k];
@@ -578,10 +614,11 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             const int *ids;
             const int16_t *x_codes;
             const float *x_scales, *x_sums;
+            const int32_t *x_bias16;
             int K;
             int64_t H, F, gu_row, units;
             unsigned char *vtcm;
-        } guj{gate_stack, up_stack, ids, x_codes_use, x_scales_use, x_sums_use, K, H, F, g_row, H / kq_unit_k<Fg>(), vtcm};
+        } guj{gate_stack, up_stack, ids, x_codes_use, x_scales_use, x_sums_use, x_bias16_use, K, H, F, g_row, H / kq_unit_k<Fg>(), vtcm};
         parallel_parts([](void *opaque, unsigned part, unsigned parts) {
             const auto &j = *static_cast<const fused_gu_job *>(opaque);
             using fmt = kq_format<Fg>;
@@ -592,7 +629,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             if (in_flight > 8) in_flight = 8;
             if (in_flight < 1) __builtin_trap();
             udma_ring &ring = g_udma_rings[part];
-            const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(j.x_codes), j.x_scales, j.x_sums, nullptr, nullptr};
+            const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(j.x_codes), j.x_scales, j.x_sums, nullptr, nullptr, j.x_bias16};
             const int64_t n_panels = j.F / 32;
             for (int k = int(part); k < j.K; k += int(parts)) {
                 const int64_t exp_base = int64_t(j.ids[k]) * j.F;
@@ -631,20 +668,9 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                             for (int q = 0; q < 4; ++q)
                                 *reinterpret_cast<HVX_Vector *>(sc.act[k] + off + q * 32) = Q6_Vsf_vmpy_VsfVsf(v4[q], u4[q]);
                             // Fuse 128-element quantization right here so 3/4 of quantization hides behind next panel's UDMA!
-#if defined(FTT_HEXAGON_Q4K_VRMPY)
-                            constexpr bool q_i8 = (Fd == kq_encoding::q4_k);
-#else
-                            constexpr bool q_i8 = (I8 && Fd == kq_encoding::q4_k);
-#endif
-                            if constexpr (q_i8) {
-                                quantize_int8_block32(sc.act[k] + off, 128,
-                                                      reinterpret_cast<int8_t *>(sc.act_codes[k]) + off,
-                                                      sc.act_scales[k] + off / 32, sc.act_sums[k] + off / 32);
-                            } else {
-                                moe_quantize(sc.act[k] + off, 128,
-                                             sc.act_codes[k] + off,
-                                             sc.act_scales[k] + off / 32, sc.act_sums[k] + off / 32);
-                            }
+                            moe_quantize_for_at<Fd, I8>(sc.act[k], off, 128,
+                                                        sc.act_codes[k], sc.act_scales[k], sc.act_sums[k],
+                                                        sc.act_bias16[k]);
                         }
                     }
                 }
@@ -653,7 +679,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
     } else {
         int64_t n = 0;
         auto add = [&](const unsigned char *w, float *o, const int16_t *codes, const float *scales, const float *sums) {
-            s.tasks[n++] = moe_panel_task{w, reinterpret_cast<const uint32_t *>(codes), scales, sums, o};
+            s.tasks[n++] = moe_panel_task{w, reinterpret_cast<const uint32_t *>(codes), scales, sums, o, x_bias16_use};
         };
         for (int k = 0; k < K; ++k)
             for (int64_t p = 0; p < F / 32; ++p) {
@@ -677,7 +703,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                     for (int q = 0; q < 4; ++q)
                         *reinterpret_cast<HVX_Vector *>(sc.act[k] + i + 32 * q) = Q6_Vsf_vmpy_VsfVsf(v[q], u[q]);
                 }
-                moe_quantize_for<Fd, I8>(sc.act[k], j.f, sc.act_codes[k], sc.act_scales[k], sc.act_sums[k]);
+                moe_quantize_for<Fd, I8>(sc.act[k], j.f, sc.act_codes[k], sc.act_scales[k], sc.act_sums[k], sc.act_bias16[k]);
             }
         }, &aj);
     }
@@ -687,25 +713,29 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             for (int64_t p = 0; p < F / 32; ++p) {
                 const int64_t row = int64_t(ids[k]) * F + p * 32;
                 s.tasks[ng++] = moe_panel_task{gate_stack + row * g_row, reinterpret_cast<const uint32_t *>(x_codes_use),
-                                               x_scales_use, x_sums_use, s.gate[k] + p * 32};
+                                               x_scales_use, x_sums_use, s.gate[k] + p * 32, x_bias16_use};
             }
         moe_run_gather<Fg, I8>(s.tasks, ng, H);
         const int16_t *u_codes_use = x_codes_use;
         const float *u_scales_use = x_scales_use, *u_sums_use = x_sums_use;
-        if constexpr (tok_use_i8_g != tok_use_i8_u) {
+        const int32_t *u_bias16_use = x_bias16_use;
+        constexpr bool tok_need_re_u = (tok_custom_g != tok_custom_u);
+        if constexpr (tok_need_re_u) {
             alignas(128) static int16_t s_u_codes[moe_max_hidden];
             alignas(128) static float s_u_scales[moe_max_hidden / 32], s_u_sums[moe_max_hidden / 32];
-            moe_quantize_for<Fu, I8>(x_aligned, H, s_u_codes, s_u_scales, s_u_sums);
+            alignas(128) static int32_t s_u_bias16[moe_max_hidden / 16];
+            moe_quantize_for<Fu, I8>(x_aligned, H, s_u_codes, s_u_scales, s_u_sums, s_u_bias16);
             u_codes_use = s_u_codes;
             u_scales_use = s_u_scales;
             u_sums_use = s_u_sums;
+            u_bias16_use = s_u_bias16;
         }
         int64_t nu = 0;
         for (int k = 0; k < K; ++k)
             for (int64_t p = 0; p < F / 32; ++p) {
                 const int64_t row = int64_t(ids[k]) * F + p * 32;
                 s.tasks[nu++] = moe_panel_task{up_stack + row * u_row, reinterpret_cast<const uint32_t *>(u_codes_use),
-                                               u_scales_use, u_sums_use, s.up[k] + p * 32};
+                                               u_scales_use, u_sums_use, s.up[k] + p * 32, u_bias16_use};
             }
         moe_run_gather<Fu, I8>(s.tasks, nu, H);
         struct act_job { int k; int64_t f; } aj{K, F};
@@ -723,7 +753,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                     for (int q = 0; q < 4; ++q)
                         *reinterpret_cast<HVX_Vector *>(sc.act[k] + i + 32 * q) = Q6_Vsf_vmpy_VsfVsf(v[q], u[q]);
                 }
-                moe_quantize_for<Fd, I8>(sc.act[k], j.f, sc.act_codes[k], sc.act_scales[k], sc.act_sums[k]);
+                moe_quantize_for<Fd, I8>(sc.act[k], j.f, sc.act_codes[k], sc.act_scales[k], sc.act_sums[k], sc.act_bias16[k]);
             }
         }, &aj);
     }
@@ -782,7 +812,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                 const int k = int(bi / bursts_per_k);
                 const int64_t lp0 = (bi % bursts_per_k) * bp;
                 const HVX_Vector wk_v = hvx_splat_sf(j.weights[k]);
-                const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(sc.act_codes[k]), sc.act_scales[k], sc.act_sums[k], nullptr, nullptr};
+                const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(sc.act_codes[k]), sc.act_scales[k], sc.act_sums[k], nullptr, nullptr, sc.act_bias16[k]};
                 const unsigned char *buf = slots + b * burst_bytes;
                 for (int64_t sub = 0; sub < bp; ++sub) {
                     const unsigned char *pbuf = buf + sub * panel_bytes;
@@ -817,7 +847,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             const int k = int(idx % j.K);
             if (k == 0)
                 out_v = Q6_Vsf_vmpy_VsfVsf(ws, *reinterpret_cast<const HVX_UVector *>(j.shared + p * 32));
-            const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(sc.act_codes[k]), sc.act_scales[k], sc.act_sums[k], nullptr, nullptr};
+            const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(sc.act_codes[k]), sc.act_scales[k], sc.act_sums[k], nullptr, nullptr, sc.act_bias16[k]};
             HVX_Vector acc = Q6_V_vzero();
             const unsigned char *buf = slots + b * panel_bytes;
             for (int64_t u = 0; u < j.units; ++u)
@@ -852,6 +882,7 @@ struct moe_rows_scratch {
     float *x = nullptr, *x_scales = nullptr, *x_sums = nullptr, *logits = nullptr;
     int16_t *x_codes = nullptr, *act_codes = nullptr;
     float *act = nullptr, *act_scales = nullptr, *act_sums = nullptr;
+    int32_t *x_bias16 = nullptr, *act_bias16 = nullptr;
     int32_t *slot_expert = nullptr, *expert_start = nullptr, *expert_slots = nullptr;
     float *slot_weight = nullptr, *shared_weight = nullptr;
     float *gate_tmp = nullptr;  // per part: rows x 32 gate values of the panel being reduced
@@ -872,8 +903,10 @@ inline bool moe_rows_reserve(int64_t T, int64_t H, int64_t F, int64_t K, int64_t
     int64_t at = 0;
     auto take = [&](int64_t bytes) { const int64_t here = at; at += (bytes + 127) / 128 * 128; return here; };
     const int64_t ox = take(T * H * 4), oxc = take(T * H * 2), oxs = take(T * H / 32 * 4), oxu = take(T * H / 32 * 4),
+                  oxb = take(T * H / 16 * 4),
                   ol = take(T * E * 4), oa = take(T * K * F * 4), oac = take(T * K * F * 2),
-                  oas = take(T * K * F / 32 * 4), oau = take(T * K * F / 32 * 4), ose = take(T * K * 4),
+                  oas = take(T * K * F / 32 * 4), oau = take(T * K * F / 32 * 4), oab = take(T * K * F / 16 * 4),
+                  ose = take(T * K * 4),
                   oes = take((E + 1) * 4), oel = take(T * K * 4), osw = take(T * K * 4), osh = take(T * 4),
                   ogt = take(int64_t(pool_parts) * T * 32 * 4), osr = take(T * H * 4),
                   otk = take(E * (2 * F / 32 > H / 32 ? 2 * F / 32 : H / 32) * int64_t(sizeof(moe_rows_task)));
@@ -885,7 +918,9 @@ inline bool moe_rows_reserve(int64_t T, int64_t H, int64_t F, int64_t K, int64_t
                          reinterpret_cast<float *>(base + oxu), reinterpret_cast<float *>(base + ol),
                          reinterpret_cast<int16_t *>(base + oxc), reinterpret_cast<int16_t *>(base + oac),
                          reinterpret_cast<float *>(base + oa), reinterpret_cast<float *>(base + oas),
-                         reinterpret_cast<float *>(base + oau), reinterpret_cast<int32_t *>(base + ose),
+                         reinterpret_cast<float *>(base + oau),
+                         reinterpret_cast<int32_t *>(base + oxb), reinterpret_cast<int32_t *>(base + oab),
+                         reinterpret_cast<int32_t *>(base + ose),
                          reinterpret_cast<int32_t *>(base + oes), reinterpret_cast<int32_t *>(base + oel),
                          reinterpret_cast<float *>(base + osw), reinterpret_cast<float *>(base + osh),
                          reinterpret_cast<float *>(base + ogt), reinterpret_cast<float *>(base + osr),
@@ -1242,7 +1277,8 @@ template <kq_encoding Fg, kq_encoding Fd, bool I8> inline void moe_rows_part(voi
                 const int64_t sl = slot[i], row = sl / job.k;
                 HVX_Vector acc = Q6_V_vzero();
                 const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(s.act_codes + sl * job.f),
-                                       s.act_scales + sl * (job.f / 32), s.act_sums + sl * (job.f / 32), nullptr, nullptr};
+                                       s.act_scales + sl * (job.f / 32), s.act_sums + sl * (job.f / 32), nullptr, nullptr,
+                                       s.act_bias16 + sl * (job.f / 16)};
                 for (int64_t u = 0; u < units; ++u)
                     acc = moe_dot<Fd, I8>(mj, panel + u * kq_format<Fd>::unit_bytes, u, acc);
                 HVX_UVector *o = reinterpret_cast<HVX_UVector *>(job.out_rows[row] + int64_t(task.panel) * 32);
@@ -1284,7 +1320,8 @@ template <kq_encoding Fg, kq_encoding Fd, bool I8> inline void moe_rows_part(voi
                 const int64_t sl = slot[i], row = sl / job.k;
                 HVX_Vector acc = Q6_V_vzero();
                 const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(s.x_codes + row * job.h),
-                                       s.x_scales + row * (job.h / 32), s.x_sums + row * (job.h / 32), nullptr, nullptr};
+                                       s.x_scales + row * (job.h / 32), s.x_sums + row * (job.h / 32), nullptr, nullptr,
+                                       s.x_bias16 + row * (job.h / 16)};
                 for (int64_t u = 0; u < units; ++u)
                     acc = moe_dot<Fg, I8>(mj, panel + u * kq_format<Fg>::unit_bytes, u, acc);
                 if (!is_up) {
@@ -2107,13 +2144,21 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         if constexpr (Fg == kq_encoding::q4_k) {
                             moe_dequant_q4k_units_hmx<I8Layout>(buf, g_chunk_units, wt_dst);
                         } else {
-                            kq_dequantize_units<Fg>(buf, g_chunk_units, wt_dst);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                            kq_dequantize_units<Fg, I8Layout>(buf, g_chunk_units, wt_dst);
+#else
+                            kq_dequantize_units<Fg, false>(buf, g_chunk_units, wt_dst);
+#endif
                         }
                     } else {
                         if constexpr (Fu == kq_encoding::q4_k) {
                             moe_dequant_q4k_units_hmx<I8Layout>(buf, u_chunk_units, wt_dst);
                         } else {
-                            kq_dequantize_units<Fu>(buf, u_chunk_units, wt_dst);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                            kq_dequantize_units<Fu, I8Layout>(buf, u_chunk_units, wt_dst);
+#else
+                            kq_dequantize_units<Fu, false>(buf, u_chunk_units, wt_dst);
+#endif
                         }
                     }
                     if (i + u_inflight < n_my) {
@@ -2817,8 +2862,13 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         moe_dequant_q4k_units_hmx<I8Layout>(
                             buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes);
                     } else {
-                        kq_dequantize_units<Fd>(
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                        kq_dequantize_units<Fd, I8Layout>(
                             buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes);
+#else
+                        kq_dequantize_units<Fd, false>(
+                            buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes);
+#endif
                     }
                     if (i + u_inflight < n_my)
                         pend[i % u_inflight] = udma_push(ring, chunk_src(w + (i + u_inflight) * n_prods), buf, udma_unit);
@@ -2890,7 +2940,11 @@ __attribute__((always_inline)) inline void moe_w8a8_rescale_panel(
     uint8_t *__restrict dst_wt, size_t dst_tile_stride,
     float *__restrict dst_dw, HVX_Vector *__restrict dst_bias) {
     if constexpr (F == kq_encoding::q6_k) {
-        hmx_w8a8::rescale_q6k_superblock_vtcm<UseFwht>(src_units, n_units, dst_wt, dst_tile_stride, dst_dw, dst_bias);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        hmx_w8a8::rescale_q6k_superblock_vtcm<UseFwht, I8Layout>(src_units, n_units, dst_wt, dst_tile_stride, dst_dw, dst_bias);
+#else
+        hmx_w8a8::rescale_q6k_superblock_vtcm<UseFwht, false>(src_units, n_units, dst_wt, dst_tile_stride, dst_dw, dst_bias);
+#endif
     } else {
         hmx_w8a8::rescale_q45k_superblock_vtcm<F, UseFwht, I8Layout>(src_units, n_units, dst_wt, dst_tile_stride, dst_dw, dst_bias);
     }
@@ -3870,7 +3924,8 @@ template <kq_encoding Fw, bool IsUp, bool I8> inline void moe_rows_single_part(v
             const int64_t sl = slot[i], row = sl / job.k;
             HVX_Vector acc = Q6_V_vzero();
             const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(s.x_codes + row * job.h),
-                                   s.x_scales + row * (job.h / 32), s.x_sums + row * (job.h / 32), nullptr, nullptr};
+                                   s.x_scales + row * (job.h / 32), s.x_sums + row * (job.h / 32), nullptr, nullptr,
+                                   s.x_bias16 + row * (job.h / 16)};
             for (int64_t u = 0; u < units; ++u)
                 acc = moe_dot<Fw, I8>(mj, panel + u * kq_format<Fw>::unit_bytes, u, acc);
             HVX_Vector *dst = reinterpret_cast<HVX_Vector *>(s.act + sl * job.f + int64_t(task.panel) * 32);
@@ -3951,7 +4006,8 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         const float *const x_base = s.x_in();
         for (int64_t t = j.t * part / parts; t < j.t * (part + 1) / parts; ++t) {
             if (!j.skip_quant)
-                moe_quantize_for<Fg, I8>(x_base + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32), s.x_sums + t * (j.h / 32));
+                moe_quantize_for<Fg, I8>(x_base + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32),
+                                         s.x_sums + t * (j.h / 32), s.x_bias16 + t * (j.h / 16));
             if (!j.skip_shared_gate) {
                 if (j.shared_gate) {
                     const HVX_UVector *xv = reinterpret_cast<const HVX_UVector *>(x_base + t * j.h);
@@ -4010,7 +4066,8 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
             moe_rows_scratch &s = g_moe_rows;
             const float *const x_base = s.x_in();
             for (int64_t t = j.t * part / parts; t < j.t * (part + 1) / parts; ++t)
-                moe_quantize_for<Fg, I8>(x_base + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32), s.x_sums + t * (j.h / 32));
+                moe_quantize_for<Fg, I8>(x_base + t * j.h, j.h, s.x_codes + t * j.h, s.x_scales + t * (j.h / 32),
+                                         s.x_sums + t * (j.h / 32), s.x_bias16 + t * (j.h / 16));
         }, &qxj);
     }
 #endif
@@ -4079,14 +4136,21 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         constexpr bool rows_use_i8_g = (I8 && Fg == kq_encoding::q4_k);
         constexpr bool rows_use_i8_u = (I8 && Fu == kq_encoding::q4_k);
 #endif
-        if constexpr (rows_use_i8_g != rows_use_i8_u) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        constexpr bool rows_need_re_u = ((rows_use_i8_g || (I8 && Fg == kq_encoding::q6_k))
+                                         != (rows_use_i8_u || (I8 && Fu == kq_encoding::q6_k)));
+#else
+        constexpr bool rows_need_re_u = (rows_use_i8_g != rows_use_i8_u);
+#endif
+        if constexpr (rows_need_re_u) {
             struct qu_job { int64_t t, h; } quj{T, H};
             parallel_parts([](void *opaque, unsigned part, unsigned parts) {
                 const auto &j = *static_cast<const qu_job *>(opaque);
                 moe_rows_scratch &sc = g_moe_rows;
                 const float *const x_base = sc.x_in();
                 for (int64_t t = j.t * part / parts; t < j.t * (part + 1) / parts; ++t)
-                    moe_quantize_for<Fu, I8>(x_base + t * j.h, j.h, sc.x_codes + t * j.h, sc.x_scales + t * (j.h / 32), sc.x_sums + t * (j.h / 32));
+                    moe_quantize_for<Fu, I8>(x_base + t * j.h, j.h, sc.x_codes + t * j.h, sc.x_scales + t * (j.h / 32),
+                                             sc.x_sums + t * (j.h / 32), sc.x_bias16 + t * (j.h / 16));
             }, &quj);
         }
         build_single(up_stack, u_row);
@@ -4099,7 +4163,8 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         const auto &j = *static_cast<const act_job *>(opaque);
         moe_rows_scratch &s = g_moe_rows;
         for (int64_t sl = j.slots * part / parts; sl < j.slots * (part + 1) / parts; ++sl)
-            moe_quantize_for<Fd, I8>(s.act + sl * j.f, j.f, s.act_codes + sl * j.f, s.act_scales + sl * (j.f / 32), s.act_sums + sl * (j.f / 32));
+            moe_quantize_for<Fd, I8>(s.act + sl * j.f, j.f, s.act_codes + sl * j.f, s.act_scales + sl * (j.f / 32),
+                                     s.act_sums + sl * (j.f / 32), s.act_bias16 + sl * (j.f / 16));
         const float *const sb = s.shared_in();
         for (int64_t t = j.t * part / parts; t < j.t * (part + 1) / parts; ++t) {
             const HVX_Vector ws = hvx_splat_sf(s.shared_weight[t]);

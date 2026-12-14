@@ -2004,7 +2004,7 @@ __attribute__((noinline)) inline void rescale_q45k_superblock_vtcm(
     kq_emit_scales_and_bias(v_wmax, UseFwht ? (0.25f / 127.0f) : (1.0f / 127.0f), v_sum_w, v_l1_w, dst_scales, bias_out);
 }
 
-template <bool UseFwht>
+template <bool UseFwht, bool I8Layout = false>
 __attribute__((noinline)) inline void rescale_q6k_superblock_vtcm(
     const unsigned char *__restrict panel_units, uint32_t n_units,
     uint8_t *__restrict dst_wt, size_t dst_tile_stride,
@@ -2062,8 +2062,8 @@ __attribute__((noinline)) inline void rescale_q6k_superblock_vtcm(
                 HVX_Vector fa_lo[8], fa_hi[8], fb_lo[8], fb_hi[8];
                 HVX_Vector qh_cur = Q6_V_vzero();
                 for (int v = 0; v < 8; ++v) {
-                    if ((v & 1) == 0) qh_cur = q8_panel_to_wb(qh[v >> 1]);
-                    const HVX_Vector n = q8_panel_to_wb(ql[v]);
+                    if ((v & 1) == 0) qh_cur = I8Layout ? qh[v >> 1] : q8_panel_to_wb(qh[v >> 1]);
+                    const HVX_Vector n = I8Layout ? ql[v] : q8_panel_to_wb(ql[v]);
                     HVX_Vector q_lo, q_hi;
                     if ((v & 1) == 0) {
                         q_lo = Q6_V_vor_VV(Q6_V_vand_VV(n, m15), Q6_V_vand_VV(Q6_Vh_vasl_VhR(qh_cur, 4), m48));

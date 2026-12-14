@@ -288,11 +288,12 @@ __attribute__((always_inline)) inline void kq_codes(const unsigned char *block, 
 struct kq_matvec_job {
     const unsigned char *base;
     int64_t panels, k;
-    const uint32_t *words;  // int16 codes, two per word
+    const uint32_t *words;  // int16 codes, two per word (or int8 for Q4_K/Q6_K I8 vrmpy)
     const float *scales;    // activation scale per 32-block
     const float *sums;      // scale * sum of codes per 32-block
     float *out;
     unsigned char *vtcm;    // pool_parts slots of q8_0_slot_bytes, or null
+    const int32_t *bias16;  // Q6_K v79+: 32 * sum(codes) per 16-col sub-block
 };
 
 // The int32 dot of 32 rows x 32 columns of one tile, as four independent
@@ -412,72 +413,104 @@ __attribute__((always_inline)) inline HVX_Vector kq_unit_dot(const kq_matvec_job
         return acc;
     } else if constexpr (F == kq_encoding::q6_k) {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-        const HVX_Vector mask15 = Q6_Vb_vsplat_R(15), bits48 = Q6_Vb_vsplat_R(48), bias32 = Q6_Vb_vsplat_R(32);
-#pragma unroll
+        // Zero-vsub, zero-spill unsigned Q6_K int16 vdmpy unit dot on v79+:
+        // Eliminates 128 Q6_Vb_vsub_VbVb(32) per unit via bias16, halves code size via FTT_NO_UNROLL on b,
+        // and defers ds[4] decode until after the v-loops so live HVX regs stay <= 12 (zero spills)!
+        const HVX_Vector mask15 = Q6_Vb_vsplat_R(15), bits48 = Q6_Vb_vsplat_R(48);
+        FTT_NO_UNROLL
         for (int b = 0; b < 2; ++b) {
             const unsigned char *block = unit + b * 6656;
-            HVX_Vector block_qf = Q6_V_vzero();
+            HVX_Vector block_sf = Q6_V_vzero();
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {  // pair t = q: sub-blocks 4q .. 4q + 3 (tiles 2q, 2q + 1)
-                HVX_Vector ds[4];
-                kq_sbytes_to_words(kq_vload<Aligned>(block + 6144 + q * 128), ds);
-                const int t = q;
+            for (int t = 0; t < 4; ++t) {
                 const int64_t ba = block0 + b * 8 + 2 * t, bb = ba + 1;
                 const uint64_t *wa = reinterpret_cast<const uint64_t *>(job.words + ba * 16);
                 const uint64_t *wb = reinterpret_cast<const uint64_t *>(job.words + bb * 16);
-                const float sa = job.scales[ba], sb = job.scales[bb];
-                // Process 16-col half 0 (v=0..3) then half 1 (v=4..7): cuts live dot regs from 8 -> 4 and halves qh loads!
-#pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    HVX_Vector d0a = Q6_V_vzero(), d0b = Q6_V_vzero();
-                    HVX_Vector d1a = Q6_V_vzero(), d1b = Q6_V_vzero();
+                // Half 0 (v = 0..3)
+                HVX_Vector s0_h0, s1_h0;
+                {
+                    HVX_Vector da0 = Q6_V_vzero(), da1 = Q6_V_vzero();
+                    HVX_Vector db0 = Q6_V_vzero(), db1 = Q6_V_vzero();
 #pragma unroll
                     for (int p = 0; p < 2; ++p) {
-                        const int v0 = half * 4 + p * 2;
-                        const HVX_Vector x = kq_vload<Aligned>(block + 4096 + t * 512 + (v0 / 2) * 128);
-                        // v = v0 (u = 0)
+                        const int v0 = p * 2, v1 = v0 + 1;
+                        const HVX_Vector x = kq_vload<Aligned>(block + 4096 + t * 512 + p * 128);
                         {
                             const HVX_Vector n = kq_vload<Aligned>(block + t * 1024 + v0 * 128);
-                            const HVX_Vector low = Q6_Vb_vsub_VbVb(
-                                Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(kq_shift(x, 4), bits48)), bias32);
-                            const HVX_Vector high = Q6_Vb_vsub_VbVb(
-                                Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(kq_shift(x, 2), bits48)), bias32);
-                            const HVX_VectorPair l = Q6_Wh_vunpack_Vb(low), w = Q6_Wh_vunpack_Vb(high);
+                            const HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 4), bits48));
+                            const HVX_Vector high = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 2), bits48));
+                            const HVX_VectorPair l = Q6_Wuh_vunpack_Vub(low), w = Q6_Wuh_vunpack_Vub(high);
                             const uint64_t xa = wa[v0], xb = wb[v0];
-                            d0a = Q6_Vw_vdmpyacc_VwVhRh_sat(d0a, Q6_V_lo_W(l), static_cast<int>(uint32_t(xa)));
-                            d1a = Q6_Vw_vdmpyacc_VwVhRh_sat(d1a, Q6_V_lo_W(w), static_cast<int>(uint32_t(xb)));
-                            d0a = Q6_Vw_vdmpyacc_VwVhRh_sat(d0a, Q6_V_hi_W(l), static_cast<int>(uint32_t(xa >> 32)));
-                            d1a = Q6_Vw_vdmpyacc_VwVhRh_sat(d1a, Q6_V_hi_W(w), static_cast<int>(uint32_t(xb >> 32)));
+                            da0 = Q6_Vw_vdmpyacc_VwVhRh_sat(da0, Q6_V_lo_W(l), static_cast<int>(uint32_t(xa)));
+                            db0 = Q6_Vw_vdmpyacc_VwVhRh_sat(db0, Q6_V_lo_W(w), static_cast<int>(uint32_t(xb)));
+                            da0 = Q6_Vw_vdmpyacc_VwVhRh_sat(da0, Q6_V_hi_W(l), static_cast<int>(uint32_t(xa >> 32)));
+                            db0 = Q6_Vw_vdmpyacc_VwVhRh_sat(db0, Q6_V_hi_W(w), static_cast<int>(uint32_t(xb >> 32)));
                         }
-                        // v = v0 + 1 (u = 1)
                         {
-                            const int v1 = v0 + 1;
                             const HVX_Vector n = kq_vload<Aligned>(block + t * 1024 + v1 * 128);
-                            const HVX_Vector low = Q6_Vb_vsub_VbVb(
-                                Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(x, bits48)), bias32);
-                            const HVX_Vector high = Q6_Vb_vsub_VbVb(
-                                Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR(x, 2), bits48)), bias32);
-                            const HVX_VectorPair l = Q6_Wh_vunpack_Vb(low), w = Q6_Wh_vunpack_Vb(high);
+                            const HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(x, bits48));
+                            const HVX_Vector high = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR(x, 2), bits48));
+                            const HVX_VectorPair l = Q6_Wuh_vunpack_Vub(low), w = Q6_Wuh_vunpack_Vub(high);
                             const uint64_t xa = wa[v1], xb = wb[v1];
-                            d0b = Q6_Vw_vdmpyacc_VwVhRh_sat(d0b, Q6_V_lo_W(l), static_cast<int>(uint32_t(xa)));
-                            d1b = Q6_Vw_vdmpyacc_VwVhRh_sat(d1b, Q6_V_lo_W(w), static_cast<int>(uint32_t(xb)));
-                            d0b = Q6_Vw_vdmpyacc_VwVhRh_sat(d0b, Q6_V_hi_W(l), static_cast<int>(uint32_t(xa >> 32)));
-                            d1b = Q6_Vw_vdmpyacc_VwVhRh_sat(d1b, Q6_V_hi_W(w), static_cast<int>(uint32_t(xb >> 32)));
+                            da1 = Q6_Vw_vdmpyacc_VwVhRh_sat(da1, Q6_V_lo_W(l), static_cast<int>(uint32_t(xa)));
+                            db1 = Q6_Vw_vdmpyacc_VwVhRh_sat(db1, Q6_V_lo_W(w), static_cast<int>(uint32_t(xb)));
+                            da1 = Q6_Vw_vdmpyacc_VwVhRh_sat(da1, Q6_V_hi_W(l), static_cast<int>(uint32_t(xa >> 32)));
+                            db1 = Q6_Vw_vdmpyacc_VwVhRh_sat(db1, Q6_V_hi_W(w), static_cast<int>(uint32_t(xb >> 32)));
                         }
                     }
-                    const HVX_Vector sum0 = Q6_Vsf_equals_Vw(Q6_Vw_vadd_VwVw(d0a, d0b));
-                    const HVX_Vector sum1 = Q6_Vsf_equals_Vw(Q6_Vw_vadd_VwVw(d1a, d1b));
-                    const HVX_Vector sc0 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[half]), f32_bits(sa)));
-                    const HVX_Vector sc1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[2 + half]), f32_bits(sb)));
-                    block_qf = Q6_Vqf32_vadd_Vqf32Vqf32(block_qf, Q6_Vqf32_vmpy_VsfVsf(sum0, sc0));
-                    block_qf = Q6_Vqf32_vadd_Vqf32Vqf32(block_qf, Q6_Vqf32_vmpy_VsfVsf(sum1, sc1));
+                    s0_h0 = Q6_Vsf_equals_Vw(Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(da0, da1), Q6_V_vsplat_R(job.bias16[2 * ba + 0])));
+                    s1_h0 = Q6_Vsf_equals_Vw(Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(db0, db1), Q6_V_vsplat_R(job.bias16[2 * bb + 0])));
                 }
+                // Half 1 (v = 4..7)
+                HVX_Vector s0_h1, s1_h1;
+                {
+                    HVX_Vector da0 = Q6_V_vzero(), da1 = Q6_V_vzero();
+                    HVX_Vector db0 = Q6_V_vzero(), db1 = Q6_V_vzero();
+#pragma unroll
+                    for (int p = 0; p < 2; ++p) {
+                        const int v0 = 4 + p * 2, v1 = v0 + 1;
+                        const HVX_Vector x = kq_vload<Aligned>(block + 4096 + t * 512 + (2 + p) * 128);
+                        {
+                            const HVX_Vector n = kq_vload<Aligned>(block + t * 1024 + v0 * 128);
+                            const HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 4), bits48));
+                            const HVX_Vector high = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 2), bits48));
+                            const HVX_VectorPair l = Q6_Wuh_vunpack_Vub(low), w = Q6_Wuh_vunpack_Vub(high);
+                            const uint64_t xa = wa[v0], xb = wb[v0];
+                            da0 = Q6_Vw_vdmpyacc_VwVhRh_sat(da0, Q6_V_lo_W(l), static_cast<int>(uint32_t(xa)));
+                            db0 = Q6_Vw_vdmpyacc_VwVhRh_sat(db0, Q6_V_lo_W(w), static_cast<int>(uint32_t(xb)));
+                            da0 = Q6_Vw_vdmpyacc_VwVhRh_sat(da0, Q6_V_hi_W(l), static_cast<int>(uint32_t(xa >> 32)));
+                            db0 = Q6_Vw_vdmpyacc_VwVhRh_sat(db0, Q6_V_hi_W(w), static_cast<int>(uint32_t(xb >> 32)));
+                        }
+                        {
+                            const HVX_Vector n = kq_vload<Aligned>(block + t * 1024 + v1 * 128);
+                            const HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(x, bits48));
+                            const HVX_Vector high = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR(x, 2), bits48));
+                            const HVX_VectorPair l = Q6_Wuh_vunpack_Vub(low), w = Q6_Wuh_vunpack_Vub(high);
+                            const uint64_t xa = wa[v1], xb = wb[v1];
+                            da1 = Q6_Vw_vdmpyacc_VwVhRh_sat(da1, Q6_V_lo_W(l), static_cast<int>(uint32_t(xa)));
+                            db1 = Q6_Vw_vdmpyacc_VwVhRh_sat(db1, Q6_V_lo_W(w), static_cast<int>(uint32_t(xb)));
+                            da1 = Q6_Vw_vdmpyacc_VwVhRh_sat(da1, Q6_V_hi_W(l), static_cast<int>(uint32_t(xa >> 32)));
+                            db1 = Q6_Vw_vdmpyacc_VwVhRh_sat(db1, Q6_V_hi_W(w), static_cast<int>(uint32_t(xb >> 32)));
+                        }
+                    }
+                    s0_h1 = Q6_Vsf_equals_Vw(Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(da0, da1), Q6_V_vsplat_R(job.bias16[2 * ba + 1])));
+                    s1_h1 = Q6_Vsf_equals_Vw(Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(db0, db1), Q6_V_vsplat_R(job.bias16[2 * bb + 1])));
+                }
+                HVX_Vector ds[4];
+                kq_sbytes_to_words(kq_vload<Aligned>(block + 6144 + t * 128), ds);
+                const int32_t sa_b = f32_bits(job.scales[ba]), sb_b = f32_bits(job.scales[bb]);
+                const HVX_Vector t_qf = Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vadd_Vqf32Vqf32(
+                        Q6_Vqf32_vmpy_VsfVsf(s0_h0, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[0]), sa_b))),
+                        Q6_Vqf32_vmpy_VsfVsf(s0_h1, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[1]), sa_b)))),
+                    Q6_Vqf32_vadd_Vqf32Vqf32(
+                        Q6_Vqf32_vmpy_VsfVsf(s1_h0, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[2]), sb_b))),
+                        Q6_Vqf32_vmpy_VsfVsf(s1_h1, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[3]), sb_b)))));
+                block_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(t_qf, block_sf));
             }
-            // Load & convert d right before use (avoids spilling Q6_Wsf_vcvt_Vhf across the
-            // unrolled q-loop and works around a hexagon-clang++ 21.0.04 double sf=qf32 bug).
             const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(unit + 13312));
             const HVX_Vector db = b ? Q6_V_hi_W(d) : Q6_V_lo_W(d);
-            acc = Q6_Vsf_vadd_VsfVsf(acc, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(block_qf), db)));
+            acc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(block_sf, db), acc));
         }
         return acc;
 #else
@@ -655,9 +688,11 @@ template <kq_encoding F> inline void kq_matvec_part(void *opaque, unsigned part,
     }
 }
 
-// The int16_block32 (or int8_block32 for Q4_K vrmpy) activation and, per block, scale * sum of codes.
+// The int16_block32 (or int8_block32 for Q4_K vrmpy) activation and, per block, scale * sum of codes (+ bias16 for Q6_K).
 template <kq_encoding F, int64_t K, class T>
-inline void kq_activation(const T *source, const uint32_t *&words, const float *&scales_out, const float *&sums_out) {
+inline void kq_activation(const T *source, const uint32_t *&words, const float *&scales_out, const float *&sums_out,
+                          const int32_t *&bias16_out) {
+    bias16_out = nullptr;
 #if defined(FTT_HEXAGON_Q4K_VRMPY)
     if constexpr (F == kq_encoding::q4_k && std::is_same_v<std::remove_cv_t<T>, float> && (K % 128 == 0)) {
         alignas(128) static int8_t codes8[K];
@@ -673,22 +708,27 @@ inline void kq_activation(const T *source, const uint32_t *&words, const float *
     if constexpr (std::is_same_v<std::remove_cv_t<T>, float> && K <= 8192 && (K % 64) == 0) {
         if (g_norm_i16_act.source == source && g_norm_i16_act.k == K) {
             if (!g_norm_i16_act.ready) {
-                quantize_int16_block32_pool<K>(source, g_norm_i16_act.codes, g_norm_i16_act.scales, g_norm_i16_act.sums);
+                quantize_int16_block32_pool<K>(source, g_norm_i16_act.codes, g_norm_i16_act.scales,
+                                               g_norm_i16_act.sums, g_norm_i16_act.bias16);
                 g_norm_i16_act.ready = true;
             }
             words = reinterpret_cast<const uint32_t *>(g_norm_i16_act.codes);
             scales_out = g_norm_i16_act.scales;
             sums_out = g_norm_i16_act.sums;
+            bias16_out = g_norm_i16_act.bias16;
             return;
         }
     }
     alignas(128) static int16_t codes[K];
     alignas(128) static float scales[K / 32];
     alignas(128) static float sums[K / 32];
-    quantize_int16_block32_pool<K>(source, codes, scales, sums);
+    alignas(128) static int32_t bias16[K / 16];
+    quantize_int16_block32_pool<K>(source, codes, scales, sums,
+                                   F == kq_encoding::q6_k ? bias16 : nullptr);
     words = reinterpret_cast<const uint32_t *>(codes);
     scales_out = scales;
     sums_out = sums;
+    bias16_out = bias16;
 }
 
 // The dense rows of a call (q8_0_plan's rule, K-quant row bytes), or null.
@@ -735,6 +775,144 @@ inline const unsigned char *kq_plan_tail(RowAt row_at, Active active, int64_t ca
     return kq_can_prepare<F>(base, aligned_rows, K) ? base : nullptr;
 }
 
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+// ---- Q6_K int8_block32 vrmpy path (v79+): shared by MoE I8 stacks and large Q6_K LM heads (>=32K rows) ----
+// Matches llama.cpp Q6_K (Q8_K) activation precision with 8x finer block32 granularity while eliminating
+// vunpack and -32 vsub (3x fewer VMPY/VPERM ops -> saturates 151 GB/s DDR bandwidth!).
+struct kq_q6k_i8_entry {
+    uintptr_t rel;
+    unsigned int tag;
+    bool valid;
+};
+inline kq_q6k_i8_entry g_kq_q6k_i8_mats[1024];
+
+inline bool kq_q6k_is_i8(const unsigned char *base) {
+    const uintptr_t rel = reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base;
+    const unsigned int tag = ftt_hexagon_panel_tag;
+    for (const auto &e : g_kq_q6k_i8_mats) {
+        if (!e.valid) break;
+        if (e.rel == rel && e.tag == tag) return true;
+    }
+    return false;
+}
+
+inline void kq_q6k_relayout_i8_units(unsigned char *base, int64_t u0, int64_t u1) {
+    using fmt = kq_format<kq_encoding::q6_k>;
+    for (int64_t u = u0; u < u1; ++u) {
+        unsigned char *unit = base + u * fmt::unit_bytes;
+        for (int b = 0; b < 2; ++b) {
+            unsigned char *block = unit + b * 6656;
+            for (int v = 0; v < 48; ++v) {
+                HVX_UVector *p = reinterpret_cast<HVX_UVector *>(block + v * 128);
+                const HVX_Vector cur = *p;
+                *p = Q6_V_lo_W(Q6_W_vshuff_VVR(Q6_V_vror_VR(cur, 64), cur, -2));
+            }
+        }
+    }
+}
+
+inline void kq_q6k_i8_prepare(const unsigned char *base, int64_t rows, int64_t k) {
+    if (kq_q6k_is_i8(base)) return;
+    const uintptr_t rel = reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base;
+    const unsigned int tag = ftt_hexagon_panel_tag;
+    for (auto &e : g_kq_q6k_i8_mats)
+        if (!e.valid) { e = {rel, tag, true}; break; }
+    const int64_t total_units = (rows / 32) * (k / 512);
+    struct rel_job { unsigned char *base; int64_t units; } rj{const_cast<unsigned char *>(base), total_units};
+    parallel_parts([](void *opaque, unsigned part, unsigned parts) {
+        const auto &j = *static_cast<const rel_job *>(opaque);
+        kq_q6k_relayout_i8_units(j.base, j.units * part / parts, j.units * (part + 1) / parts);
+    }, &rj);
+    const size_t bytes = size_t(rows) * static_cast<size_t>(kq_row_bytes<kq_encoding::q6_k>(k));
+    qurt_mem_cache_clean(reinterpret_cast<qurt_addr_t>(base), bytes, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
+}
+
+template <bool Aligned = true>
+__attribute__((always_inline)) inline HVX_Vector kq_unit_dot_q6k_i8(const kq_matvec_job &job, const unsigned char *unit,
+                                                                    int64_t index, HVX_Vector acc) {
+    const int64_t block0 = index * kq_format<kq_encoding::q6_k>::unit_tiles;
+    const HVX_Vector mask15 = Q6_Vb_vsplat_R(15), bits48 = Q6_Vb_vsplat_R(48);
+    FTT_NO_UNROLL
+    for (int b = 0; b < 2; ++b) {
+        const unsigned char *block = unit + b * 6656;
+        HVX_Vector block_sf = Q6_V_vzero();
+        FTT_NO_UNROLL
+        for (int t = 0; t < 4; ++t) {
+            const int64_t ba = block0 + b * 8 + 2 * t, bb = ba + 1;
+            const uint32_t *wa = job.words + ba * 8, *wb = job.words + bb * 8;
+            const float sa = job.scales[ba], sb = job.scales[bb];
+            HVX_Vector s0_h0, s1_h0;
+            {
+                HVX_Vector da0 = Q6_V_vzero(), db0 = Q6_V_vzero();
+                HVX_Vector da1 = Q6_V_vzero(), db1 = Q6_V_vzero();
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int v0 = p * 2, v1 = v0 + 1;
+                    const HVX_Vector x = kq_vload<Aligned>(block + 4096 + t * 512 + p * 128);
+                    {
+                        const HVX_Vector n = kq_vload<Aligned>(block + t * 1024 + v0 * 128);
+                        const HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 4), bits48));
+                        const HVX_Vector high = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 2), bits48));
+                        da0 = Q6_Vw_vrmpyacc_VwVubRb(da0, low,  static_cast<int>(wa[v0]));
+                        db0 = Q6_Vw_vrmpyacc_VwVubRb(db0, high, static_cast<int>(wb[v0]));
+                    }
+                    {
+                        const HVX_Vector n = kq_vload<Aligned>(block + t * 1024 + v1 * 128);
+                        const HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(x, bits48));
+                        const HVX_Vector high = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR(x, 2), bits48));
+                        da1 = Q6_Vw_vrmpyacc_VwVubRb(da1, low,  static_cast<int>(wa[v1]));
+                        db1 = Q6_Vw_vrmpyacc_VwVubRb(db1, high, static_cast<int>(wb[v1]));
+                    }
+                }
+                s0_h0 = Q6_Vsf_equals_Vw(Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(da0, da1), Q6_V_vsplat_R(job.bias16[2 * ba + 0])));
+                s1_h0 = Q6_Vsf_equals_Vw(Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(db0, db1), Q6_V_vsplat_R(job.bias16[2 * bb + 0])));
+            }
+            HVX_Vector s0_h1, s1_h1;
+            {
+                HVX_Vector da0 = Q6_V_vzero(), db0 = Q6_V_vzero();
+                HVX_Vector da1 = Q6_V_vzero(), db1 = Q6_V_vzero();
+#pragma unroll
+                for (int p = 0; p < 2; ++p) {
+                    const int v0 = 4 + p * 2, v1 = v0 + 1;
+                    const HVX_Vector x = kq_vload<Aligned>(block + 4096 + t * 512 + (2 + p) * 128);
+                    {
+                        const HVX_Vector n = kq_vload<Aligned>(block + t * 1024 + v0 * 128);
+                        const HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 4), bits48));
+                        const HVX_Vector high = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 2), bits48));
+                        da0 = Q6_Vw_vrmpyacc_VwVubRb(da0, low,  static_cast<int>(wa[v0]));
+                        db0 = Q6_Vw_vrmpyacc_VwVubRb(db0, high, static_cast<int>(wb[v0]));
+                    }
+                    {
+                        const HVX_Vector n = kq_vload<Aligned>(block + t * 1024 + v1 * 128);
+                        const HVX_Vector low = Q6_V_vor_VV(Q6_V_vand_VV(n, mask15), Q6_V_vand_VV(x, bits48));
+                        const HVX_Vector high = Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n, 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR(x, 2), bits48));
+                        da1 = Q6_Vw_vrmpyacc_VwVubRb(da1, low,  static_cast<int>(wa[v1]));
+                        db1 = Q6_Vw_vrmpyacc_VwVubRb(db1, high, static_cast<int>(wb[v1]));
+                    }
+                }
+                s0_h1 = Q6_Vsf_equals_Vw(Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(da0, da1), Q6_V_vsplat_R(job.bias16[2 * ba + 1])));
+                s1_h1 = Q6_Vsf_equals_Vw(Q6_Vw_vsub_VwVw(Q6_Vw_vadd_VwVw(db0, db1), Q6_V_vsplat_R(job.bias16[2 * bb + 1])));
+            }
+            HVX_Vector ds[4];
+            kq_sbytes_to_words(kq_vload<Aligned>(block + 6144 + t * 128), ds);
+            const int32_t sa_b = f32_bits(sa), sb_b = f32_bits(sb);
+            const HVX_Vector t_qf = Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(s0_h0, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[0]), sa_b))),
+                    Q6_Vqf32_vmpy_VsfVsf(s0_h1, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[1]), sa_b)))),
+                Q6_Vqf32_vadd_Vqf32Vqf32(
+                    Q6_Vqf32_vmpy_VsfVsf(s1_h0, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[2]), sb_b))),
+                    Q6_Vqf32_vmpy_VsfVsf(s1_h1, Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vw(ds[3]), sb_b)))));
+            block_sf = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(t_qf, block_sf));
+        }
+        const HVX_VectorPair d = Q6_Wsf_vcvt_Vhf(kq_vload<Aligned>(unit + 13312));
+        const HVX_Vector db = b ? Q6_V_hi_W(d) : Q6_V_lo_W(d);
+        acc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(block_sf, db), acc));
+    }
+    return acc;
+}
+#endif
+
 // out[n] = row n . source on HVX (q8_0_rows for K-quant weights); false: nothing written.
 template <kq_encoding F, int64_t K, class T, class RowAt, class Active>
 inline bool kq_rows(const T *source, RowAt row_at, Active active, int64_t capacity, float *out) {
@@ -743,8 +921,9 @@ inline bool kq_rows(const T *source, RowAt row_at, Active active, int64_t capaci
     if (!base || !prepare_kq<F>(base, aligned_rows, K)) return false;
     const uint32_t *words;
     const float *scales, *sums;
-    kq_activation<F, K>(source, words, scales, sums);
-    kq_matvec_job job{base, aligned_rows / 32, K, words, scales, sums, out, q8_0_vtcm()};
+    const int32_t *bias16;
+    kq_activation<F, K>(source, words, scales, sums, bias16);
+    kq_matvec_job job{base, aligned_rows / 32, K, words, scales, sums, out, q8_0_vtcm(), bias16};
     parallel_parts(kq_matvec_part<F>, &job);
     if (total_rows > aligned_rows) {
         const ftt::quantized::int16_block32_activation<K> act_tail(source);
@@ -766,11 +945,13 @@ inline bool kq_rows_pair(const T *source, RowAtA a_at, RowAtB b_at, Active activ
     if (!prepare_kq<F>(a, rows_a, K) || !prepare_kq<F>(b, rows_b, K)) __builtin_trap();
     const uint32_t *words;
     const float *scales, *sums;
-    kq_activation<F, K>(source, words, scales, sums);
+    const int32_t *bias16;
+    kq_activation<F, K>(source, words, scales, sums, bias16);
     unsigned char *vtcm = q8_0_vtcm();
     struct pair_job {
         kq_matvec_job first, second;
-    } job{{a, rows_a / 32, K, words, scales, sums, out_a, vtcm}, {b, rows_b / 32, K, words, scales, sums, out_b, vtcm}};
+    } job{{a, rows_a / 32, K, words, scales, sums, out_a, vtcm, bias16},
+          {b, rows_b / 32, K, words, scales, sums, out_b, vtcm, bias16}};
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {
         auto &pair = *static_cast<pair_job *>(opaque);
         kq_matvec_part<F>(&pair.first, part, parts);
@@ -1203,6 +1384,7 @@ __attribute__((noinline)) inline void kq_dequant_q4k_pair_hmx(
 }
 
 // Zero-spill Q6_K half-pair (4 nibbles, 2 qh vectors -> 8+8 FP16 vectors) with halved qh loads & native qf16.
+template <bool I8Layout = false>
 __attribute__((noinline)) inline void kq_dequant_q6k_half_hmx(
     const HVX_UVector *__restrict ql, const HVX_UVector *__restrict qh,
     HVX_Vector *__restrict a, HVX_Vector *__restrict h, HVX_Vector sa, HVX_Vector sb) {
@@ -1210,8 +1392,8 @@ __attribute__((noinline)) inline void kq_dequant_q6k_half_hmx(
     const HVX_Vector m48 = Q6_Vb_vsplat_R(48);
     const HVX_Vector c32 = Q6_Vb_vsplat_R(32);
     for (int k = 0; k < 2; ++k) {
-        const HVX_Vector x = qh[k];
-        const HVX_Vector n0 = ql[2 * k];
+        const HVX_Vector x = I8Layout ? Q6_Vh_vdeal_Vh(qh[k]) : qh[k];
+        const HVX_Vector n0 = I8Layout ? Q6_Vh_vdeal_Vh(ql[2 * k]) : ql[2 * k];
         const HVX_Vector lo0 = Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_V_vand_VV(n0, m15), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 4), m48)), c32);
         const HVX_Vector hi0 = Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n0, 4), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 2), m48)), c32);
         const HVX_VectorPair l0 = Q6_Wh_vunpack_Vb(lo0), w0 = Q6_Wh_vunpack_Vb(hi0);
@@ -1219,7 +1401,7 @@ __attribute__((noinline)) inline void kq_dequant_q6k_half_hmx(
         const HVX_Vector p01 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(l0)), sa);
         const HVX_Vector p02 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(w0)), sb);
         const HVX_Vector p03 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(w0)), sb);
-        const HVX_Vector n1 = ql[2 * k + 1];
+        const HVX_Vector n1 = I8Layout ? Q6_Vh_vdeal_Vh(ql[2 * k + 1]) : ql[2 * k + 1];
         const HVX_Vector lo1 = Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_V_vand_VV(n1, m15), Q6_V_vand_VV(x, m48)), c32);
         const HVX_Vector hi1 = Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n1, 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR(x, 2), m48)), c32);
         a[4 * k + 0] = Q6_Vhf_equals_Vqf16(p00);
@@ -1274,7 +1456,7 @@ __attribute__((noinline)) inline void kq_dequant_q5k_half_hmx(
 }
 
 // `count` units at `units` -> count * unit_tiles FP16 weight tiles (K order) at `target`.
-template <kq_encoding F>
+template <kq_encoding F, bool I8Layout = false>
 inline void kq_dequantize_units(const unsigned char *__restrict units, int64_t count, unsigned char *__restrict target) {
     using fmt = kq_format<F>;
     auto *__restrict dst = reinterpret_cast<HVX_Vector *>(target);
@@ -1364,8 +1546,8 @@ inline void kq_dequantize_units(const unsigned char *__restrict units, int64_t c
                     HVX_Vector *a = tiles + (b * 8 + 2 * t) * 16, *h = a + 16;
                     const auto *ql = reinterpret_cast<const HVX_UVector *>(block + t * 1024);
                     const auto *qh = reinterpret_cast<const HVX_UVector *>(block + 4096 + t * 512);
-                    kq_dequant_q6k_half_hmx(ql + 0, qh + 0, a + 0, h + 0, s[0], s[2]);
-                    kq_dequant_q6k_half_hmx(ql + 4, qh + 2, a + 8, h + 8, s[1], s[3]);
+                    kq_dequant_q6k_half_hmx<I8Layout>(ql + 0, qh + 0, a + 0, h + 0, s[0], s[2]);
+                    kq_dequant_q6k_half_hmx<I8Layout>(ql + 4, qh + 2, a + 8, h + 8, s[1], s[3]);
                 }
             }
         } else {

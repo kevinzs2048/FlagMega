@@ -377,6 +377,7 @@ struct norm_i16_act_cache {
     alignas(128) int16_t codes[8192];
     alignas(128) float scales[8192 / 32];
     alignas(128) float sums[8192 / 32];
+    alignas(128) int32_t bias16[8192 / 16];
 };
 inline norm_i16_act_cache g_norm_i16_act;
 
