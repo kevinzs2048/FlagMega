@@ -142,6 +142,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 // HVX by rows of the result: lhs + rhs (exact), and each row's
                 // square sum for the norm_stats call that follows (its
                 // summation: one vector of partial sums, hvx_sum_sf).
+                if (ftt::hexagon::elem_add_row_stats_udma(ftt_lhs, ftt_rhs, ftt_result, {{ call.row_stats_rows }}LL, {{ call.row_stats_columns }}LL))
+                    return;
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                 ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(ftt_lhs, uint64_t({{ call.local_capacity }}LL) * sizeof(*ftt_lhs));
                 ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(ftt_rhs, uint64_t({{ call.local_capacity }}LL) * sizeof(*ftt_rhs));
@@ -301,6 +303,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     return;
 {% endif %}
                 // HVX, 32 lanes at a time.
+{% if ftt_hvx_add %}
+                if (ftt::hexagon::elem_binary_udma<false>(ftt_lhs, ftt_rhs, ftt_result, {{ call.local_capacity }}LL))
+                    return;
+{% elif ftt_hvx_mul %}
+                if (ftt::hexagon::elem_binary_udma<true>(ftt_lhs, ftt_rhs, ftt_result, {{ call.local_capacity }}LL))
+                    return;
+{% endif %}
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                 ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(ftt_lhs, uint64_t({{ call.local_capacity }}LL) * sizeof(*ftt_lhs));
 {% if ftt_binary %}
