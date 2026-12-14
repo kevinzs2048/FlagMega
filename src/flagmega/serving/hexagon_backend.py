@@ -556,8 +556,11 @@ class HostQwen4SuffixPart:
             return [self._logits_t, self._token_t]
         t0 = time.perf_counter()
         rows = int(self.metadata.get("tokens_per_call", 1))
-        row_idx = (rows if valid is None else int(valid)) - 1
-        row_t = first.reshape(rows, self.hc_width)[row_idx].contiguous()
+        if rows == 1 and first.is_contiguous():
+            row_t = first
+        else:
+            row_idx = (rows if valid is None else int(valid)) - 1
+            row_t = first.reshape(rows, self.hc_width)[row_idx].contiguous()
         base = int(self._rdata.ctypes.data)
         off_norm, off_down, off_up, off_lm = self._offsets
         top1 = self._dll.flagmega_qwen4_host_suffix(
@@ -991,7 +994,7 @@ class HexagonPipelineBackend:
                             rb = int(pf_p.manifest.get("rdata", {}).get("nbytes", 0))
                             # ~56-64 MiB per layer covers all dense projections (QKV/O/Gate/GDN/Shared) without MoE.
                             need = min(256 << 20, max(64 << 20, ((n_layers * 56 + 63) // 64) * (64 << 20)))
-                            headroom = max(0, (3648 << 20) - rb - mapped_b)
+                            headroom = max(0, (3072 << 20) - rb - mapped_b)
                             target = (min(need, headroom, budget_rem) // (64 << 20)) * (64 << 20)
                             if target >= (64 << 20):
                                 reg = sess.register_w8a8_arena(target, max_slab_bytes=target, bind_program=pf_p.program)

@@ -1122,6 +1122,28 @@ def _pair_hexagon_hc_fusions(descriptor) -> None:
             c2["hc_defer_mix_red"] = True
             c3["hc_consume_mix_scale"] = True
             claimed.update((i0, i1, i2, i3))
+            # Compact FP16 UDMA output for hc_up -> hc_try_mix_scale (halves 32 MB/layer -> 16 MB/layer
+            # and unlocks 256 KB VTCM vgather exact FP32 sigmoid(fp16) LUT in hc_try_mix_scale!).
+            if pos >= 1:
+                i_up, c_up = fn_list[pos - 1]
+                up_buf = c0.get("lhs")
+                up_rows = c_up.get("local_m", 1)
+                up_cols = c_up.get("local_n_capacity")
+                up_k = c_up.get("k")
+                up_quant = c_up.get("weight_encoding")
+                unit_k = 64 if up_quant == "Q8_0" else (512 if up_quant == "Q6_K" else 256)
+                if (int(c0["ordinal"]) == int(c_up["ordinal"]) + 1
+                        and c_up.get("family") == "block_fp8" and c_up.get("variant") == "simt"
+                        and c_up.get("activation_quantization") == "fp16_hmx"
+                        and c_up.get("result") == up_buf
+                        and is_dead_after(fn_list, pos + 3, up_buf)
+                        and up_quant in ("Q8_0", "Q4_K", "Q5_K", "Q6_K")
+                        and isinstance(up_rows, int) and up_rows >= 128 and up_rows % 64 == 0
+                        and isinstance(up_cols, int) and up_cols >= 64 and up_cols % 64 == 0
+                        and isinstance(up_k, int) and up_k >= 64 and up_k % unit_k == 0
+                        and up_rows * up_cols == cap
+                        and up_rows * up_cols * 2 >= 1024 * 1024):
+                    calls[i_up]["w8a8_fp16_out"] = True
 
         # Pattern 1: broadcast_to(tile) -> elementwise/mul
         for pos in range(n - 1):

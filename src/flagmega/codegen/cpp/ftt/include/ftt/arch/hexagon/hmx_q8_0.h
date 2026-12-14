@@ -1573,7 +1573,18 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
         });
         g_act_handoff.consume = false;
         if (vtcm && small_rows == 4) {
-            // VTCM-resident w0..w3 + 3-deep L2-coherent UDMA streaming of activation rows at full UDMA bandwidth!
+            // VTCM-resident w0..w3 + 3-deep UDMA streaming of activation rows at full UDMA bandwidth!
+            bool use_bypass = false;
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            {
+                const float *const s0 = source_at(0);
+                const uint64_t tot_bytes = uint64_t(M) * uint64_t(K) * sizeof(float);
+                if (tot_bytes >= 2u * 1024u * 1024u && source_at(M - 1) == s0 + (M - 1) * K
+                    && (hmx_w8a8::ddr_bypass_is_clean(s0, tot_bytes) || hmx_w8a8::ddr_bypass_not_l2_dirty(s0, tot_bytes))) {
+                    use_bypass = true;
+                }
+            }
+#endif
             auto udma_fn = [&](unsigned part, unsigned parts) {
                 const int64_t m0 = M * part / parts, m1 = M * (part + 1) / parts;
                 if (m0 >= m1) return;
@@ -1582,7 +1593,9 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
                 udma_descriptor *pend[n_udma_buf] = {};
                 const int64_t n_rows = m1 - m0;
                 for (int64_t i = 0; i < n_udma_buf && i < n_rows; ++i)
-                    pend[i] = udma_push_l2(ring, source_at(m0 + i), slots + i * x_row_bytes, unsigned(x_row_bytes));
+                    pend[i] = use_bypass
+                        ? udma_push(ring, source_at(m0 + i), slots + i * x_row_bytes, unsigned(x_row_bytes))
+                        : udma_push_l2(ring, source_at(m0 + i), slots + i * x_row_bytes, unsigned(x_row_bytes));
                 const HVX_Vector *const __restrict w0v = reinterpret_cast<const HVX_Vector *>(w_f32 + 0 * K);
                 const HVX_Vector *const __restrict w1v = reinterpret_cast<const HVX_Vector *>(w_f32 + 1 * K);
                 const HVX_Vector *const __restrict w2v = reinterpret_cast<const HVX_Vector *>(w_f32 + 2 * K);
@@ -1593,7 +1606,21 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
                     udma_wait(pend[b]);
                     const HVX_Vector *const __restrict xv = reinterpret_cast<const HVX_Vector *>(slots + b * x_row_bytes);
                     HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero(), a2 = Q6_V_vzero(), a3 = Q6_V_vzero();
-                    for (int v = 0; v < nv; ++v) {
+                    HVX_Vector b0 = Q6_V_vzero(), b1 = Q6_V_vzero(), b2 = Q6_V_vzero(), b3 = Q6_V_vzero();
+                    int v = 0;
+                    for (; v + 2 <= nv; v += 2) {
+                        const HVX_Vector vx0 = xv[v + 0];
+                        const HVX_Vector vx1 = xv[v + 1];
+                        a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(vx0, w0v[v + 0]));
+                        a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(vx0, w1v[v + 0]));
+                        a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vmpy_VsfVsf(vx0, w2v[v + 0]));
+                        a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(vx0, w3v[v + 0]));
+                        b0 = Q6_Vqf32_vadd_Vqf32Vqf32(b0, Q6_Vqf32_vmpy_VsfVsf(vx1, w0v[v + 1]));
+                        b1 = Q6_Vqf32_vadd_Vqf32Vqf32(b1, Q6_Vqf32_vmpy_VsfVsf(vx1, w1v[v + 1]));
+                        b2 = Q6_Vqf32_vadd_Vqf32Vqf32(b2, Q6_Vqf32_vmpy_VsfVsf(vx1, w2v[v + 1]));
+                        b3 = Q6_Vqf32_vadd_Vqf32Vqf32(b3, Q6_Vqf32_vmpy_VsfVsf(vx1, w3v[v + 1]));
+                    }
+                    if (v < nv) {
                         const HVX_Vector vx = xv[v];
                         a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(vx, w0v[v]));
                         a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(vx, w1v[v]));
@@ -1601,17 +1628,30 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
                         a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vmpy_VsfVsf(vx, w3v[v]));
                     }
                     if (i + n_udma_buf < n_rows)
-                        pend[b] = udma_push_l2(ring, source_at(m0 + i + n_udma_buf), slots + b * x_row_bytes, unsigned(x_row_bytes));
+                        pend[b] = use_bypass
+                            ? udma_push(ring, source_at(m0 + i + n_udma_buf), slots + b * x_row_bytes, unsigned(x_row_bytes))
+                            : udma_push_l2(ring, source_at(m0 + i + n_udma_buf), slots + b * x_row_bytes, unsigned(x_row_bytes));
                     float *const dst = out + (m0 + i) * stride;
-                    dst[0] = q8_0_hvx_reduce_qf32(a0);
-                    dst[1] = q8_0_hvx_reduce_qf32(a1);
-                    dst[2] = q8_0_hvx_reduce_qf32(a2);
-                    dst[3] = q8_0_hvx_reduce_qf32(a3);
+                    dst[0] = q8_0_hvx_reduce_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(a0, b0));
+                    dst[1] = q8_0_hvx_reduce_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(a1, b1));
+                    dst[2] = q8_0_hvx_reduce_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(a2, b2));
+                    dst[3] = q8_0_hvx_reduce_qf32(Q6_Vqf32_vadd_Vqf32Vqf32(a3, b3));
                 }
             };
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(udma_fn) *>(o))(p, ps); }, &udma_fn);
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            hmx_w8a8::ddr_bypass_drop_overlap(out, uint64_t(M) * uint64_t(stride) * sizeof(float));
+#endif
             return true;
         }
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        {
+            const float *const s0 = source_at(0);
+            const uint64_t tot_bytes = uint64_t(M) * uint64_t(K) * sizeof(float);
+            if (source_at(M - 1) == s0 + (M - 1) * K)
+                hmx_w8a8::ddr_bypass_ensure_hvx_readable(s0, tot_bytes);
+        }
+#endif
         parallel_for(M, [&](int64_t m0, int64_t m1) {
             if (small_rows == 4) {
                 // Tile K in 1024-float chunks (4 * 4 KB = 16 KB of w0..w3 stays 100% L1D-hot across all rows m0..m1!)

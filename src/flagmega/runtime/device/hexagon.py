@@ -222,13 +222,27 @@ class HexagonSession:
         is a list of (arguments, program word); returns (entry status, summed DSP
         microseconds, host microseconds)."""
         segments = list(segments)
-        flat = [argument for arguments, _ in segments for argument in arguments]
-        programs = (ctypes.c_uint * len(segments))(*(int(word) for _, word in segments))
-        counts = (ctypes.c_int * len(segments))(*(len(arguments) for arguments, _ in segments))
-        fds = (ctypes.c_int * len(flat))(*(-1 if buffer is None else buffer.fd for buffer, _ in flat))
-        offsets = (ctypes.c_ulonglong * len(flat))(*(int(offset) for _, offset in flat))
+        n_seg = len(segments)
+        cache_key = tuple((int(word), len(args), tuple(((-1 if b is None else b.fd), int(off)) for b, off in args)) for args, word in segments)
+        cached = getattr(self, "_chain_cache", None)
+        if cached is None:
+            cached = {}
+            self._chain_cache = cached
+        entry_tuple = cached.get(cache_key)
+        if entry_tuple is None:
+            flat = [argument for arguments, _ in segments for argument in arguments]
+            programs = (ctypes.c_uint * n_seg)(*(int(word) for _, word in segments))
+            counts = (ctypes.c_int * n_seg)(*(len(arguments) for arguments, _ in segments))
+            fds = (ctypes.c_int * len(flat))(*(-1 if buffer is None else buffer.fd for buffer, _ in flat))
+            offsets = (ctypes.c_ulonglong * len(flat))(*(int(offset) for _, offset in flat))
+            entry_tuple = (programs, counts, fds, offsets)
+            if len(cached) >= 16:
+                cached.clear()
+            cached[cache_key] = entry_tuple
+        else:
+            programs, counts, fds, offsets = entry_tuple
         entry, dsp_us, host_us = ctypes.c_int(-1), ctypes.c_ulonglong(0), ctypes.c_double(0)
-        status = self._host.fmh_launch_chain(self.index, len(segments), programs, counts, fds, offsets,
+        status = self._host.fmh_launch_chain(self.index, n_seg, programs, counts, fds, offsets,
                                              ctypes.byref(entry), ctypes.byref(dsp_us), ctypes.byref(host_us))
         if status:
             raise RuntimeContractError(f"Hexagon chained launch failed with transport status {status}.")

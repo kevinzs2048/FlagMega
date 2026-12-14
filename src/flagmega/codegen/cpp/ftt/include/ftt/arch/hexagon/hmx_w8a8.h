@@ -318,21 +318,39 @@ inline void ddr_bypass_prepare_dst(const void *p, uint64_t bytes) {
 
 inline void ddr_bypass_reset() { g_ddr_bypass_n = 0; g_l2_dirty_n = 0; g_l2_dirty_all = true; fp16_buf_reset(); }
 
-inline void ddr_bypass_flush_if_needed(const void *p, uint64_t bytes) {
-    if (!ddr_bypass_is_clean(p, bytes)) {
-        qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
-        l2_dirty_clear_all();
-        ddr_bypass_mark_clean(p, bytes);
+inline bool ddr_bypass_not_l2_dirty(const void *p, uint64_t bytes) {
+    if (g_l2_dirty_all || !p || bytes == 0) return false;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(p), a1 = a0 + bytes;
+    for (uint32_t i = 0; i < g_l2_dirty_n; ++i) {
+        const uintptr_t b0 = g_l2_dirty_recs[i].base, b1 = b0 + g_l2_dirty_recs[i].bytes;
+        if (!(a1 <= b0 || b1 <= a0)) return false;
     }
+    return true;
+}
+
+inline void ddr_bypass_flush_if_needed(const void *p, uint64_t bytes) {
+    if (ddr_bypass_is_clean(p, bytes)) return;
+    if (ddr_bypass_not_l2_dirty(p, bytes)) {
+        ddr_bypass_mark_clean(p, bytes);
+        return;
+    }
+    qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    l2_dirty_clear_all();
+    ddr_bypass_mark_clean(p, bytes);
 }
 
 inline void ddr_bypass_flush_if_needed2(const void *p0, uint64_t b0, const void *p1, uint64_t b1) {
-    if (!ddr_bypass_is_clean(p0, b0) || !ddr_bypass_is_clean(p1, b1)) {
-        qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
-        l2_dirty_clear_all();
+    const bool c0 = ddr_bypass_is_clean(p0, b0) || ddr_bypass_not_l2_dirty(p0, b0);
+    const bool c1 = ddr_bypass_is_clean(p1, b1) || ddr_bypass_not_l2_dirty(p1, b1);
+    if (c0 && c1) {
         ddr_bypass_mark_clean(p0, b0);
         ddr_bypass_mark_clean(p1, b1);
+        return;
     }
+    qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+    l2_dirty_clear_all();
+    ddr_bypass_mark_clean(p0, b0);
+    ddr_bypass_mark_clean(p1, b1);
 }
 
 inline void ddr_bypass_flush_if_needed3(const void *p0, uint64_t b0, const void *p1, uint64_t b1,
@@ -2821,7 +2839,7 @@ struct kq_w8a8_cache_entry {
     size_t slab_off;
     unsigned char *packed;
 };
-inline kq_w8a8_cache_entry g_kq_w8a8_cache[512];
+inline kq_w8a8_cache_entry g_kq_w8a8_cache[1024];
 inline uint32_t g_kq_w8a8_cache_count = 0;
 inline unsigned int g_kq_w8a8_epoch = 0;
 
@@ -2856,7 +2874,7 @@ __attribute__((noinline)) inline const unsigned char *kq_w8a8_get_or_pack_impl(
             return e.packed;
         }
     }
-    if (g_kq_w8a8_cache_count >= 512u) return nullptr;
+    if (g_kq_w8a8_cache_count >= 1024u) return nullptr;
     const uint32_t kg_units = KGROUP / unit_k;
     if (N <= 0 || N % 64 || K <= 0 || K % unit_k) return nullptr;
     const uint32_t n_k_tiles = uint32_t(K / 32);
