@@ -888,6 +888,7 @@ struct moe_rows_scratch {
     float *gate_tmp = nullptr;  // per part: rows x 32 gate values of the panel being reduced
     float *shared = nullptr;    // the rows' shared-expert outputs (FP32)
     struct moe_rows_task *tasks = nullptr;
+    int64_t act_bytes = 0;
     const float *x_src = nullptr, *shared_src = nullptr;  // optional zero-copy caller buffers (reset after each call)
     bool x_hf_ready = false;    // true when moe_rows_router_vtcm_fp32 already populated linear FP16 x_hf in x_codes
     inline const float *x_in() const { return x_src ? x_src : x; }
@@ -902,9 +903,12 @@ inline bool moe_rows_reserve(int64_t T, int64_t H, int64_t F, int64_t K, int64_t
     s.memory = nullptr;
     int64_t at = 0;
     auto take = [&](int64_t bytes) { const int64_t here = at; at += (bytes + 127) / 128 * 128; return here; };
+    const int64_t act_fp32_bytes = T * K * F * 4;
+    const int64_t act_tile_bytes = (E + (T * K) / 32 + 1) * F * 64;
+    const int64_t act_alloc_bytes = act_fp32_bytes > act_tile_bytes ? act_fp32_bytes : act_tile_bytes;
     const int64_t ox = take(T * H * 4), oxc = take(T * H * 2), oxs = take(T * H / 32 * 4), oxu = take(T * H / 32 * 4),
                   oxb = take(T * H / 16 * 4),
-                  ol = take(T * E * 4), oa = take(T * K * F * 4), oac = take(T * K * F * 2),
+                  ol = take(T * E * 4), oa = take(act_alloc_bytes), oac = take(T * K * F * 2),
                   oas = take(T * K * F / 32 * 4), oau = take(T * K * F / 32 * 4), oab = take(T * K * F / 16 * 4),
                   ose = take(T * K * 4),
                   oes = take((E + 1) * 4), oel = take(T * K * 4), osw = take(T * K * 4), osh = take(T * 4),
@@ -924,7 +928,7 @@ inline bool moe_rows_reserve(int64_t T, int64_t H, int64_t F, int64_t K, int64_t
                          reinterpret_cast<int32_t *>(base + oes), reinterpret_cast<int32_t *>(base + oel),
                          reinterpret_cast<float *>(base + osw), reinterpret_cast<float *>(base + osh),
                          reinterpret_cast<float *>(base + ogt), reinterpret_cast<float *>(base + osr),
-                         reinterpret_cast<moe_rows_task *>(base + otk)};
+                         reinterpret_cast<moe_rows_task *>(base + otk), act_alloc_bytes};
     return true;
 }
 
@@ -1857,7 +1861,7 @@ template <kq_encoding Fg, kq_encoding Fd, bool I8> inline void moe_rows_part(voi
 
 // Selection of one row's experts from its logits: routed_experts_token's softmax, top-k and renormalization.
 // Uses bit-exact register-only HVX top-K for E == 256 (and general E % 32 == 0, E <= 512) -> 5-10x faster, 0-bit diff!
-__attribute__((noinline)) inline void moe_select(const float *logits, int64_t E, int K, bool normalize, int *ids, float *weights,
+inline void moe_select(const float *logits, int64_t E, int K, bool normalize, int *ids, float *weights,
                        bool scoring_sigmoid, const float *router_bias, float routed_scale) {
     if (scoring_sigmoid) {
         if ((E & 31) == 0 && E > 0 && E <= 512) {
@@ -2284,7 +2288,7 @@ struct moe_hmx_phase_stats {
 inline moe_hmx_phase_stats g_moe_hmx_stats;
 
 struct moe_hmx_batch_exp {
-    int32_t expert, n_rows, rt0, n_rt;
+    int32_t expert, n_rows, rt0, n_rt, g_rt0;
 };
 
 struct alignas(64) moe_hmx_prod_state {
@@ -2292,7 +2296,7 @@ struct alignas(64) moe_hmx_prod_state {
 };
 
 struct alignas(64) moe_hmx_gu_slot {
-    int32_t expert, panel, rt;
+    int32_t expert, panel, rt, g_rt;
     unsigned busy;
 };
 
@@ -2321,14 +2325,20 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
     constexpr unsigned n_prods = pool_workers;
     moe_rows_scratch &s = g_moe_rows;
 
-    // Collect active experts
+    // Collect active experts and assign contiguous global row-tile indices for pre-packed FP16 HMX tile s.act!
     moe_hmx_batch_exp active[moe_max_experts];
     int n_active = 0;
+    int32_t total_rt_all = 0;
     for (int64_t e = 0; e < E; ++e) {
         const int32_t nr = s.expert_start[e + 1] - s.expert_start[e];
-        if (nr > 0) active[n_active++] = {int32_t(e), nr, 0, (nr + 31) / 32};
+        if (nr > 0) {
+            const int32_t n_rt_e = (nr + 31) / 32;
+            active[n_active++] = {int32_t(e), nr, 0, n_rt_e, total_rt_all};
+            total_rt_all += n_rt_e;
+        }
     }
     if (n_active == 0) return true;
+    if (uint64_t(total_rt_all) * uint64_t(F) * 64ull > uint64_t(s.act_bytes)) return false;
 
     unsigned char *vtcm = vtcm_in;
     bool owned_vtcm = false;
@@ -2631,15 +2641,19 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 const auto *ut = reinterpret_cast<const HVX_Vector *>(vtcm + ring_off + (sl * 2 + 1) * hmx_tile_bytes);
                 HVX_Vector *gbuf = reinterpret_cast<HVX_Vector *>(vtcm + silu_gbuf_off + part * 4u * 128u);
                 const HVX_Vector mask16 = Q6_V_vsplat_R(0xffff);
-                const int32_t *slots_e = s.expert_slots + s.expert_start[info.expert];
                 const int32_t nr = s.expert_start[info.expert + 1] - s.expert_start[info.expert];
-                const int64_t col_off = int64_t(info.panel) * 32;
+                const int64_t tile_idx = int64_t(info.g_rt) * gu_panels + int64_t(info.panel);
+                float *__restrict dst_tile = reinterpret_cast<float *>(
+                    reinterpret_cast<unsigned char *>(s.act) + tile_idx * hmx_tile_bytes);
                 const HVX_VectorPred q_all = hvx_pred_all_true();
+                const HVX_Vector zero = Q6_V_vzero();
+                const HVX_Vector c_hi = hvx_f32(65000.0f), c_lo = hvx_f32(-65000.0f);
                 const int32_t rem = nr - info.rt * 32;
                 const int n_v = rem >= 32 ? 16 : (rem > 0 ? ((rem + 1) >> 1) : 0);
                 if (n_v > 0) {
                     // Software-pipeline VTCM vgather by 1 iteration (ping-pong gbuf[0..1] vs gbuf[2..3]) -> hides 10-cycle gather latency!
-                    // Non-temporal stores avoid 4 MB DDR RFO on s.act (which exceeds 4 MB L2)!
+                    // Write pre-packed FP16 HMX tiles (2 KB contiguous per tile, 2x less DDR write bandwidth, zero scatter,
+                    // zero tail zeroing in Phase 2, and direct 32 KB linear UDMA straight into VTCM in Phase 2!).
                     auto launch_gather = [&](int vi, int slot) __attribute__((always_inline)) {
                         const HVX_Vector g_hf = gt[vi];
                         const HVX_Vector idx0 = Q6_Vw_vasl_VwR(Q6_V_vand_VV(g_hf, mask16), 2);
@@ -2653,11 +2667,13 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         if (v + 1 < n_v) launch_gather(v + 1, cur ^ 1);
                         const int32_t r0 = info.rt * 32 + 2 * v;
                         const HVX_VectorPair u_sf = Q6_Wsf_vcvt_Vhf(ut[v]);
-                        hvx_store_nt_aligned(s.act + int64_t(slots_e[r0]) * F + col_off,
-                                             Q6_Vsf_vmpy_VsfVsf(gbuf[cur * 2 + 0], Q6_V_lo_W(u_sf)), q_all);
-                        if (r0 + 1 < nr)
-                            hvx_store_nt_aligned(s.act + int64_t(slots_e[r0 + 1]) * F + col_off,
-                                                 Q6_Vsf_vmpy_VsfVsf(gbuf[cur * 2 + 1], Q6_V_hi_W(u_sf)), q_all);
+                        const HVX_Vector r0_sf = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(
+                            Q6_Vsf_vmpy_VsfVsf(gbuf[cur * 2 + 0], Q6_V_lo_W(u_sf)), c_hi), c_lo);
+                        const HVX_Vector r1_sf = (r0 + 1 < nr)
+                            ? Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(
+                                Q6_Vsf_vmpy_VsfVsf(gbuf[cur * 2 + 1], Q6_V_hi_W(u_sf)), c_hi), c_lo)
+                            : zero;
+                        hvx_store_nt_aligned(dst_tile + v * 32, Q6_Vhf_vcvt_VsfVsf(r0_sf, r1_sf), q_all);
                     }
                 }
                 __atomic_store_n(&rslots[sl].busy, 0u, __ATOMIC_RELEASE);
@@ -2678,7 +2694,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     bool has_prev = false;
                     uint32_t prev_probe_dst = 0;
                     unsigned prev_sl = 0, prev_out_t = 0;
-                    int32_t prev_exp = 0, prev_p = 0, prev_rt = 0;
+                    int32_t prev_exp = 0, prev_p = 0, prev_rt = 0, prev_g_rt = 0;
                     int64_t prev_g0 = 0, prev_g1 = 0;
                     bool has_prev_g = false;
                     auto flush_prev_out = [&]() {
@@ -2688,6 +2704,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         rslots[prev_sl].expert = prev_exp;
                         rslots[prev_sl].panel = prev_p;
                         rslots[prev_sl].rt = prev_rt;
+                        rslots[prev_sl].g_rt = prev_g_rt;
                         __atomic_store_n(&rslots[prev_sl].busy, 1u, __ATOMIC_RELAXED);
                         __atomic_store_n(&ready, prev_out_t, __ATOMIC_RELEASE);
                         has_prev = false;
@@ -2756,6 +2773,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                                 prev_exp = ae.expert;
                                 prev_p = int32_t(p);
                                 prev_rt = rt;
+                                prev_g_rt = ae.g_rt0 + rt;
                                 has_prev = true;
                             }
                             release_prev_chunks();
@@ -2986,206 +3004,89 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             const int64_t dn_groups = dn_panels / panel_batch;
             const int64_t total_chunks = int64_t(b_cnt) * dn_groups * chunks_panel;
 
-            // Step 2a: Pack batch s.act into FP16 HMX tiles with l2fetch + contiguous tail zeroing + dynamic scaling!
+            // Step 2a: Direct 4-deep 32 KB linear UDMA of pre-packed FP16 HMX tiles straight into vtcm + act_off,
+            // followed by ultra-fast in-place VTCM FP16 row_amax & conditional scaling (only when |act| > 16.0)!
             auto pack_fn = [&](unsigned part, unsigned parts) {
-                const HVX_Vector zero = Q6_V_vzero();
-                // 1) Zero padding tail contiguously per tile (unit stride, zero bank conflicts!)
-                const int64_t tot_tiles = int64_t(tot_rt) * k_tiles;
-                const int64_t z0 = tot_tiles * part / parts, z1 = tot_tiles * (part + 1) / parts;
-                int z_bi = b0;
-                for (int64_t ti = z0; ti < z1; ++ti) {
-                    const int32_t grt = int32_t(ti / k_tiles);
-                    const int64_t kt = ti % k_tiles;
-                    while (z_bi + 1 < b1 && active[z_bi + 1].rt0 <= grt) ++z_bi;
-                    while (z_bi > b0 && active[z_bi].rt0 > grt) --z_bi;
-                    const auto &ae = active[z_bi];
-                    const int32_t rem = ae.n_rows - (grt - ae.rt0) * 32;
-                    const int active_pairs = rem >= 32 ? 16 : (rem > 0 ? ((rem + 1) >> 1) : 0);
-                    if (active_pairs < 16) {
-                        HVX_Vector *tile = reinterpret_cast<HVX_Vector *>(
-                            vtcm + act_off + (size_t(grt) * size_t(k_tiles) + size_t(kt)) * hmx_tile_bytes);
-                        for (int p = active_pairs; p < 16; ++p) tile[p] = zero;
+                const int64_t rt0 = int64_t(tot_rt) * part / parts;
+                const int64_t rt1 = int64_t(tot_rt) * (part + 1) / parts;
+                if (rt0 >= rt1) return;
+                const uint64_t rt_bytes = uint64_t(k_tiles) * hmx_tile_bytes;  // 32 KB for F=512
+                const unsigned char *const batch_act_src =
+                    reinterpret_cast<const unsigned char *>(s.act) + size_t(active[b0].g_rt0) * size_t(rt_bytes);
+                udma_ring &ring = g_udma_rings[part];
+                auto push_rt = [&](int64_t grt) -> udma_descriptor * {
+                    const unsigned char *src = batch_act_src + size_t(grt) * size_t(rt_bytes);
+                    unsigned char *dst = vtcm + act_off + size_t(grt) * size_t(rt_bytes);
+                    if (rt_bytes <= 0xffffu)
+                        return udma_push_l2(ring, src, dst, unsigned(rt_bytes));
+                    udma_descriptor *last = nullptr;
+                    for (uint64_t off_b = 0; off_b < rt_bytes; off_b += 32768u) {
+                        const uint64_t sz = (rt_bytes - off_b < 32768u) ? (rt_bytes - off_b) : 32768u;
+                        last = udma_push_l2(ring, src + off_b, dst + off_b, unsigned(sz));
                     }
-                }
-                // 2) Pack ONLY active row-pairs linearly per row with 3-deep UDMA staging into unused wt_off (or l2fetch fallback)!
-                const int64_t tot_pairs = int64_t(tot_rt) * 16;
-                const int64_t p0 = tot_pairs * part / parts, p1 = tot_pairs * (part + 1) / parts;
-                const uint64_t f_row_bytes = uint64_t(F) * 4ull;
-                const uint64_t fcfg = (f_row_bytes << 32) | (f_row_bytes << 16) | 1u;
-                const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
+                    return last;
+                };
+                constexpr int64_t U_DEEP = 4;
+                udma_descriptor *pend[U_DEEP] = {};
+                for (int64_t i = 0; i < U_DEEP && rt0 + i < rt1; ++i) pend[i] = push_rt(rt0 + i);
+                const HVX_Vector abs16 = Q6_Vh_vsplat_R(0x7fff);
                 const int kt_n = int(k_tiles);
-                auto reduce_max = [](HVX_Vector mx) __attribute__((always_inline)) -> float {
-                    for (int sh = 64; sh >= 4; sh >>= 1) mx = Q6_Vsf_vmax_VsfVsf(mx, Q6_V_vror_VR(mx, sh));
-                    int32_t bits = Q6_R_vextract_VR(mx, 0);
-                    float val; memcpy(&val, &bits, 4);
-                    return val;
-                };
-                auto row_amax = [&](const HVX_Vector *__restrict sv) __attribute__((always_inline)) -> float {
-                    HVX_Vector mx0 = Q6_V_vzero(), mx1 = Q6_V_vzero();
-                    int kt = 0;
-                    for (; kt + 1 < kt_n; kt += 2) {
-                        mx0 = Q6_Vsf_vmax_VsfVsf(mx0, Q6_V_vand_VV(sv[kt + 0], abs_mask));
-                        mx1 = Q6_Vsf_vmax_VsfVsf(mx1, Q6_V_vand_VV(sv[kt + 1], abs_mask));
-                    }
-                    if (kt < kt_n) mx0 = Q6_Vsf_vmax_VsfVsf(mx0, Q6_V_vand_VV(sv[kt], abs_mask));
-                    return reduce_max(Q6_Vsf_vmax_VsfVsf(mx0, mx1));
-                };
-                constexpr unsigned dn_nbuf = 4;
-                const bool pack_dn_udma = (T >= 64) && (f_row_bytes <= 0xffffu)
-                    && (uint64_t(pool_parts) * dn_nbuf * 2ull * f_row_bytes <= uint64_t(wt_bytes));
-                if (pack_dn_udma && p0 < p1) {
-                    const uint64_t pair_bytes = 2ull * f_row_bytes;
-                    unsigned char *const stg_base = vtcm + wt_off + uint64_t(part) * dn_nbuf * pair_bytes;
-                    udma_ring &ring = g_udma_rings[part];
-                    udma_descriptor *d0[dn_nbuf] = {}, *d1[dn_nbuf] = {};
-                    int32_t sl0_a[dn_nbuf] = {}, sl1_a[dn_nbuf] = {};
-                    int32_t grt_a[dn_nbuf] = {};
-                    int p_a[dn_nbuf] = {};
-                    int valid_a[dn_nbuf] = {};  // 0=skip, 1=single, 2=pair
-                    int pf_bi = b0;
-                    auto issue_pair = [&](int64_t p_idx, unsigned slot) {
-                        const int32_t grt = int32_t(p_idx >> 4);
-                        const int pp = int(p_idx & 15);
-                        while (pf_bi + 1 < b1 && active[pf_bi + 1].rt0 <= grt) ++pf_bi;
-                        while (pf_bi > b0 && active[pf_bi].rt0 > grt) --pf_bi;
-                        const auto &ae = active[pf_bi];
-                        const int32_t r0 = (grt - ae.rt0) * 32 + 2 * pp;
-                        grt_a[slot] = grt;
-                        p_a[slot] = pp;
-                        if (r0 >= ae.n_rows) {
-                            valid_a[slot] = 0;
-                            d0[slot] = d1[slot] = nullptr;
-                            return;
-                        }
-                        const int32_t *se = s.expert_slots + s.expert_start[ae.expert];
-                        const int32_t sl0 = se[r0];
-                        sl0_a[slot] = sl0;
-                        float *buf0 = reinterpret_cast<float *>(stg_base + slot * pair_bytes);
-                        d0[slot] = udma_push_l2(ring, s.act + int64_t(sl0) * F, buf0, unsigned(f_row_bytes));
-                        if (r0 + 1 < ae.n_rows) {
-                            const int32_t sl1 = se[r0 + 1];
-                            sl1_a[slot] = sl1;
-                            valid_a[slot] = 2;
-                            d1[slot] = udma_push_l2(ring, s.act + int64_t(sl1) * F, buf0 + F, unsigned(f_row_bytes));
-                        } else {
-                            valid_a[slot] = 1;
-                            d1[slot] = nullptr;
-                        }
-                    };
-                    for (unsigned i = 0; i < dn_nbuf && p0 + i < p1; ++i) issue_pair(p0 + i, i);
-                    for (int64_t idx = p0; idx < p1; ++idx) {
-                        const unsigned slot = unsigned((idx - p0) & (dn_nbuf - 1u));
-                        const int vmode = valid_a[slot];
-                        if (vmode > 0) {
-                            udma_wait(d0[slot]);
-                            if (vmode == 2) udma_wait(d1[slot]);
-                            const float *buf0 = reinterpret_cast<const float *>(stg_base + slot * pair_bytes);
-                            HVX_Vector *__restrict dst_base = reinterpret_cast<HVX_Vector *>(
-                                vtcm + act_off + size_t(grt_a[slot]) * size_t(k_tiles) * hmx_tile_bytes) + p_a[slot];
-                            const HVX_Vector *__restrict sv0 = reinterpret_cast<const HVX_Vector *>(buf0);
-                            const float am0 = row_amax(sv0);
-                            const bool scale0 = (am0 > 16.0f);
-                            const float sc0 = scale0 ? (am0 * (1.0f / 16.0f)) : 1.0f;
-                            const HVX_Vector inv0 = scale0 ? hvx_splat_sf(1.0f / sc0) : zero;
-                            if (scale0) s.slot_weight[sl0_a[slot]] *= sc0;
-                            if (vmode == 2) {
-                                const HVX_Vector *__restrict sv1 = reinterpret_cast<const HVX_Vector *>(buf0 + F);
-                                const float am1 = row_amax(sv1);
-                                const bool scale1 = (am1 > 16.0f);
-                                const float sc1 = scale1 ? (am1 * (1.0f / 16.0f)) : 1.0f;
-                                if (scale1) s.slot_weight[sl1_a[slot]] *= sc1;
-                                if (!scale0 && !scale1) {
-                                    for (int kt = 0; kt < kt_n; ++kt)
-                                        dst_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(sv0[kt], sv1[kt]);
-                                } else {
-                                    const HVX_Vector i0 = scale0 ? inv0 : hvx_splat_sf(1.0f);
-                                    const HVX_Vector i1 = scale1 ? hvx_splat_sf(1.0f / sc1) : hvx_splat_sf(1.0f);
-                                    for (int kt = 0; kt < kt_n; ++kt) {
-                                        const HVX_Vector v0 = Q6_Vsf_vmpy_VsfVsf(sv0[kt], i0);
-                                        const HVX_Vector v1 = Q6_Vsf_vmpy_VsfVsf(sv1[kt], i1);
-                                        dst_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(v0, v1);
-                                    }
-                                }
-                            } else {
-                                if (!scale0) {
-                                    for (int kt = 0; kt < kt_n; ++kt)
-                                        dst_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(sv0[kt], zero);
-                                } else {
-                                    for (int kt = 0; kt < kt_n; ++kt) {
-                                        const HVX_Vector v0 = Q6_Vsf_vmpy_VsfVsf(sv0[kt], inv0);
-                                        dst_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(v0, zero);
-                                    }
-                                }
-                            }
-                        }
-                        if (idx + dn_nbuf < p1) issue_pair(idx + dn_nbuf, slot);
-                    }
-                    return;
-                }
-                int pf_bi = b0;
-                auto prefetch_pair = [&](int64_t p_idx) {
-                    if (p_idx >= p1) return;
-                    const int32_t grt = int32_t(p_idx >> 4);
-                    const int pp = int(p_idx & 15);
-                    while (pf_bi + 1 < b1 && active[pf_bi + 1].rt0 <= grt) ++pf_bi;
-                    while (pf_bi > b0 && active[pf_bi].rt0 > grt) --pf_bi;
-                    const auto &ae = active[pf_bi];
-                    const int32_t rr0 = (grt - ae.rt0) * 32 + 2 * pp;
-                    if (rr0 >= ae.n_rows) return;
-                    const int32_t *se = s.expert_slots + s.expert_start[ae.expert];
-                    Q6_l2fetch_AP(const_cast<float *>(s.act + int64_t(se[rr0]) * F), fcfg);
-                    if (rr0 + 1 < ae.n_rows) Q6_l2fetch_AP(const_cast<float *>(s.act + int64_t(se[rr0 + 1]) * F), fcfg);
-                };
-                prefetch_pair(p0);
-                prefetch_pair(p0 + 1);
                 int cur_bi = b0;
-                for (int64_t idx = p0; idx < p1; ++idx) {
-                    prefetch_pair(idx + 2);
-                    const int32_t grt = int32_t(idx >> 4);
-                    const int p = int(idx & 15);
+                for (int64_t grt = rt0; grt < rt1; ++grt) {
+                    const unsigned slot = unsigned((grt - rt0) & (U_DEEP - 1));
+                    udma_wait(pend[slot]);
+                    if (grt + U_DEEP < rt1) pend[slot] = push_rt(grt + U_DEEP);
                     while (cur_bi + 1 < b1 && active[cur_bi + 1].rt0 <= grt) ++cur_bi;
                     while (cur_bi > b0 && active[cur_bi].rt0 > grt) --cur_bi;
                     const auto &ae = active[cur_bi];
-                    const int32_t lrt = grt - ae.rt0;
-                    const int32_t r0 = lrt * 32 + 2 * p, r1 = r0 + 1;
-                    if (r0 >= ae.n_rows) continue;
-                    const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert];
-                    HVX_Vector *__restrict dst_base = reinterpret_cast<HVX_Vector *>(vtcm + act_off + size_t(grt) * size_t(k_tiles) * hmx_tile_bytes) + p;
-                    const int32_t sl0 = slots_e[r0];
-                    const HVX_Vector *__restrict sv0 = reinterpret_cast<const HVX_Vector *>(s.act + int64_t(sl0) * F);
-                    const float am0 = row_amax(sv0);
-                    const bool scale0 = (am0 > 16.0f);
-                    const float sc0 = scale0 ? (am0 * (1.0f / 16.0f)) : 1.0f;
-                    const HVX_Vector inv0 = scale0 ? hvx_splat_sf(1.0f / sc0) : zero;
-                    if (scale0) s.slot_weight[sl0] *= sc0;
-                    if (r1 < ae.n_rows) {
-                        const int32_t sl1 = slots_e[r1];
-                        const HVX_Vector *__restrict sv1 = reinterpret_cast<const HVX_Vector *>(s.act + int64_t(sl1) * F);
-                        const float am1 = row_amax(sv1);
-                        const bool scale1 = (am1 > 16.0f);
-                        const float sc1 = scale1 ? (am1 * (1.0f / 16.0f)) : 1.0f;
-                        if (scale1) s.slot_weight[sl1] *= sc1;
-                        if (!scale0 && !scale1) {
-                            for (int kt = 0; kt < kt_n; ++kt)
-                                dst_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(sv0[kt], sv1[kt]);
-                        } else {
-                            const HVX_Vector i0 = scale0 ? inv0 : hvx_splat_sf(1.0f);
-                            const HVX_Vector i1 = scale1 ? hvx_splat_sf(1.0f / sc1) : hvx_splat_sf(1.0f);
-                            for (int kt = 0; kt < kt_n; ++kt) {
-                                const HVX_Vector v0 = Q6_Vsf_vmpy_VsfVsf(sv0[kt], i0);
-                                const HVX_Vector v1 = Q6_Vsf_vmpy_VsfVsf(sv1[kt], i1);
-                                dst_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(v0, v1);
-                            }
+                    const int32_t row_base = int32_t(grt - ae.rt0) * 32;
+                    const int32_t nr = (ae.n_rows - row_base < 32) ? (ae.n_rows - row_base) : 32;
+                    const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert] + row_base;
+                    HVX_Vector *__restrict grt_base = reinterpret_cast<HVX_Vector *>(
+                        vtcm + act_off + size_t(grt) * size_t(rt_bytes));
+                    const int n_pairs = (nr + 1) >> 1;
+                    if (n_pairs < 16) {
+                        const HVX_Vector zv = Q6_V_vzero();
+                        for (int kt_z = 0; kt_z < kt_n; ++kt_z) {
+                            HVX_Vector *__restrict tz = grt_base + kt_z * 16;
+                            for (int pz = n_pairs; pz < 16; ++pz) tz[pz] = zv;
                         }
-                    } else {
-                        if (!scale0) {
-                            for (int kt = 0; kt < kt_n; ++kt)
-                                dst_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(sv0[kt], zero);
-                        } else {
-                            for (int kt = 0; kt < kt_n; ++kt) {
-                                const HVX_Vector v0 = Q6_Vsf_vmpy_VsfVsf(sv0[kt], inv0);
-                                dst_base[kt * 16] = Q6_Vhf_vcvt_VsfVsf(v0, zero);
+                    }
+                    for (int p = 0; p < n_pairs; ++p) {
+                        HVX_Vector *__restrict dst_base = grt_base + p;
+                        HVX_Vector mx0 = Q6_V_vzero(), mx1 = Q6_V_vzero();
+                        int kt = 0;
+                        for (; kt + 1 < kt_n; kt += 2) {
+                            mx0 = Q6_Vh_vmax_VhVh(mx0, Q6_V_vand_VV(dst_base[(kt + 0) * 16], abs16));
+                            mx1 = Q6_Vh_vmax_VhVh(mx1, Q6_V_vand_VV(dst_base[(kt + 1) * 16], abs16));
+                        }
+                        if (kt < kt_n) mx0 = Q6_Vh_vmax_VhVh(mx0, Q6_V_vand_VV(dst_base[kt * 16], abs16));
+                        HVX_Vector mx = Q6_Vh_vmax_VhVh(mx0, mx1);
+                        for (int sh = 64; sh >= 4; sh >>= 1) mx = Q6_Vh_vmax_VhVh(mx, Q6_V_vror_VR(mx, sh));
+                        const uint32_t pair_bits = uint32_t(Q6_R_vextract_VR(mx, 0));
+                        const uint16_t h0_bits = uint16_t(pair_bits & 0xffffu);
+                        const uint16_t h1_bits = uint16_t(pair_bits >> 16);
+                        const bool scale0 = (h0_bits > 0x4c00u);
+                        const bool scale1 = (2 * p + 1 < nr) && (h1_bits > 0x4c00u);
+                        if (scale0 || scale1) {
+                            uint16_t inv0_u = 0x3c00u, inv1_u = 0x3c00u;
+                            if (scale0) {
+                                _Float16 h0; memcpy(&h0, &h0_bits, 2);
+                                const float sc0 = float(h0) * (1.0f / 16.0f);
+                                s.slot_weight[slots_e[2 * p + 0]] *= sc0;
+                                const _Float16 ih0 = static_cast<_Float16>(1.0f / sc0);
+                                memcpy(&inv0_u, &ih0, 2);
                             }
+                            if (scale1) {
+                                _Float16 h1; memcpy(&h1, &h1_bits, 2);
+                                const float sc1 = float(h1) * (1.0f / 16.0f);
+                                s.slot_weight[slots_e[2 * p + 1]] *= sc1;
+                                const _Float16 ih1 = static_cast<_Float16>(1.0f / sc1);
+                                memcpy(&inv1_u, &ih1, 2);
+                            }
+                            const HVX_Vector inv_v = Q6_V_vsplat_R(int32_t(uint32_t(inv0_u) | (uint32_t(inv1_u) << 16)));
+                            for (int kt_s = 0; kt_s < kt_n; ++kt_s)
+                                dst_base[kt_s * 16] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(dst_base[kt_s * 16], inv_v));
                         }
                     }
                 }
