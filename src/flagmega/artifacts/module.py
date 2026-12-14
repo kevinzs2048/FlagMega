@@ -193,6 +193,8 @@ def write_artifact(
             ),
         ))
         for index, source in enumerate(rdata.get("sources", [])):
+            if "external" in source:
+                continue  # referenced in place, not part of the artifact (verified against the index at load)
             sections.append(record_section(
                 destination, destination / "assets" / source["path"],
                 name=f"rdata.source.{index}", kind="rdata.source/v1",
@@ -491,7 +493,8 @@ def load_artifact(
         if index["sha256"] != image_section.sha256 or index["nbytes"] != image_section.nbytes:
             raise ArtifactError("FlagMega artifact rdata image section does not match its verified index.")
         source_sections = {name: section for name, section in by_name.items() if section.kind == "rdata.source/v1"}
-        expected_sources = {f"rdata.source.{i}": source for i, source in enumerate(index.get("sources", []))}
+        expected_sources = {f"rdata.source.{i}": source for i, source in enumerate(index.get("sources", []))
+                            if "external" not in source}
         if set(source_sections) != set(expected_sources):
             raise ArtifactError("FlagMega artifact source sections do not cover its rdata snapshots.")
         for name, source in expected_sources.items():

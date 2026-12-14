@@ -11,7 +11,7 @@ import hashlib
 import mmap
 
 from flagmega.errors import ArtifactError
-from flagmega.artifacts.source_layout import component_layouts
+from flagmega.artifacts.source_layout import component_layouts, source_file
 from flagmega.runtime.source_rdata_windows import source_transfers
 
 
@@ -359,7 +359,7 @@ def load_source_rdata(root, index, module, *, chip, device, pool=None, buffer_id
         # an already materialized range, bounded by the writer's chunk size.
         pool.narrow(0, offset, count).copy_(host.narrow(0, chip * size + offset, count))
     if target.type == "cpu":
-        sources = [np.memmap(root / source["path"], dtype=np.uint8, mode="r") for source in index["sources"]]
+        sources = [np.memmap(source_file(root, source), dtype=np.uint8, mode="r") for source in index["sources"]]
         output = pool.numpy()
         for program in programs:
             for offset, shape, maps in component_layouts(buffers[program["buffer"]], chip):
@@ -384,7 +384,7 @@ def load_source_rdata(root, index, module, *, chip, device, pool=None, buffer_id
                 if source not in source_views:
                     descriptor = index["sources"][source]
                     source_views[source] = torch.from_file(
-                        str(root / descriptor["path"]), shared=False,
+                        str(source_file(root, descriptor)), shared=False,
                         size=descriptor["nbytes"], dtype=torch.uint8)
                 _copy_source_bytes(pool, source_views[source], offset, destination, count)
                 continue
@@ -413,7 +413,7 @@ def load_source_rdata(root, index, module, *, chip, device, pool=None, buffer_id
                 with ExitStack() as stack:
                     mappings = []
                     for window in transfer.windows:
-                        mapping = _RegisteredFile(root / index["sources"][window.source]["path"],
+                        mapping = _RegisteredFile(source_file(root, index["sources"][window.source]),
                                                   window.begin, window.end - window.begin)
                         stack.callback(mapping.close)
                         mappings.append(mapping)

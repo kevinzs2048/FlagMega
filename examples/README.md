@@ -9,6 +9,7 @@ artifact, runs it, and reports a result with its method.
 | [01](01-llama3.2-1b-bf16/nvidia-h800/README.md) | Llama 3.2 1B Instruct BF16 | NVIDIA H800 (SM90) | safetensors | The end-to-end path: compile, verify, run, read logits and KV state |
 | [02](02-qwen3-1.7b-bf16/amd-rdna/README.md) | Qwen3 1.7B BF16 | AMD RDNA3 / RDNA4 | safetensors | The AMD backend, a scripted run, and decode benchmarking |
 | [03](03-qwen3.8-27b-iq4/nvidia-rtx5060ti/README.md) | Qwen3.8 27B IQ4_XS | NVIDIA RTX 5060 Ti 16 GB (SM120) | GGUF | Quantized weight streaming, MTP speculation, matched benchmarks, figure provenance |
+| [04](04-qwen3.5-4b-gguf/qualcomm-qcs9075/README.md) | Qwen3.5 4B Q8_0 / Q4_K_M | Qualcomm QCS9075 (Hexagon v73 cDSP) | GGUF | The Hexagon C++ backend: a whole model on the DSP over FastRPC, prefill chunks, long-context decode on HMX |
 
 ## Before you run
 
