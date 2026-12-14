@@ -386,7 +386,7 @@ inline void moe_quantize_for_at(const float *x, int64_t elem0, int64_t n, int16_
 #endif
     if constexpr (use_i8_q4k) {
         quantize_int8_block32(x + elem0, n, reinterpret_cast<int8_t *>(codes_base) + elem0, scales_base + blk0,
-                              sums_base + blk0);
+                              sums_base + blk0, bias16_base ? bias16_base + blk0 * 2 : nullptr);
         return;
     }
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
@@ -401,8 +401,8 @@ inline void moe_quantize_for_at(const float *x, int64_t elem0, int64_t n, int16_
         return;
     }
 #endif
-    (void)bias16_base;
-    moe_quantize(x + elem0, n, codes_base + elem0, scales_base + blk0, sums_base + blk0);
+    moe_quantize(x + elem0, n, codes_base + elem0, scales_base + blk0, sums_base + blk0,
+                 bias16_base ? bias16_base + blk0 * 2 : nullptr);
 }
 
 template <kq_encoding F, bool I8>
