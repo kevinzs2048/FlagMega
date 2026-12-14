@@ -48,11 +48,42 @@
 #include <string.h>
 #include <type_traits>
 
+#ifndef FTT_HEXAGON_PANEL_REGION_DEFINED
+#define FTT_HEXAGON_PANEL_REGION_DEFINED
+struct ftt_hexagon_panel_region {
+    uintptr_t base;
+    uintptr_t end;
+    unsigned int tag;
+};
+#endif
 extern "C" __attribute__((weak)) unsigned int ftt_hexagon_panel_tag;
 extern "C" __attribute__((weak)) uintptr_t ftt_hexagon_panel_base;
+extern "C" __attribute__((weak)) ftt_hexagon_panel_region ftt_hexagon_panel_regions[16];
+extern "C" __attribute__((weak)) unsigned int ftt_hexagon_panel_region_count;
 
 namespace ftt {
 namespace hexagon {
+
+inline void panel_identity(const void *ptr, uintptr_t &rel, unsigned int &tag) {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    if (&ftt_hexagon_panel_region_count != nullptr && &ftt_hexagon_panel_regions != nullptr) {
+        const unsigned int n = ftt_hexagon_panel_region_count;
+        if (n > 0u) {
+            for (unsigned int i = 0; i < n; ++i) {
+                if (addr >= ftt_hexagon_panel_regions[i].base && addr < ftt_hexagon_panel_regions[i].end) {
+                    rel = addr - ftt_hexagon_panel_regions[i].base;
+                    tag = ftt_hexagon_panel_regions[i].tag;
+                    return;
+                }
+            }
+            rel = addr;
+            tag = 0u;
+            return;
+        }
+    }
+    rel = addr - ftt_hexagon_panel_base;
+    tag = ftt_hexagon_panel_tag;
+}
 
 constexpr unsigned q8_0_panel_rows = 32;
 constexpr unsigned q8_0_pair_bytes = 2176;   // 64 GGUF blocks of 34 bytes
@@ -67,7 +98,7 @@ struct q8_0_range {
     int format;   // 0: Q8_0; else a K-quant panel layout (kquant_hvx.h)
     unsigned int tag;  // delayed-mmap region identity (0 for pinned buffers)
 };
-constexpr unsigned q8_0_max_ranges = 2048;
+constexpr unsigned q8_0_max_ranges = 4096;
 inline q8_0_range g_q8_0_ranges[q8_0_max_ranges];
 inline unsigned g_q8_0_range_count = 0;
 
@@ -75,9 +106,10 @@ inline int64_t q8_0_row_bytes(int64_t k) { return k / 32 * 34; }
 
 // The registered range overlapping [base, base + bytes), or null.
 inline q8_0_range *panel_find(const unsigned char *base, int64_t bytes) {
-    const uintptr_t rel = reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base;
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(base, rel, tag);
     const uintptr_t end = rel + static_cast<uintptr_t>(bytes);
-    const unsigned int tag = ftt_hexagon_panel_tag;
     for (unsigned i = 0; i < g_q8_0_range_count; ++i) {
         q8_0_range &range = g_q8_0_ranges[i];
         if (range.tag == tag && rel < range.rel + static_cast<uintptr_t>(range.bytes) && range.rel < end) return &range;
@@ -87,8 +119,10 @@ inline q8_0_range *panel_find(const unsigned char *base, int64_t bytes) {
 
 inline bool panel_register(const unsigned char *base, int64_t rows, int64_t k, int64_t bytes, int format, bool panels) {
     if (g_q8_0_range_count == q8_0_max_ranges) return false;
-    const uintptr_t rel = reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base;
-    g_q8_0_ranges[g_q8_0_range_count++] = {rel, rows, k, panels, bytes, format, ftt_hexagon_panel_tag};
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(base, rel, tag);
+    g_q8_0_ranges[g_q8_0_range_count++] = {rel, rows, k, panels, bytes, format, tag};
     return true;
 }
 
@@ -113,11 +147,13 @@ inline bool q8_0_register(const unsigned char *base, int64_t rows, int64_t k, bo
 // GGUF bytes.
 inline bool g_oplib_preparing = false;
 inline void panel_forget(const unsigned char *base, int64_t bytes) {
-    const uintptr_t rel = reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base;
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(base, rel, tag);
     const uintptr_t end = rel + static_cast<uintptr_t>(bytes);
     for (unsigned i = 0; i < g_q8_0_range_count;) {
         const q8_0_range &range = g_q8_0_ranges[i];
-        if (rel < range.rel + static_cast<uintptr_t>(range.bytes) && range.rel < end)
+        if (range.tag == tag && rel < range.rel + static_cast<uintptr_t>(range.bytes) && range.rel < end)
             g_q8_0_ranges[i] = g_q8_0_ranges[--g_q8_0_range_count];
         else
             ++i;
@@ -199,9 +235,12 @@ inline bool prepare_q8_0(const unsigned char *base, int64_t rows, int64_t k) {
     if (!g_oplib_preparing) return false;  // only a staging copy is laid out
 #endif
     if (rows <= 0 || rows % q8_0_panel_rows || k <= 0 || k % 64) return false;
-    if (q8_0_range *range = q8_0_find(base, rows, k))
-        return range->panels && !range->format && range->rel == (reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base)
-               && range->rows == rows && range->k == k;
+    if (q8_0_range *range = q8_0_find(base, rows, k)) {
+        uintptr_t rel = 0;
+        unsigned int tag = 0;
+        panel_identity(base, rel, tag);
+        return range->panels && !range->format && range->rel == rel && range->rows == rows && range->k == k;
+    }
     q8_0_prepare_job job{const_cast<unsigned char *>(base), rows / q8_0_panel_rows, k, 0};
     parallel_parts(q8_0_prepare_part, &job);
     if (job.failed) __builtin_trap();  // partly rearranged: the matrix is unusable
@@ -745,8 +784,11 @@ inline unsigned long long g_rows_profile[12][2];
 inline bool q8_0_can_prepare(const unsigned char *base, int64_t rows, int64_t k) {
     if (rows <= 0 || rows % q8_0_panel_rows || k <= 0 || k % 64) return false;
     const q8_0_range *range = q8_0_find(base, rows, k);
-    return !range || (range->panels && !range->format && range->rel == (reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base)
-                      && range->rows == rows && range->k == k);
+    if (!range) return true;
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(base, rel, tag);
+    return range->panels && !range->format && range->rel == rel && range->rows == rows && range->k == k;
 }
 
 // The row structure (active prefix, row stride) is a function of compile-time

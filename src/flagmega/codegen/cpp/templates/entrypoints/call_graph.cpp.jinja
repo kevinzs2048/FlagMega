@@ -244,6 +244,16 @@ extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags;
 extern "C" __attribute__((weak)) int ftt_hexagon_chain_flags = 0;
 extern "C" __attribute__((weak)) unsigned int ftt_hexagon_panel_tag = 0;
 extern "C" __attribute__((weak)) uintptr_t ftt_hexagon_panel_base = 0;
+#ifndef FTT_HEXAGON_PANEL_REGION_DEFINED
+#define FTT_HEXAGON_PANEL_REGION_DEFINED
+struct ftt_hexagon_panel_region {
+    uintptr_t base;
+    uintptr_t end;
+    unsigned int tag;
+};
+#endif
+extern "C" __attribute__((weak)) ftt_hexagon_panel_region ftt_hexagon_panel_regions[16] = {};
+extern "C" __attribute__((weak)) unsigned int ftt_hexagon_panel_region_count = 0;
 extern "C" __attribute__((weak)) void ftt_hexagon_ddr_bypass_reset(void);
 extern "C" int main(int argc, char **argv) { (void)argc; (void)argv; return 0; }
 extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *out, int out_len,
@@ -260,6 +270,7 @@ extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsi
     unsigned int resolved = 0;
     unsigned int seg_tag = 0;
     uintptr_t seg_base = 0;
+    unsigned int seg_regions = 0;
     const unsigned long long start = HAP_perf_get_time_us();
     for (; resolved < count; ++resolved) {
         int fd;
@@ -287,6 +298,9 @@ extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsi
             delayed_len[resolved] = rsv;
             seg_tag = tag_hi ? (static_cast<unsigned int>(fd) ^ (tag_hi * 2654435761u)) : static_cast<unsigned int>(fd);
             seg_base = reinterpret_cast<uintptr_t>(base);
+            if (seg_regions < 16u) {
+                ftt_hexagon_panel_regions[seg_regions++] = {seg_base, seg_base + static_cast<uintptr_t>(rsv), seg_tag};
+            }
         } else if (HAP_mmap_get(fd, &base, &physical) != 0 || base == nullptr) {
             status = 92; break;
         } else if (tag_hi != 0u) {
@@ -297,6 +311,7 @@ extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsi
     }
     ftt_hexagon_panel_tag = seg_tag;
     ftt_hexagon_panel_base = seg_base;
+    ftt_hexagon_panel_region_count = seg_regions;
     // The buffers are dmabuf shared with the CPU, which syncs its side around
     // the call; the DSP data cache is not coherent with it. Clean and
     // invalidate the whole DSP data cache (a fixed cost: the cache, not the

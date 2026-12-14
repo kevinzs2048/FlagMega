@@ -285,6 +285,13 @@ int ftt_hexagon_chain_flags = 0;
 // Active delayed-mmap rdata region tag (fd) and base VA so dynamic HAP_mmap VAs never alias or miss weight caches.
 unsigned int ftt_hexagon_panel_tag = 0;
 uintptr_t ftt_hexagon_panel_base = 0;
+struct ftt_hexagon_panel_region {{
+    uintptr_t base;
+    uintptr_t end;
+    unsigned int tag;
+}};
+ftt_hexagon_panel_region ftt_hexagon_panel_regions[16] = {{}};
+unsigned int ftt_hexagon_panel_region_count = 0;
 // Optional device-side W8A8 pre-packed weight arena slabs registered via program 0xFFFE / released via 0xFFFF.
 // launch_flags == 0: permanently mapped slab; launch_flags == (prog + 1): per-program delayed HAP_mmap slab
 // mapped only while `prog` executes so multi-part 1-session models (e.g. Qwen3.5-4B) can hold 100% packed W8A8!

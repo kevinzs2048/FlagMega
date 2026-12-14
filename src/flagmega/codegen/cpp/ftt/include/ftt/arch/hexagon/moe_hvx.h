@@ -271,8 +271,9 @@ struct moe_i8_entry {
 };
 inline moe_i8_entry g_moe_i8_stacks[1024];
 inline void moe_i8_prepare(const unsigned char *stack, int64_t rows, int64_t k) {
-    const uintptr_t rel = reinterpret_cast<uintptr_t>(stack) - ftt_hexagon_panel_base;
-    const unsigned int tag = ftt_hexagon_panel_tag;
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(stack, rel, tag);
     for (const auto &e : g_moe_i8_stacks) {
         if (!e.valid) break;
         if (e.rel == rel && e.tag == tag) return;
@@ -605,10 +606,16 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
     float weights[moe_max_top_k];
     moe_select(s.logits, E, K, normalize, ids, weights, scoring_sigmoid, router_bias, routed_scale);
 
-    // Barrier 2 (FUSED Gate + Up + SiLU*up + Quantize(act) per expert -> eliminates Barrier 3 & L2 traffic!)
-    const int64_t gu_panel_bytes = (H / kq_unit_k<Fg>()) * int64_t(kq_format<Fg>::unit_bytes);
-    if constexpr (Fg == Fu) {
-    if ((K % int(pool_parts)) == 0 && (F % 128) == 0 && gu_panel_bytes <= 0xffff && gu_panel_bytes <= int64_t(q8_0_slot_bytes)) {
+    // Barrier 2 (FUSED Gate + Up + SiLU*up + Quantize(act) per expert -> eliminates Barrier 3 & L2 traffic!
+    // Supports both homogeneous (Fg == Fu) and mixed-quant (Fg != Fu, e.g. Q4_K gate + Q6_K up) when input quant matches.)
+    const int64_t g_panel_bytes = (H / kq_unit_k<Fg>()) * int64_t(kq_format<Fg>::unit_bytes);
+    const int64_t u_panel_bytes = (H / kq_unit_k<Fu>()) * int64_t(kq_format<Fu>::unit_bytes);
+    const int64_t gu_max_bytes = g_panel_bytes > u_panel_bytes ? g_panel_bytes : u_panel_bytes;
+    const int64_t gu_slot_stride = (gu_max_bytes + 127) & ~int64_t(127);
+    bool fused_gu_done = false;
+    if constexpr (tok_custom_g == tok_custom_u) {
+    if ((K % int(pool_parts)) == 0 && (F % 128) == 0 && gu_max_bytes <= 0xffff && gu_slot_stride <= int64_t(q8_0_slot_bytes)) {
+        fused_gu_done = true;
         struct fused_gu_job {
             const unsigned char *gate_stack, *up_stack;
             const int *ids;
@@ -616,16 +623,20 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             const float *x_scales, *x_sums;
             const int32_t *x_bias16;
             int K;
-            int64_t H, F, gu_row, units;
+            int64_t H, F, g_row, u_row, g_units, u_units;
+            unsigned g_bytes, u_bytes, slot_stride;
             unsigned char *vtcm;
-        } guj{gate_stack, up_stack, ids, x_codes_use, x_scales_use, x_sums_use, x_bias16_use, K, H, F, g_row, H / kq_unit_k<Fg>(), vtcm};
+        } guj{gate_stack, up_stack, ids, x_codes_use, x_scales_use, x_sums_use, x_bias16_use, K, H, F, g_row, u_row,
+              H / kq_unit_k<Fg>(), H / kq_unit_k<Fu>(), unsigned(g_panel_bytes), unsigned(u_panel_bytes),
+              unsigned(gu_slot_stride), vtcm};
         parallel_parts([](void *opaque, unsigned part, unsigned parts) {
             const auto &j = *static_cast<const fused_gu_job *>(opaque);
-            using fmt = kq_format<Fg>;
+            using gfmt = kq_format<Fg>;
+            using ufmt = kq_format<Fu>;
             moe_scratch &sc = g_moe;
-            const unsigned panel_bytes = unsigned(j.units * fmt::unit_bytes);
+            const unsigned stride = j.slot_stride;
             unsigned char *const slots = j.vtcm + part * q8_0_slot_bytes;
-            int in_flight = int(q8_0_slot_bytes / panel_bytes);
+            int in_flight = int(q8_0_slot_bytes / stride);
             if (in_flight > 8) in_flight = 8;
             if (in_flight < 1) __builtin_trap();
             udma_ring &ring = g_udma_rings[part];
@@ -640,22 +651,31 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                     const int64_t is_up = (idx >> 2) & 1;
                     const int64_t p = (grp << 2) + (idx & 3);
                     const unsigned char *stk = is_up ? j.up_stack : j.gate_stack;
-                    return stk + (exp_base + p * 32) * j.gu_row;
+                    const int64_t row_b = is_up ? j.u_row : j.g_row;
+                    return stk + (exp_base + p * 32) * row_b;
+                };
+                auto bytes_of = [&](int64_t idx) -> unsigned {
+                    return ((idx >> 2) & 1) ? j.u_bytes : j.g_bytes;
                 };
                 udma_descriptor *pending[8] = {};
                 for (int i = 0; i < in_flight && i < total_p; ++i)
-                    pending[i] = udma_push(ring, ptr_of(i), slots + i * panel_bytes, panel_bytes);
+                    pending[i] = udma_push(ring, ptr_of(i), slots + i * stride, bytes_of(i));
                 HVX_Vector g4[4], u4[4];
                 for (int64_t idx = 0; idx < total_p; ++idx) {
                     const int b = int(idx % in_flight);
                     udma_wait(pending[b]);
-                    HVX_Vector acc = Q6_V_vzero();
-                    const unsigned char *buf = slots + b * panel_bytes;
-                    for (int64_t u = 0; u < j.units; ++u)
-                        acc = moe_dot<Fg, I8>(mj, buf + u * fmt::unit_bytes, u, acc);
-                    if (idx + in_flight < total_p)
-                        pending[b] = udma_push(ring, ptr_of(idx + in_flight), const_cast<unsigned char *>(buf), panel_bytes);
                     const int64_t is_up = (idx >> 2) & 1;
+                    HVX_Vector acc = Q6_V_vzero();
+                    const unsigned char *buf = slots + b * stride;
+                    if (!is_up) {
+                        for (int64_t u = 0; u < j.g_units; ++u)
+                            acc = moe_dot<Fg, I8>(mj, buf + u * gfmt::unit_bytes, u, acc);
+                    } else {
+                        for (int64_t u = 0; u < j.u_units; ++u)
+                            acc = moe_dot<Fu, I8>(mj, buf + u * ufmt::unit_bytes, u, acc);
+                    }
+                    if (idx + in_flight < total_p)
+                        pending[b] = udma_push(ring, ptr_of(idx + in_flight), const_cast<unsigned char *>(buf), bytes_of(idx + in_flight));
                     const int64_t sub = idx & 3;
                     if (!is_up) {
                         g4[sub] = acc;
@@ -676,7 +696,10 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                 }
             }
         }, &guj);
-    } else {
+    }
+    }
+    if (!fused_gu_done) {
+    if constexpr (Fg == Fu) {
         int64_t n = 0;
         auto add = [&](const unsigned char *w, float *o, const int16_t *codes, const float *scales, const float *sums) {
             s.tasks[n++] = moe_panel_task{w, reinterpret_cast<const uint32_t *>(codes), scales, sums, o, x_bias16_use};
@@ -706,7 +729,6 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                 moe_quantize_for<Fd, I8>(sc.act[k], j.f, sc.act_codes[k], sc.act_scales[k], sc.act_sums[k], sc.act_bias16[k]);
             }
         }, &aj);
-    }
     } else {
         int64_t ng = 0;
         for (int k = 0; k < K; ++k)
@@ -756,6 +778,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                 moe_quantize_for<Fd, I8>(sc.act[k], j.f, sc.act_codes[k], sc.act_scales[k], sc.act_sums[k], sc.act_bias16[k]);
             }
         }, &aj);
+    }
     }
 
     // Barrier 3 (FUSED Down + WeightedSum + SharedAdd -> out directly! Zero s.down traffic, bit-exact FP32 order!)
@@ -4597,9 +4620,12 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
 #endif
         bool ok = false;
 #if defined(FTT_HEXAGON_W8A8_HMX) && !defined(FTT_MOE_NO_W8A8)
-        // OTF W8A8 MoE wins when average routed tokens per expert >= 256 (HMX-MAC bound);
-        // for fine-grained 128E/256E MoE at T<=512 (16-64 tok/expert), 1-pass vlut16 FP16 HMX is 20-27% faster!
-        if (T >= 64 && T * int64_t(K) >= E * 256) {
+#ifndef FTT_MOE_W8A8_MIN_TOKS_PER_EXP
+#define FTT_MOE_W8A8_MIN_TOKS_PER_EXP 256
+#endif
+        // OTF W8A8 MoE wins when average routed tokens per expert >= threshold (HMX-MAC bound);
+        // for fine-grained 128E/256E MoE at T<=512 (16 tok/expert), 1-pass vlut16 FP16 HMX is faster.
+        if (T >= 64 && T * int64_t(K) >= E * int64_t(FTT_MOE_W8A8_MIN_TOKS_PER_EXP)) {
             ok = moe_hmx_w8a8_prefill<i8_layout, Fg, Fu, Fd>(T, gate_stack, up_stack, down_stack, out_rows, H, E, F, K, hmx_vtcm);
         }
 #endif

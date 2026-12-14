@@ -75,8 +75,11 @@ template <kq_encoding F> inline bool kq_can_prepare(const unsigned char *base, i
     if (!kq_shape<F>(rows, k)) return false;
     const int64_t bytes = rows * kq_row_bytes<F>(k);
     const q8_0_range *range = panel_find(base, bytes);
-    return !range || (range->panels && range->format == kq_format_id<F>()
-                      && range->rel == (reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base) && range->bytes == bytes);
+    if (!range) return true;
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(base, rel, tag);
+    return range->panels && range->format == kq_format_id<F>() && range->rel == rel && range->bytes == bytes;
 }
 
 template <kq_encoding F> inline bool pin_kq_gguf(const unsigned char *base, int64_t rows, int64_t k) {
@@ -193,9 +196,12 @@ template <kq_encoding F> inline bool prepare_kq(const unsigned char *base, int64
 #endif
     if (!kq_shape<F>(rows, k)) return false;
     const int64_t bytes = rows * kq_row_bytes<F>(k);
-    if (q8_0_range *range = panel_find(base, bytes))
-        return range->panels && range->format == kq_format_id<F>()
-               && range->rel == (reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base) && range->bytes == bytes;
+    if (q8_0_range *range = panel_find(base, bytes)) {
+        uintptr_t rel = 0;
+        unsigned int tag = 0;
+        panel_identity(base, rel, tag);
+        return range->panels && range->format == kq_format_id<F>() && range->rel == rel && range->bytes == bytes;
+    }
     kq_prepare_job<F> job{const_cast<unsigned char *>(base), rows / 32, k, 0};
     parallel_parts(kq_prepare_part<F>, &job);
     if (job.failed) __builtin_trap();
@@ -794,8 +800,9 @@ struct kq_q6k_i8_entry {
 inline kq_q6k_i8_entry g_kq_q6k_i8_mats[1024];
 
 inline bool kq_q6k_is_i8(const unsigned char *base) {
-    const uintptr_t rel = reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base;
-    const unsigned int tag = ftt_hexagon_panel_tag;
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(base, rel, tag);
     for (const auto &e : g_kq_q6k_i8_mats) {
         if (!e.valid) break;
         if (e.rel == rel && e.tag == tag) return true;
@@ -820,8 +827,9 @@ inline void kq_q6k_relayout_i8_units(unsigned char *base, int64_t u0, int64_t u1
 
 inline void kq_q6k_i8_prepare(const unsigned char *base, int64_t rows, int64_t k) {
     if (kq_q6k_is_i8(base)) return;
-    const uintptr_t rel = reinterpret_cast<uintptr_t>(base) - ftt_hexagon_panel_base;
-    const unsigned int tag = ftt_hexagon_panel_tag;
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(base, rel, tag);
     for (auto &e : g_kq_q6k_i8_mats)
         if (!e.valid) { e = {rel, tag, true}; break; }
     const int64_t total_units = (rows / 32) * (k / 512);

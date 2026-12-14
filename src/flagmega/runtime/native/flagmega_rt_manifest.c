@@ -15,6 +15,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(_WIN32)
+#    define strtok_r strtok_s
+#endif
+
 #define FMR_MANIFEST_FORMAT 2
 #define FMR_WEIGHT_SAMPLE   4096
 

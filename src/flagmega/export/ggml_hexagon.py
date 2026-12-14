@@ -144,34 +144,108 @@ def rdata_identity(artifact, manifest):
 
 
 def declared_names(gguf, index, where):
-    """rdata offset -> GGUF tensor name for every weight the index declares (v5 programs). Each program must be one
-    whole GGUF tensor, untransformed, of this GGUF: the provider places llama.cpp's tensor at that offset as is."""
+    """rdata offset -> GGUF tensor name for every weight the index declares (v5 programs). Each GGUF tensor must be
+    covered exactly once as one whole untransformed tensor (or a set of contiguous slices that partition both the GGUF
+    tensor and rdata with no gap), so the provider places llama.cpp's tensor at that offset as is."""
     sources = index["sources"]
-    by_offset = {off: name for name, (off, _) in gguf.tensors.items()}
+    intervals = sorted((off, off + gguf.nbytes[name], name) for name, (off, _) in gguf.tensors.items())
+    starts = [x[0] for x in intervals]
+    import bisect
+
+    def find_tensor(off, nbytes):
+        idx = bisect.bisect_right(starts, off) - 1
+        if idx >= 0:
+            t_lo, t_hi, t_name = intervals[idx]
+            if t_lo <= off and off + nbytes <= t_hi:
+                return t_name, t_lo
+        return None, 0
+
     entries = {e["buffer"]: e for e in index["entries"]}
     if len(entries) != len(index["entries"]):
         raise SystemExit(f"{where}: an rdata buffer has two entries")
-    names, seen = {}, set()
+    def _is_identity_transforms(transforms, nbytes):
+        for tr in transforms:
+            shape = tr.get("shape") or []
+            strides = tr.get("source_strides") or []
+            if len(shape) != len(strides) or not shape:
+                return False
+            prod = 1
+            for dim, st in zip(reversed(shape), reversed(strides)):
+                if int(st) != prod:
+                    return False
+                prod *= int(dim)
+            if prod != nbytes:
+                return False
+        return True
+
+    by_tensor = {}
     for program in index["programs"]:
         entry = entries.get(program["buffer"])
         operands = program["operands"]
-        if entry is None or len(operands) != 1 or program["transforms"]:
+        if (entry is None or len(operands) != 1
+                or (program["transforms"] and not _is_identity_transforms(program["transforms"], int(entry["nbytes"])))):
             raise SystemExit(f"{where}: rdata program for {program['buffer']} is not one untransformed source range")
         o = operands[0]
         if sources[o["source"]]["sha256"] != gguf.sha256():
             raise SystemExit(f"{where}: built from another GGUF (source sha256 {sources[o['source']]['sha256']}, "
                              f"{gguf.path} is {gguf.sha256()})")
-        name = by_offset.get(int(o["offset"]))
-        if name is None or gguf.nbytes[name] != int(o["nbytes"]) or int(entry["nbytes"]) != int(o["nbytes"]):
-            raise SystemExit(f"{where}: rdata entry {entry['key']} is GGUF bytes [{o['offset']}, +{o['nbytes']}), "
+        o_off, o_n = int(o["offset"]), int(o["nbytes"])
+        r_off, r_n = int(entry["offset"]), int(entry["nbytes"])
+        if r_n != o_n:
+            raise SystemExit(f"{where}: rdata entry {entry['key']} is GGUF bytes [{o_off}, +{o_n}), "
                              "not a whole tensor")
-        if [list(r) for r in program.get("ranges", [])] != [[int(entry["offset"]), int(entry["nbytes"])]]:
+        if [list(r) for r in program.get("ranges", [])] != [[r_off, r_n]]:
             raise SystemExit(f"{where}: rdata program for {entry['key']} does not write exactly its entry")
-        if name in seen:  # the provider places one ggml tensor at one offset
+        name, t_lo = find_tensor(o_off, o_n)
+        if name is None:
+            raise SystemExit(f"{where}: rdata entry {entry['key']} is GGUF bytes [{o_off}, +{o_n}), "
+                             "not a whole tensor")
+        by_tensor.setdefault(name, []).append((o_off - t_lo, o_n, r_off, entry["key"]))
+
+    names = {}
+    for name, pieces in by_tensor.items():
+        total = gguf.nbytes[name]
+        if len(pieces) > 1 and any(p[1] == total for p in pieces):
             raise SystemExit(f"{where}: GGUF tensor {name} declared for two rdata entries")
-        seen.add(name)
-        names[int(entry["offset"])] = name
+        pieces.sort(key=lambda p: p[0])
+        g_cur, r_base = 0, pieces[0][2]
+        for g_off, n, r_off, key in pieces:
+            if g_off != g_cur:
+                raise SystemExit(f"{where}: rdata entry {key} is GGUF bytes [+{g_off}, +{n}) of {name}, "
+                                 "not a whole tensor")
+            if r_off != r_base + g_cur:
+                raise SystemExit(f"{where}: GGUF tensor {name} slices are not contiguous in rdata "
+                                 f"(expected {r_base + g_cur}, got {r_off})")
+            g_cur += n
+        if g_cur != total:
+            raise SystemExit(f"{where}: rdata entry {pieces[0][3]} covers {g_cur} of {total} bytes of {name}, "
+                             "not a whole tensor")
+        names[r_base] = name
     return names
+
+
+def coalesce_declared(gguf, entries, declared):
+    """Combine contiguous virtual-slice rdata entries belonging to the same declared GGUF tensor."""
+    named = []
+    i = 0
+    while i < len(entries):
+        o, n = entries[i]
+        name = declared.get(o)
+        if name is not None and gguf.nbytes[name] > n:
+            want = gguf.nbytes[name]
+            span = n
+            j = i + 1
+            while span < want and j < len(entries) and entries[j][0] == o + span:
+                span += entries[j][1]
+                j += 1
+            if span != want:
+                raise SystemExit(f"coalesced weight {name} at rdata {o}: expected {want} B, got {span} B")
+            named.append((o, want, name))
+            i = j
+        else:
+            named.append((o, n, name))
+            i += 1
+    return named
 
 
 def name_entries(gguf, entries, image):
@@ -314,26 +388,32 @@ def write_outputs(out, files):
         tmp.replace(out / name)
 
 
-def export_part(gguf, build, libdir, part, sizes, kv_layout):
-    decode = build / f"decode-s{part}"
-    artifacts = [(decode, 1)] + [(build / f"prefill{n}-s{part}", n) for n in sizes]
-    library = libdir / f"prefill{sizes[0]}-s{part}" / "libflagmega_programs.so" if sizes else \
+def export_part(gguf, build, libdir, part, sizes, kv_layout, library_path=None, chunks_path=None,
+                decode_name=None, prefill_names=None):
+    decode = build / (decode_name or f"decode-s{part}")
+    if prefill_names is not None:
+        artifacts = [(decode, 1)] + [(build / name, n) for name, n in prefill_names]
+    else:
+        artifacts = [(decode, 1)] + [(build / f"prefill{n}-s{part}", n) for n in sizes]
+    library = Path(library_path) if library_path is not None else (
+        libdir / f"prefill{sizes[0]}-s{part}" / "libflagmega_programs.so" if sizes else
         libdir / f"decode-s{part}" / "libflagmega_programs.so"
+    )
     entries, image, index = rdata_entries(decode)
     total = (max(o + n for o, n in entries) + 4095) & ~4095
     if "programs" in index:
         declared = declared_names(gguf, index, decode)
-        names = [declared.get(o) for o, _ in entries]
+        named = coalesce_declared(gguf, entries, declared)
     else:
         print(f"{decode}: rdata index without source programs (v3): naming its entries by their bytes", file=sys.stderr)
         names = name_entries(gguf, entries, image)
-    named = [(o, n, name) for (o, n), name in zip(entries, names)]
+        named = [(o, n, name) for (o, n), name in zip(entries, names)]
     # The chunks are compiled into the library (scripts/hexagon_provider/chunkgen.py rewrites its rdata references):
     # the table it carries is authoritative (the runtime refuses a manifest with other chunks), then the list it was
     # built with, chunks.txt beside it (libraries chunked before the table). Computing it again here only matches
     # when the weights are named exactly as chunkgen named them.
-    recorded = library.parent / "chunks.txt"
-    table = library_chunks(library)
+    recorded = Path(chunks_path) if chunks_path is not None else (library.parent / "chunks.txt")
+    table = None if chunks_path is not None else library_chunks(library)
     if table is not None:
         chunks = table
         if chunks[0][0] != 0 or chunks[-1][1] != total or any(a[1] != b[0] for a, b in zip(chunks, chunks[1:])):

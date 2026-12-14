@@ -61,7 +61,7 @@ def add_table(text, chunks):
 SIZE = {"float": 4, "unsigned char": 1}
 REF = re.compile(r"reinterpret_cast<(float|unsigned char) \*>\(rdata\)(?: \+ (\d+)LL)?")  # no offset: byte 0
 
-def transform(text, chunks):
+def transform(text, chunks, emit_table=True):
     nch = len(chunks) - 1  # chunks after the head
     def sub(m):
         t, n = m.group(1), int(m.group(2) or 0)
@@ -102,38 +102,76 @@ def transform(text, chunks):
                       f"extern \"C\" int flagmega_argument_count() {{ return {total_args}; }}")]:
         assert text.count(old) == 1, old
         text = text.replace(old, new)
-    return add_table(text, chunks), nref
+    if "ftt_hexagon_panel_region_count" not in text:
+        decl_anchor = 'extern "C" __attribute__((weak)) uintptr_t ftt_hexagon_panel_base = 0;\n'
+        decl_add = (
+            '#ifndef FTT_HEXAGON_PANEL_REGION_DEFINED\n'
+            '#define FTT_HEXAGON_PANEL_REGION_DEFINED\n'
+            'struct ftt_hexagon_panel_region { uintptr_t base; uintptr_t end; unsigned int tag; };\n'
+            '#endif\n'
+            'extern "C" __attribute__((weak)) ftt_hexagon_panel_region ftt_hexagon_panel_regions[16] = {};\n'
+            'extern "C" __attribute__((weak)) unsigned int ftt_hexagon_panel_region_count = 0;\n'
+        )
+        assert text.count(decl_anchor) == 1, decl_anchor
+        text = text.replace(decl_anchor, decl_anchor + decl_add, 1)
+        assign_anchor = "    ftt_hexagon_panel_base = seg_base;\n"
+        assign_add = (
+            "    {\n"
+            "        unsigned int nreg = 0;\n"
+            f"        for (unsigned int i = 0; i < {total_args}u && nreg < 16u; ++i) {{\n"
+            "            if (delayed_base[i] != nullptr && delayed_len[i] > 0u) {\n"
+            "                int rfd = 0; unsigned long long roff = 0;\n"
+            "                __builtin_memcpy(&rfd, in + 4 + 16 * i, 4);\n"
+            "                __builtin_memcpy(&roff, in + 12 + 16 * i, 8);\n"
+            "                unsigned int rth = static_cast<unsigned int>(roff >> 32);\n"
+            "                unsigned int rtag = rth ? (static_cast<unsigned int>(rfd) ^ (rth * 2654435761u)) : static_cast<unsigned int>(rfd);\n"
+            "                uintptr_t rb = reinterpret_cast<uintptr_t>(delayed_base[i]);\n"
+            "                ftt_hexagon_panel_regions[nreg++] = {rb, rb + static_cast<uintptr_t>(delayed_len[i]), rtag};\n"
+            "            }\n"
+            "        }\n"
+            "        ftt_hexagon_panel_region_count = nreg;\n"
+            "    }\n"
+        )
+        assert text.count(assign_anchor) == 1, assign_anchor
+        text = text.replace(assign_anchor, assign_anchor + assign_add, 1)
+    return (add_table(text, chunks) if emit_table else text), nref
 
 def read_chunks(path):
     chunks = [tuple(int(v) for v in line.split()) for line in open(path) if line.strip()]
     assert chunks and chunks[0][0] == 0 and all(a[1] == b[0] for a, b in zip(chunks, chunks[1:])), path
     return chunks
 
-if sys.argv[1] == "table":
-    chunks = read_chunks(sys.argv[2])
-    for d in sys.argv[3:]:
-        for p in sorted(Path(d).glob("*/generated_kernels.cpp")):
-            text = p.read_text()
-            # The table must describe the chunks this source was rewritten for: as many chunk arguments.
-            m = re.search(r"static unsigned char \*ftt_rdata_chunk\[(\d+)\];", text)
-            if m is None or int(m.group(1)) != len(chunks) - 1:
-                raise SystemExit(f"{p}: chunked for {m and int(m.group(1)) + 1} chunks, {sys.argv[2]} has {len(chunks)}")
-            p.write_text(add_table(text, chunks))
-            print(f"  {p}: {len(chunks)} chunks")
-    sys.exit(0)
+def main(argv=None):
+    argv = sys.argv if argv is None else argv
+    if argv[1] == "table":
+        chunks = read_chunks(argv[2])
+        for d in argv[3:]:
+            for p in sorted(Path(d).glob("*/generated_kernels.cpp")):
+                text = p.read_text()
+                # The table must describe the chunks this source was rewritten for: as many chunk arguments.
+                m = re.search(r"static unsigned char \*ftt_rdata_chunk\[(\d+)\];", text)
+                if m is None or int(m.group(1)) != len(chunks) - 1:
+                    raise SystemExit(f"{p}: chunked for {m and int(m.group(1)) + 1} chunks, {argv[2]} has {len(chunks)}")
+                p.write_text(add_table(text, chunks))
+                print(f"  {p}: {len(chunks)} chunks")
+        return
 
-src, dst, rel = sys.argv[1:4]
-for i in range(int(sys.argv[4]) if len(sys.argv) > 4 else 3):
-    chunks, total = chunks_of(f"{rel}-s{i}.txt")
-    with open(f"chunks-s{i}.txt", "w") as f:
-        f.writelines(f"{lo} {hi}\n" for lo, hi in chunks)
-    print(f"s{i}: {len(chunks)} chunks, total {total}:", " ".join(f"{(hi - lo) / 2**20:.1f}" for lo, hi in chunks))
-    d = Path(f"{dst}-s{i}")
-    if d.exists():
-        shutil.rmtree(d)
-    for p in sorted(Path(f"{src}-s{i}").glob("*/generated_kernels.cpp")):
-        t, n = transform(p.read_text(), chunks)
-        q = d / p.parent.name / p.name
-        q.parent.mkdir(parents=True, exist_ok=True)
-        q.write_text(t)
-        print(f"  {p.parent.name}: {n} rdata refs rewritten or kept")
+    src, dst, rel = argv[1:4]
+    for i in range(int(argv[4]) if len(argv) > 4 else 3):
+        chunks, total = chunks_of(f"{rel}-s{i}.txt")
+        with open(f"chunks-s{i}.txt", "w") as f:
+            f.writelines(f"{lo} {hi}\n" for lo, hi in chunks)
+        print(f"s{i}: {len(chunks)} chunks, total {total}:", " ".join(f"{(hi - lo) / 2**20:.1f}" for lo, hi in chunks))
+        d = Path(f"{dst}-s{i}")
+        if d.exists():
+            shutil.rmtree(d)
+        for p in sorted(Path(f"{src}-s{i}").glob("*/generated_kernels.cpp")):
+            t, n = transform(p.read_text(), chunks)
+            q = d / p.parent.name / p.name
+            q.parent.mkdir(parents=True, exist_ok=True)
+            q.write_text(t)
+            print(f"  {p.parent.name}: {n} rdata refs rewritten or kept")
+
+
+if __name__ == "__main__":
+    main()

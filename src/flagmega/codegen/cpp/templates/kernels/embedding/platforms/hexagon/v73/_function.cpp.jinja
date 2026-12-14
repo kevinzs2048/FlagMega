@@ -109,17 +109,6 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             __builtin_trap();
 {% endif %}
 {% if ftt_rows_par %}
-{% if ftt_kq %}
-        if (ftt_dense_out > 0 && ({{ call.weight_hidden }}LL % 256LL) == 0) {
-            float *ftt_out_row = reinterpret_cast<float *>(ftt_result) + embedding_row * {{ call.weight_hidden }}LL;
-            if (token_id == {{ call.padding_idx }}LL)
-                memset(ftt_out_row, 0, size_t({{ call.weight_hidden }}LL) * sizeof(float));
-            else
-                ftt::hexagon::kq_gguf_row<ftt::quantized::encoding::{{ ftt_kq }}>(
-                    ftt_matrix + ftt_row_offset(token_id), {{ call.weight_hidden }}LL, ftt_out_row);
-            continue;
-        }
-{% else %}
         if (ftt_panels && ftt_dense_out > 0) {  // the whole row at once (dense float rows, checked)
             float *ftt_out_row = reinterpret_cast<float *>(ftt_result) + embedding_row * {{ call.weight_hidden }}LL;
             if (token_id == {{ call.padding_idx }}LL)
@@ -136,6 +125,15 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         }
 {% if ftt_kq %}
         if (ftt_panels) __builtin_trap();  // panels are read as whole dense float rows only
+        if (ftt_dense_out > 0 && ({{ call.weight_hidden }}LL % 256LL) == 0) {
+            float *ftt_out_row = reinterpret_cast<float *>(ftt_result) + embedding_row * {{ call.weight_hidden }}LL;
+            if (token_id == {{ call.padding_idx }}LL)
+                memset(ftt_out_row, 0, size_t({{ call.weight_hidden }}LL) * sizeof(float));
+            else
+                ftt::hexagon::kq_gguf_row<ftt::quantized::encoding::{{ ftt_kq }}>(
+                    ftt_matrix + ftt_row_offset(token_id), {{ call.weight_hidden }}LL, ftt_out_row);
+            continue;
+        }
 {% endif %}
         for (ftt::dim_t local_offsets = 0; local_offsets < {{ call.local_capacity }}LL; ++local_offsets) {
 {% else %}

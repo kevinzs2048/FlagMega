@@ -2862,8 +2862,9 @@ __attribute__((noinline)) inline const unsigned char *kq_w8a8_get_or_pack_impl(
         g_kq_w8a8_cache_count = 0;
         g_kq_w8a8_epoch = cur_epoch;
     }
-    const unsigned int tag = ftt_hexagon_panel_tag;
-    const uintptr_t rel = reinterpret_cast<uintptr_t>(W_panel) - ftt_hexagon_panel_base;
+    uintptr_t rel = 0;
+    unsigned int tag = 0;
+    panel_identity(W_panel, rel, tag);
     for (uint32_t i = 0; i < g_kq_w8a8_cache_count; ++i) {
         const auto &e = g_kq_w8a8_cache[i];
         if (e.tag == tag && e.rel == rel && e.N == N && e.K == K && e.fmt_id == fid && e.fwht == fw) {

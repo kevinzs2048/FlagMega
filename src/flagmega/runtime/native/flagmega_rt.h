@@ -20,8 +20,18 @@ extern "C" {
 
 #define FMR_API_VERSION 3
 
+#if defined(_WIN32)
+#    if defined(FMR_BUILDING_DLL)
+#        define FMR_EXPORT __declspec(dllexport)
+#    else
+#        define FMR_EXPORT
+#    endif
+#else
+#    define FMR_EXPORT __attribute__((visibility("default")))
+#endif
+
 /* The API version the library implements (a caller refuses another major version). */
-int fmr_api_version(void);
+FMR_EXPORT int fmr_api_version(void);
 
 /* A prefill program: tokens per call and its measured warm cost (any unit; ignored unless every program and the
  * decode step are measured). */
@@ -49,7 +59,7 @@ typedef struct {
  * cost, then the fewest calls, then the fewest rows, then the largest chunks. Without both, the exact plan, the last
  * token as a decode step unless the chunks end in logits. Programs may be given in any order.
  * Returns the number of calls written to out, or -1 (max_out too small, or no program and n > 1 is fine: decode). */
-int fmr_plan_prefill(int64_t n, int64_t room, const fmr_prefill_program * programs, int n_programs,
+FMR_EXPORT int fmr_plan_prefill(int64_t n, int64_t room, const fmr_prefill_program * programs, int n_programs,
                      double decode_cost, unsigned flags, fmr_chunk * out, int max_out);
 
 /* Version 2. Move one sequence's paged KV cache (FlagMega's paged_attention_kv_cache state) to `length` tokens: what
@@ -59,7 +69,7 @@ int fmr_plan_prefill(int64_t n, int64_t room, const fmr_prefill_program * progra
  * tokens per block (capacity / n_blocks; one block of capacity tokens is llama.cpp's layout). The KV rows before
  * `length` and every other state (a GDN layer's recurrent state) are the caller's: this sets positions only.
  * Returns 0, or -1 (length past the blocks, a negative block_table entry, a null field). */
-int fmr_kv_set_length(int64_t length, int64_t block_size, const int32_t * block_table, int n_blocks,
+FMR_EXPORT int fmr_kv_set_length(int64_t length, int64_t block_size, const int32_t * block_table, int n_blocks,
                       int32_t * seq_lens, int64_t * slot_mapping);
 
 /* Version 3. A part's ggml export (python -m flagmega.export.ggml_hexagon): <dir> = <part>/assets/ggml with
@@ -118,23 +128,23 @@ typedef struct {
     int64_t      init_offset; /* its initial bytes in init.bin, -1 for none */
 } fmr_arg;
 
-fmr_manifest * fmr_manifest_open(const char * dir, char * err, size_t err_size);
-void           fmr_manifest_close(fmr_manifest * m);
-void           fmr_manifest_get_info(const fmr_manifest * m, fmr_manifest_info * out);
+FMR_EXPORT fmr_manifest * fmr_manifest_open(const char * dir, char * err, size_t err_size);
+FMR_EXPORT void           fmr_manifest_close(fmr_manifest * m);
+FMR_EXPORT void           fmr_manifest_get_info(const fmr_manifest * m, fmr_manifest_info * out);
 /* chunk i = [lo, hi) of rdata, in launch-argument order; chunk 0 may be empty (a weight starts the image) */
-int            fmr_manifest_chunk(const fmr_manifest * m, int i, uint64_t * lo, uint64_t * hi);
-int            fmr_manifest_weight(const fmr_manifest * m, int i, fmr_weight * out);
-int            fmr_manifest_derived(const fmr_manifest * m, int i, fmr_derived * out);
-int            fmr_manifest_program(const fmr_manifest * m, int i, fmr_program * out);
+FMR_EXPORT int            fmr_manifest_chunk(const fmr_manifest * m, int i, uint64_t * lo, uint64_t * hi);
+FMR_EXPORT int            fmr_manifest_weight(const fmr_manifest * m, int i, fmr_weight * out);
+FMR_EXPORT int            fmr_manifest_derived(const fmr_manifest * m, int i, fmr_derived * out);
+FMR_EXPORT int            fmr_manifest_program(const fmr_manifest * m, int i, fmr_program * out);
 /* 1 if the program honors the launch-flag feature (e.g. "embedding-panels/v1"), 0 if not, -1 on a bad argument */
-int            fmr_program_has_flag(const fmr_manifest * m, int program, const char * feature);
+FMR_EXPORT int            fmr_program_has_flag(const fmr_manifest * m, int program, const char * feature);
 /* the program's launch argument j, in signature order */
-int            fmr_manifest_arg(const fmr_manifest * m, int program, int j, fmr_arg * out);
+FMR_EXPORT int            fmr_manifest_arg(const fmr_manifest * m, int program, int j, fmr_arg * out);
 /* A weight's sampled CRC: zlib CRC-32 of its first and last 4 KiB, then its size as 8 bytes little endian. */
-uint32_t       fmr_weight_crc(const void * bytes, uint64_t nbytes);
+FMR_EXPORT uint32_t       fmr_weight_crc(const void * bytes, uint64_t nbytes);
 /* 0 if the file at path is the library the part was exported with (CRC-32 and size) and, when it carries chunkgen's
  * rdata chunk table, takes the manifest's chunks; else -1 (err says why) */
-int            fmr_manifest_check_library(const fmr_manifest * m, const char * path, char * err, size_t err_size);
+FMR_EXPORT int            fmr_manifest_check_library(const fmr_manifest * m, const char * path, char * err, size_t err_size);
 
 #ifdef __cplusplus
 }
