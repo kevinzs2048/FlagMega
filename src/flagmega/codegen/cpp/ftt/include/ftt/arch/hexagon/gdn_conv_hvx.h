@@ -334,7 +334,7 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
 #endif
 
 #if defined(FTT_HEXAGON_W8A8_HMX)
-    const bool in_fp16 = hmx_w8a8::fp16_buf_is(x, tokens, x_stride);
+    const bool in_fp16 = hmx_w8a8::fp16_buf_is_prefix(x, tokens, x_stride);
     const bool out_fp16 = hmx_w8a8::g_gdn_conv_fp16_out_arm && (tokens >= 64) && ((tokens % 64) == 0);
     hmx_w8a8::g_gdn_conv_fp16_out_arm = false;
 #else
@@ -464,14 +464,18 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
                 const int64_t t0 = s * job.t_step;
                 const int nt = int((job.tokens - t0 < job.t_step) ? (job.tokens - t0) : job.t_step);
                 if (job.in_fp16 && !job.out_fp16) {
+                    // Expand FP16 (in second half of buf[b]) -> FP32 (full buf[b]) strictly FORWARD:
+                    // write pointer starts at 0 (t_step*CB*2 bytes behind read pointer) and catches up
+                    // only at the final vector, guaranteeing >=128 B non-overlap for every (t, k)!
                     const _Float16 *in_h_all = reinterpret_cast<const _Float16 *>(buf[b]) + job.t_step * CB;
-                    for (int t = nt - 1; t >= 0; --t) {
+                    for (int t = 0; t < nt; ++t) {
                         const HVX_Vector *hs = reinterpret_cast<const HVX_Vector *>(in_h_all + t * CB);
                         HVX_Vector *fd = reinterpret_cast<HVX_Vector *>(buf[b] + t * CB);
-                        for (int64_t k = CB / 64 - 1; k >= 0; --k) {
-                            const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(hs[k]));
-                            fd[2 * k + 1] = Q6_V_hi_W(w);
+                        for (int64_t k = 0; k < CB / 64; ++k) {
+                            const HVX_Vector hv = hs[k];
+                            const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(hv));
                             fd[2 * k + 0] = Q6_V_lo_W(w);
+                            fd[2 * k + 1] = Q6_V_hi_W(w);
                         }
                     }
                 }
@@ -750,7 +754,12 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
         x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride);
 #else
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    if (tokens >= 64) {
+#if defined(FTT_HEXAGON_W8A8_HMX)
+    const bool in_fp16_any = hmx_w8a8::fp16_buf_is_prefix(x, tokens, x_stride);
+#else
+    const bool in_fp16_any = false;
+#endif
+    if (tokens >= 64 || in_fp16_any) {
         if (gdn_conv_dma_tiled<1024, 64, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
                 x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride))
             return true;
@@ -808,7 +817,11 @@ inline bool gdn_conv_decode(const X *x_any, S *state_any, const W *weight_any, R
             gdn_spec_record_conv(x_any, state_any, channels, History, tokens, x_token_stride);
         }
 #if defined(FTT_HEXAGON_HMX) && !defined(FTT_CONV_NO_DMA)
-        if (tokens > 1 && channels % 128 == 0
+        if ((tokens > 1
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+             || hmx_w8a8::fp16_buf_is_prefix(x_any, tokens, x_token_stride)
+#endif
+             ) && channels % 128 == 0
             && gdn_conv_dma<History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
                 x_any, state_any, weight_any, result_any, channels, channel_stride, tap_stride, tokens, x_token_stride,
                 result_token_stride))

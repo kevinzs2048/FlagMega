@@ -240,6 +240,14 @@ inline bool fp16_buf_is(const void *p, int64_t rows, int64_t cols) {
     return false;
 }
 
+inline bool fp16_buf_is_prefix(const void *p, int64_t rows, int64_t cols) {
+    for (uint32_t i = 0; i < g_fp16_buf_n; ++i) {
+        if (g_fp16_bufs[i].ptr == p && g_fp16_bufs[i].rows >= rows && g_fp16_bufs[i].cols == cols)
+            return true;
+    }
+    return false;
+}
+
 inline bool fp16_buf_is_flat(const void *p, int64_t total) {
     for (uint32_t i = 0; i < g_fp16_buf_n; ++i) {
         if (g_fp16_bufs[i].ptr == p && g_fp16_bufs[i].rows * g_fp16_bufs[i].cols == total)
