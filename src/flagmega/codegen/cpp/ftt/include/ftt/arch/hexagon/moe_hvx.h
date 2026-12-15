@@ -2376,7 +2376,7 @@ struct moe_hmx_phase_stats {
 inline moe_hmx_phase_stats g_moe_hmx_stats;
 
 struct moe_hmx_batch_exp {
-    int32_t expert, n_rows, rt0, n_rt, g_rt0;
+    int32_t expert, n_rows, rt0, n_rt, g_rt0, slot_off;
 };
 
 struct alignas(64) moe_hmx_prod_state {
@@ -2414,14 +2414,21 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
     moe_rows_scratch &s = g_moe_rows;
 
     // Collect active experts and assign contiguous global row-tile indices for pre-packed FP16 HMX tile s.act!
-    moe_hmx_batch_exp active[moe_max_experts];
+    // Split any degenerate/overloaded expert (e.g. all-zero fm_warm routing all T tokens to the same 8 experts)
+    // into sub-entries of <= max_split_rows so every entry is guaranteed <= max_batch_rt in BOTH Phase 1 and Phase 2
+    // with ZERO extra s.act bytes (non-final splits are multiples of 32 rows) and ZERO overhead on normal prompts.
+    const int32_t max_split_rt = (H >= 4096) ? 8 : 16;
+    const int32_t max_split_rows = max_split_rt * 32;
+    moe_hmx_batch_exp active[moe_max_experts + 256];
     int n_active = 0;
     int32_t total_rt_all = 0;
     for (int64_t e = 0; e < E; ++e) {
         const int32_t nr = s.expert_start[e + 1] - s.expert_start[e];
-        if (nr > 0) {
-            const int32_t n_rt_e = (nr + 31) / 32;
-            active[n_active++] = {int32_t(e), nr, 0, n_rt_e, total_rt_all};
+        for (int32_t so = 0; so < nr; so += max_split_rows) {
+            if (n_active >= moe_max_experts + 256) return false;
+            const int32_t sub_nr = (nr - so > max_split_rows) ? max_split_rows : (nr - so);
+            const int32_t n_rt_e = (sub_nr + 31) / 32;
+            active[n_active++] = {int32_t(e), sub_nr, 0, n_rt_e, total_rt_all, so};
             total_rt_all += n_rt_e;
         }
     }
@@ -2471,14 +2478,33 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
         const int64_t g_row = kq_row_bytes<Fg>(H);
         const int64_t u_row = kq_row_bytes<Fu>(H);
 
-        const unsigned buffers = (chunk_tiles >= 64) ? 3u : 6u;
-        const unsigned u_inflight = (chunk_tiles >= 64 || udma_unit > 24576u) ? 4u : 6u;
+        unsigned buffers = (chunk_tiles >= 64) ? 3u : 6u;
+        unsigned u_inflight = (chunk_tiles >= 64 || udma_unit > 24576u) ? 4u : 6u;
         constexpr uint32_t silu_tbl_bytes = 65536u * 4u;                                  // 256 KB exact FP32 silu(fp16) LUT
         constexpr uint32_t silu_gbuf_bytes = ((pool_parts * 4u * 128u) + 2047u) & ~2047u; // 4 KB per-thread ping-pong gather target
         const uint32_t ring_bytes = moe_hmx_gu_ring_sz * 2 * hmx_tile_bytes;  // 128 KB (gate + up tile pairs)
-        const uint32_t wt_bytes = n_prods * buffers * chunk_bytes;            // 2.625 MB
-        const uint32_t udma_bytes = (n_prods * u_inflight * udma_unit + 2047u) & ~2047u;  // 776 KB
-        const uint32_t fixed_non_act = config + ring_bytes + wt_bytes + udma_bytes + silu_tbl_bytes + silu_gbuf_bytes + 4096u;
+        int32_t max_e_rt_p1 = 1;
+        for (int i = 0; i < n_active; ++i)
+            if (active[i].n_rt > max_e_rt_p1) max_e_rt_p1 = active[i].n_rt;
+        auto p1_fixed = [&](unsigned b, unsigned u) -> uint32_t {
+            const uint32_t wb = n_prods * b * chunk_bytes;
+            const uint32_t ub = (n_prods * u * udma_unit + 2047u) & ~2047u;
+            return config + ring_bytes + wb + ub + silu_tbl_bytes + silu_gbuf_bytes + 4096u;
+        };
+        uint32_t fixed_non_act = p1_fixed(buffers, u_inflight);
+        const uint32_t min_p1_act = uint32_t(max_e_rt_p1) * uint32_t(k_tiles) * hmx_tile_bytes;
+        if (fixed_non_act + min_p1_act > hmx_vtcm_bytes) {
+            if (buffers > 2u && p1_fixed(2u, u_inflight) + min_p1_act <= hmx_vtcm_bytes) {
+                buffers = 2u;
+                fixed_non_act = p1_fixed(buffers, u_inflight);
+            } else if (p1_fixed(2u, 2u) + min_p1_act <= hmx_vtcm_bytes) {
+                buffers = 2u;
+                u_inflight = 2u;
+                fixed_non_act = p1_fixed(buffers, u_inflight);
+            }
+        }
+        const uint32_t wt_bytes = n_prods * buffers * chunk_bytes;
+        const uint32_t udma_bytes = (n_prods * u_inflight * udma_unit + 2047u) & ~2047u;
         if (fixed_non_act + uint32_t(k_tiles * hmx_tile_bytes) > hmx_vtcm_bytes) {
             release_vtcm();
             return false;
@@ -2610,7 +2636,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         const int32_t lrt = int32_t(grt) - ae.rt0;
                         const int32_t row_base = lrt * 32;
                         const int32_t nr = ae.n_rows - row_base < 32 ? (ae.n_rows - row_base) : 32;
-                        const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert] + row_base;
+                        const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert] + ae.slot_off + row_base;
                         HVX_Vector *__restrict rt_base = reinterpret_cast<HVX_Vector *>(
                             vtcm + act_off + size_t(grt) * size_t(k_tiles) * hmx_tile_bytes);
                         const int n_grps = (nr + 7) >> 3;
@@ -2661,7 +2687,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     const int32_t lrt = int32_t(grt) - ae.rt0;
                     const int32_t row_base = lrt * 32;
                     const int32_t nr = ae.n_rows - row_base < 32 ? (ae.n_rows - row_base) : 32;
-                    const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert] + row_base;
+                    const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert] + ae.slot_off + row_base;
                     const HVX_Vector *src_rows[32];
                     for (int r = 0; r < nr; ++r) {
                         uint16_t *rp = x_hf + tok_of(slots_e[r]) * H;
@@ -2860,7 +2886,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                                 prev_out_t = ++out_t;
                                 prev_exp = ae.expert;
                                 prev_p = int32_t(p);
-                                prev_rt = rt;
+                                prev_rt = (ae.slot_off >> 5) + rt;
                                 prev_g_rt = ae.g_rt0 + rt;
                                 has_prev = true;
                             }
@@ -3158,7 +3184,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     const auto &ae = active[cur_bi];
                     const int32_t row_base = int32_t(grt - ae.rt0) * 32;
                     const int32_t nr = (ae.n_rows - row_base < 32) ? (ae.n_rows - row_base) : 32;
-                    const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert] + row_base;
+                    const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert] + ae.slot_off + row_base;
                     HVX_Vector *__restrict grt_base = reinterpret_cast<HVX_Vector *>(
                         vtcm + act_off + size_t(grt) * size_t(rt_bytes));
                     const int n_pairs = (nr + 1) >> 1;
@@ -3517,7 +3543,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                                 const bool is_last_of_grp = (rt + 1 == ae.n_rt);
                                 if (pf_head - pf_tail == DN_DELAY) pop_one_dn();
                                 pfifo[pf_head++ % DN_DELAY] = {
-                                    last_dst, ow, sl, head + 1, {ae.expert, int32_t(p0), rt},
+                                    last_dst, ow, sl, head + 1, {ae.expert, int32_t(p0), (ae.slot_off >> 5) + rt},
                                     is_last_of_grp ? g0_cur : 0, is_last_of_grp ? g1_cur : 0
                                 };
                                 local_head[ow] = head + 1;
@@ -3771,13 +3797,14 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
     constexpr bool fwht_gu = (Fg == kq_encoding::q6_k) || (Fu == kq_encoding::q6_k);
     constexpr bool fwht_dn = (Fd == kq_encoding::q6_k);
     moe_rows_scratch &s = g_moe_rows;
+    if (!s.x_scales || !s.act_codes) return false;
 
     // Collect active experts (64-row tiles!)
     moe_hmx_batch_exp active[moe_max_experts];
     int n_active = 0;
     for (int64_t e = 0; e < E; ++e) {
         const int32_t nr = s.expert_start[e + 1] - s.expert_start[e];
-        if (nr > 0) active[n_active++] = {int32_t(e), nr, 0, (nr + 63) / 64};
+        if (nr > 0) active[n_active++] = {int32_t(e), nr, 0, (nr + 63) / 64, 0, 0};
     }
     if (n_active == 0) return true;
 

@@ -638,24 +638,26 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
 #else
     constexpr unsigned bypass = 0u;
 #endif
-    // 1D linear UDMA (desc_size = 0) with order = 0 so write(chunk) and read(chunk+1) overlap full-duplex!
-    auto push_dma = [&](const void *src, void *dst) -> udma_descriptor * {
+    auto push_dma = [&](const void *src, void *dst, bool order) -> udma_descriptor * {
         if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
         udma_descriptor *x = &ring.descriptors[ring.next++ % udma_ring_size];
-        uint32_t *w = reinterpret_cast<uint32_t *>(x);
-        w[0] = 0u;
-        w[1] = (chunk_bytes & 0x00ffffffu) | (bypass << 28) | (bypass << 29);
-        w[2] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src));
-        w[3] = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dst));
-        __asm__ __volatile__(" release(%0):at" : : "r"(x));
-        __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(x));
+        memset(x, 0, sizeof(*x));
+        x->desc_size = 1;
+        x->src_bypass = bypass;
+        x->dst_bypass = bypass;
+        x->order = order ? 1u : 0u;
+        x->src = src; x->dst = dst;
+        x->row_size = unsigned(KeyDim * 4); x->nrows = unsigned(dma_rows);
+        x->src_stride = unsigned(KeyDim * 4); x->dst_stride = unsigned(KeyDim * 4);
+        __asm__ __volatile__(" release(%0):at" : : "r"(x) : "memory");
+        __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(x) : "memory");
         ring.tail = x;
         return x;
     };
     udma_descriptor *reads[nbuf] = {}, *writes[nbuf] = {};
     auto buf_of = [&](int64_t c) { return slots + (c % nbuf) * chunk_bytes; };
     auto do_read = [&](int64_t c) {
-        reads[c % nbuf] = push_dma(part_state + c * dma_rows * KeyDim, buf_of(c));
+        reads[c % nbuf] = push_dma(part_state + c * dma_rows * KeyDim, buf_of(c), false);
     };
     do_read(0);
     if (chunks > 1) do_read(1);
@@ -664,7 +666,7 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
     auto next_chunk = [&]() {
         if (chunk >= 0) {
             __asm__ __volatile__(" syncht" ::: "memory");
-            writes[chunk % nbuf] = push_dma(buf_of(chunk), part_state + chunk * dma_rows * KeyDim);
+            writes[chunk % nbuf] = push_dma(buf_of(chunk), part_state + chunk * dma_rows * KeyDim, true);
             const int64_t ahead = chunk + 2;
             if (ahead < chunks) {
                 if (writes[ahead % nbuf]) { udma_wait(writes[ahead % nbuf]); writes[ahead % nbuf] = nullptr; }
@@ -824,7 +826,7 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
     }
     if (chunk >= 0) {
         __asm__ __volatile__(" syncht" ::: "memory");
-        writes[chunk % nbuf] = push_dma(buf_of(chunk), part_state + chunk * dma_rows * KeyDim);
+        writes[chunk % nbuf] = push_dma(buf_of(chunk), part_state + chunk * dma_rows * KeyDim, true);
         for (int b = 0; b < nbuf; ++b) if (writes[b]) udma_wait(writes[b]);
         for (int b = 0; b < nbuf; ++b) if (reads[b] && !reads[b]->done) udma_wait(reads[b]);
     }
