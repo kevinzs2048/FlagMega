@@ -891,7 +891,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
 // router logits, the selection, the gate/up/down values and the activation quantization are those of
 // routed_experts_token (the same reductions in the same order); only the final sum adds the experts in expert
 // order instead of selection order.
-constexpr int64_t moe_max_rows = 512;
+constexpr int64_t moe_max_rows = 2048;
 
 // One panel list entry: a gate (then its up) or a down panel of one expert, against that expert's slots.
 struct moe_rows_task {
@@ -928,29 +928,47 @@ inline bool moe_rows_reserve(int64_t T, int64_t H, int64_t F, int64_t K, int64_t
     auto take = [&](int64_t bytes) { const int64_t here = at; at += (bytes + 127) / 128 * 128; return here; };
     const int64_t act_fp32_bytes = T * K * F * 4;
     const int64_t act_tile_bytes = (E + (T * K) / 32 + 1) * F * 64;
-    const int64_t act_alloc_bytes = act_fp32_bytes > act_tile_bytes ? act_fp32_bytes : act_tile_bytes;
-    const int64_t ox = take(T * H * 4), oxc = take(T * H * 2), oxs = take(T * H / 32 * 4), oxu = take(T * H / 32 * 4),
-                  oxb = take(T * H / 16 * 4),
-                  ol = take(T * E * 4), oa = take(act_alloc_bytes), oac = take(T * K * F * 2),
-                  oas = take(T * K * F / 32 * 4), oau = take(T * K * F / 32 * 4), oab = take(T * K * F / 16 * 4),
+    // For T > 512 (PF1024/PF2048), HMX prefill is always active: allocate pre-packed FP16 tile s.act and skip
+    // HVX-only scratch (act_codes/act_scales/act_sums/act_bias16/gate_tmp) to halve cDSP heap footprint!
+#if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_MOE_NO_HMX)
+    const bool hmx_compact = (T > 512 && (H % 256) == 0 && (F % 256) == 0);
+#else
+    const bool hmx_compact = false;
+#endif
+    const int64_t act_alloc_bytes = hmx_compact ? act_tile_bytes : (act_fp32_bytes > act_tile_bytes ? act_fp32_bytes : act_tile_bytes);
+    const int64_t ox = take(T * H * 4), oxc = take(T * H * 2),
+                  oxs = hmx_compact ? -1 : take(T * H / 32 * 4),
+                  oxu = hmx_compact ? -1 : take(T * H / 32 * 4),
+                  oxb = hmx_compact ? -1 : take(T * H / 16 * 4),
+                  ol = take(T * E * 4), oa = take(act_alloc_bytes),
+                  oac = hmx_compact ? -1 : take(T * K * F * 2),
+                  oas = hmx_compact ? -1 : take(T * K * F / 32 * 4),
+                  oau = hmx_compact ? -1 : take(T * K * F / 32 * 4),
+                  oab = hmx_compact ? -1 : take(T * K * F / 16 * 4),
                   ose = take(T * K * 4),
                   oes = take((E + 1) * 4), oel = take(T * K * 4), osw = take(T * K * 4), osh = take(T * 4),
-                  ogt = take(int64_t(pool_parts) * T * 32 * 4), osr = take(T * H * 4),
+                  ogt = hmx_compact ? -1 : take(int64_t(pool_parts) * T * 32 * 4), osr = take(T * H * 4),
                   otk = take(E * (2 * F / 32 > H / 32 ? 2 * F / 32 : H / 32) * int64_t(sizeof(moe_rows_task)));
     unsigned char *raw = static_cast<unsigned char *>(malloc(size_t(at + 128)));
     if (!raw) return false;
     unsigned char *base = reinterpret_cast<unsigned char *>((reinterpret_cast<uintptr_t>(raw) + 127) & ~uintptr_t(127));
     s = moe_rows_scratch{T, H, F, K, E, raw,
-                         reinterpret_cast<float *>(base + ox), reinterpret_cast<float *>(base + oxs),
-                         reinterpret_cast<float *>(base + oxu), reinterpret_cast<float *>(base + ol),
-                         reinterpret_cast<int16_t *>(base + oxc), reinterpret_cast<int16_t *>(base + oac),
-                         reinterpret_cast<float *>(base + oa), reinterpret_cast<float *>(base + oas),
-                         reinterpret_cast<float *>(base + oau),
-                         reinterpret_cast<int32_t *>(base + oxb), reinterpret_cast<int32_t *>(base + oab),
+                         reinterpret_cast<float *>(base + ox),
+                         oxs >= 0 ? reinterpret_cast<float *>(base + oxs) : nullptr,
+                         oxu >= 0 ? reinterpret_cast<float *>(base + oxu) : nullptr,
+                         reinterpret_cast<float *>(base + ol),
+                         reinterpret_cast<int16_t *>(base + oxc),
+                         oac >= 0 ? reinterpret_cast<int16_t *>(base + oac) : nullptr,
+                         reinterpret_cast<float *>(base + oa),
+                         oas >= 0 ? reinterpret_cast<float *>(base + oas) : nullptr,
+                         oau >= 0 ? reinterpret_cast<float *>(base + oau) : nullptr,
+                         oxb >= 0 ? reinterpret_cast<int32_t *>(base + oxb) : nullptr,
+                         oab >= 0 ? reinterpret_cast<int32_t *>(base + oab) : nullptr,
                          reinterpret_cast<int32_t *>(base + ose),
                          reinterpret_cast<int32_t *>(base + oes), reinterpret_cast<int32_t *>(base + oel),
                          reinterpret_cast<float *>(base + osw), reinterpret_cast<float *>(base + osh),
-                         reinterpret_cast<float *>(base + ogt), reinterpret_cast<float *>(base + osr),
+                         ogt >= 0 ? reinterpret_cast<float *>(base + ogt) : nullptr,
+                         reinterpret_cast<float *>(base + osr),
                          reinterpret_cast<moe_rows_task *>(base + otk), act_alloc_bytes};
     return true;
 }
@@ -959,7 +977,7 @@ inline bool moe_rows_reserve(int64_t T, int64_t H, int64_t F, int64_t K, int64_t
 // 3-pass 14-bit x 14-bit exact W8A8 INT8 HMX router (X_hi*W_hi [24-bit readout] + X_hi*W_lo + X_lo*W_hi):
 // Achieves ~22-bit FP32 precision (cos = 1.0000000, exact Top-K routing!) at ~10x the speed of FP32 HVX
 // (~175 us vs ~1,650-2,000 us per layer on 512x256x2048), while fusing x_hf (Phase 1) and shared_gate dot!
-__attribute__((noinline)) inline bool moe_rows_router_vtcm_hmx(const float *router, int64_t T, int64_t H, int64_t E, unsigned char *vtcm,
+__attribute__((noinline)) inline bool moe_rows_router_vtcm_hmx_range(const float *router, int64_t t_off, int64_t T, int64_t H, int64_t E, unsigned char *vtcm,
                                      const float *shared_gate) {
     if (T < 64 || (H & 127) != 0 || (E & 31) != 0 || H > 4096 || E > 512) return false;
     const uint32_t n_rt64 = uint32_t((T + 63) / 64);
@@ -1002,8 +1020,10 @@ __attribute__((noinline)) inline bool moe_rows_router_vtcm_hmx(const float *rout
     uint8_t *const stage_base = vtcm + off;
 
     moe_rows_scratch &s = g_moe_rows;
-    const float *const x_base = s.x_in();
-    uint16_t *const x_hf = reinterpret_cast<uint16_t *>(s.x_codes);
+    const float *const x_base = s.x_in() + t_off * H;
+    uint16_t *const x_hf = s.x_codes ? (reinterpret_cast<uint16_t *>(s.x_codes) + t_off * H) : nullptr;
+    float *const logits_out = s.logits + t_off * E;
+    float *const shw_out = s.shared_weight + t_off;
     const bool build_hf = (x_hf != nullptr);
 
     // Per-expert reduction arrays for parallel 4-row W quantization (all 8 threads active even for E=128!)
@@ -1075,7 +1095,7 @@ __attribute__((noinline)) inline bool moe_rows_router_vtcm_hmx(const float *rout
                             g1 = Q6_Vqf32_vadd_Vqf32Vqf32(g1, Q6_Vqf32_vmpy_VsfVsf(sg[i + 1], v1));
                             if (hf_dst) hf_dst[i >> 1] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(v0, v1));
                         }
-                        s.shared_weight[t] = 1.0f / (1.0f + hexagon_libm_expf(-hvx_sum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(g0, g1)))));
+                        shw_out[t] = 1.0f / (1.0f + hexagon_libm_expf(-hvx_sum_sf(Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(g0, g1)))));
                     } else {
                         for (int i = 0; i < n_vec32; i += 2) {
                             const HVX_Vector v0 = src[i + 0], v1 = src[i + 1];
@@ -1083,7 +1103,7 @@ __attribute__((noinline)) inline bool moe_rows_router_vtcm_hmx(const float *rout
                             mx1 = Q6_Vsf_vmax_VsfVsf(mx1, Q6_V_vand_VV(v1, abs_mask));
                             if (hf_dst) hf_dst[i >> 1] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(v0, v1));
                         }
-                        s.shared_weight[t] = 1.0f;
+                        shw_out[t] = 1.0f;
                     }
                     const float amax = lane0_f(hmx_w8a8::vmax_reduce_sf(Q6_Vsf_vmax_VsfVsf(mx0, mx1)));
                     sx_vtcm[t] = amax * (1.0f / 16319.0f);
@@ -1459,12 +1479,24 @@ __attribute__((noinline)) inline bool moe_rows_router_vtcm_hmx(const float *rout
                             Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(dlh[r]), dw_lh)));
                     const HVX_Vector out_v = Q6_Vsf_equals_Vqf32(
                         Q6_Vqf32_vmpy_VsfRsf(Q6_Vsf_equals_Vqf32(sum_qf), f32_bits(sx_vtcm[r0 + r])));
-                    *reinterpret_cast<HVX_UVector *>(s.logits + (r0 + r) * E + col0) = out_v;
+                    *reinterpret_cast<HVX_UVector *>(logits_out + (r0 + r) * E + col0) = out_v;
                 }
             }
         }
     };
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(epi_fn) *>(o))(p, ps); }, &epi_fn);
+    return true;
+}
+
+inline bool moe_rows_router_vtcm_hmx(const float *router, int64_t T, int64_t H, int64_t E, unsigned char *vtcm,
+                                     const float *shared_gate) {
+    if (moe_rows_router_vtcm_hmx_range(router, 0, T, H, E, vtcm, shared_gate)) return true;
+    if (T <= 512) return false;
+    const int64_t chunk = (T > 1024) ? 1024 : 512;
+    for (int64_t t0 = 0; t0 < T; t0 += chunk) {
+        const int64_t cur = (t0 + chunk <= T) ? chunk : (T - t0);
+        if (!moe_rows_router_vtcm_hmx_range(router, t0, cur, H, E, vtcm, shared_gate)) return false;
+    }
     return true;
 }
 #endif
@@ -2885,47 +2917,57 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
         const uint32_t udma_unit = uint32_t(batch_units * dfmt::unit_bytes);
         const int64_t down_row = kq_row_bytes<Fd>(F);
 
-        unsigned buffers = (panel_batch == 4) ? 3u : ((panel_batch == 2) ? 4u : 6u);
-        unsigned u_inflight = (panel_batch == 4) ? 4u : 6u;
-        unsigned dn_q_sz = moe_hmx_dn_q_sz;
+        const unsigned def_buffers = (panel_batch == 4) ? 3u : ((panel_batch == 2) ? 4u : 6u);
+        const unsigned def_u_inflight = (panel_batch == 4) ? 4u : 6u;
+        const unsigned def_dn_q_sz = moe_hmx_dn_q_sz;
+        unsigned buffers = def_buffers;
+        unsigned u_inflight = def_u_inflight;
+        unsigned dn_q_sz = def_dn_q_sz;
         constexpr unsigned n_dn_owners = pool_parts;  // All 8 threads (incl. part 0) own disjoint panel groups -> perfect 8-way balance!
-        const uint32_t out_bytes = uint32_t((uint64_t(T) * uint64_t(H) * 4u + 2047u) & ~uint64_t(2047u));
-        const uint64_t min_act_bytes = uint64_t(32) * uint64_t(k_tiles) * hmx_tile_bytes;
+        const int64_t total_dn_groups = dn_panels / panel_batch;
+        int32_t max_e_rt = 1;
+        for (int i = 0; i < n_active; ++i)
+            if (active[i].n_rt > max_e_rt) max_e_rt = active[i].n_rt;
+        const uint64_t min_act_pref = uint64_t(max_e_rt > 32 ? max_e_rt : 32) * uint64_t(k_tiles) * hmx_tile_bytes;
+        const uint64_t min_act_need = uint64_t(max_e_rt > 16 ? max_e_rt : 16) * uint64_t(k_tiles) * hmx_tile_bytes;
         auto calc_fixed = [&](unsigned b, unsigned u, unsigned qsz) -> uint32_t {
             const uint32_t qb = n_dn_owners * qsz * hmx_tile_bytes;
             const uint32_t wb = n_prods * b * chunk_bytes;
             const uint32_t ub = (n_prods * u * udma_unit + 2047u) & ~2047u;
             return config + qb + wb + ub + 4096u;
         };
-        uint32_t base_fixed = calc_fixed(buffers, u_inflight, dn_q_sz);
-        // For T=512 (out_bytes=4 MB), shrink ring/buffers so out_rows STILL fits 100% inside 8 MB VTCM!
-        // Prefer u_inflight=4 (28 concurrent UDMAs) with >= 16 act row-tiles before falling back to u_inflight=2.
-        if (uint64_t(base_fixed) + uint64_t(out_bytes) + min_act_bytes > hmx_vtcm_bytes) {
-            const uint64_t min_act_compact = uint64_t(16) * uint64_t(k_tiles) * hmx_tile_bytes;
-            const unsigned c_b4 = 2u, c_u4 = 4u, c_q4 = 32u;
-            const uint32_t fixed_u4 = calc_fixed(c_b4, c_u4, c_q4);
-            const unsigned c_b = 2u, c_u = 2u, c_q = 32u;
-            const uint32_t compact_fixed = calc_fixed(c_b, c_u, c_q);
-            if (c_q4 >= unsigned(panel_batch) * 8u
-                && uint64_t(fixed_u4) + uint64_t(out_bytes) + min_act_compact <= hmx_vtcm_bytes) {
-                buffers = c_b4;
-                u_inflight = c_u4;
-                dn_q_sz = c_q4;
-                base_fixed = fixed_u4;
-            } else if (c_q >= unsigned(panel_batch) * 8u
-                && uint64_t(compact_fixed) + uint64_t(out_bytes) + min_act_bytes <= hmx_vtcm_bytes) {
-                buffers = c_b;
-                u_inflight = c_u;
-                dn_q_sz = c_q;
-                base_fixed = compact_fixed;
+        const uint32_t def_fixed = calc_fixed(def_buffers, def_u_inflight, def_dn_q_sz);
+        const uint32_t fixed_u4 = calc_fixed(2u, 4u, 32u);
+        const uint32_t fixed_u2 = calc_fixed(2u, 2u, 32u);
+        // Column-slice Phase 2 along H (n_h_slices = 1, 2, 4, 8) whenever T*H*4 exceeds VTCM (e.g. PF1024/PF2048):
+        // keeps out_vtcm 100% FP32 in VTCM (0 DDR scatter-add!) while reading down_stack weights strictly ONCE!
+        int64_t n_h_slices = 1;
+        bool out_in_vtcm = false;
+        uint32_t base_fixed = def_fixed;
+        uint32_t out_bytes = uint32_t((uint64_t(T) * uint64_t(H) * 4u + 2047u) & ~uint64_t(2047u));
+        for (int64_t ns = 1; ns <= 8 && !out_in_vtcm; ns <<= 1) {
+            if (ns > 1 && (total_dn_groups % ns) != 0) continue;
+            const int64_t sh = H / ns;
+            const uint32_t sob = uint32_t((uint64_t(T) * uint64_t(sh) * 4u + 2047u) & ~uint64_t(2047u));
+            if (uint64_t(def_fixed) + uint64_t(sob) + min_act_pref <= hmx_vtcm_bytes) {
+                n_h_slices = ns; out_bytes = sob;
+                buffers = def_buffers; u_inflight = def_u_inflight; dn_q_sz = def_dn_q_sz; base_fixed = def_fixed;
+                out_in_vtcm = true;
+            } else if (32u >= unsigned(panel_batch) * 8u
+                       && uint64_t(fixed_u4) + uint64_t(sob) + min_act_need <= hmx_vtcm_bytes) {
+                n_h_slices = ns; out_bytes = sob;
+                buffers = 2u; u_inflight = 4u; dn_q_sz = 32u; base_fixed = fixed_u4;
+                out_in_vtcm = true;
+            } else if (32u >= unsigned(panel_batch) * 8u
+                       && uint64_t(fixed_u2) + uint64_t(sob) + min_act_need <= hmx_vtcm_bytes) {
+                n_h_slices = ns; out_bytes = sob;
+                buffers = 2u; u_inflight = 2u; dn_q_sz = 32u; base_fixed = fixed_u2;
+                out_in_vtcm = true;
             }
         }
         const uint32_t q_bytes = n_dn_owners * dn_q_sz * hmx_tile_bytes;
         const uint32_t wt_bytes = n_prods * buffers * chunk_bytes;
         const uint32_t udma_bytes = (n_prods * u_inflight * udma_unit + 2047u) & ~2047u;
-        // Keep the entire FP32 out_rows buffer inside VTCM if room remains for >= 16 activation row-tiles!
-        const uint64_t min_act_need = uint64_t(16) * uint64_t(k_tiles) * hmx_tile_bytes;
-        const bool out_in_vtcm = (uint64_t(base_fixed) + uint64_t(out_bytes) + min_act_need <= hmx_vtcm_bytes);
         const uint32_t fixed_non_act = base_fixed + (out_in_vtcm ? out_bytes : 0u);
         if (fixed_non_act + uint32_t(k_tiles * hmx_tile_bytes) > hmx_vtcm_bytes) {
             release_vtcm();
@@ -2944,17 +2986,28 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
         const uint32_t udma_off = off; off += udma_bytes;
         off = (off + 2047u) & ~2047u;
         float *const out_vtcm = out_in_vtcm ? reinterpret_cast<float *>(vtcm + off) : nullptr;
+        const int64_t slice_dn_groups = total_dn_groups / n_h_slices;
+        const int64_t slice_H = H / n_h_slices;
+        bool contig_out = out_in_vtcm && (n_h_slices == 1) && (T >= 64) && (uint64_t(H) * 4ull * 4ull <= 0xffffu);
+        if (contig_out) {
+            for (int64_t t = 1; t < T; ++t) {
+                if (out_rows[t] != out_rows[0] + t * H) { contig_out = false; break; }
+            }
+        }
 
+        for (int64_t hs = 0; hs < n_h_slices; ++hs) {
+            const int64_t grp_start = hs * slice_dn_groups;
+            const int64_t col_base = hs * slice_H;
         // Initialize output accumulator (in VTCM if out_in_vtcm, else directly in out_rows) with gated shared expert
         {
             const float *const shared_base = s.shared_in();
-            const uint64_t sh_row_bytes = uint64_t(H) * 4u;
-            const bool init_udma = out_in_vtcm && (T >= 64) && (4ull * sh_row_bytes <= 0xffffu)
+            const uint64_t sh_row_bytes = uint64_t(slice_H) * 4u;
+            const bool init_udma = out_in_vtcm && (n_h_slices == 1) && (T >= 64) && (4ull * sh_row_bytes <= 0xffffu)
                 && (uint64_t(pool_parts) * 2ull * 4ull * sh_row_bytes <= uint64_t(wt_bytes));
             auto init_fn = [&](unsigned part, unsigned parts) {
                 const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
                 if (t0 >= t1) return;
-                const int nv = int(H / 32);
+                const int nv = int(slice_H / 32);
                 if (init_udma) {
                     const uint64_t blk_bytes = 4ull * sh_row_bytes;
                     unsigned char *const stg_base = vtcm + wt_off + uint64_t(part) * 2ull * blk_bytes;
@@ -2986,15 +3039,15 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     }
                     return;
                 }
-                const uint64_t rbytes = uint64_t(H) * 4u;
+                const uint64_t rbytes = uint64_t(slice_H) * 4u;
                 const uint64_t fcfg = (rbytes << 32) | (rbytes << 16) | 1u;
-                if (t0 < t1 && rbytes <= 0xffff) Q6_l2fetch_AP(const_cast<float *>(shared_base + t0 * H), fcfg);
-                if (t0 + 1 < t1 && rbytes <= 0xffff) Q6_l2fetch_AP(const_cast<float *>(shared_base + (t0 + 1) * H), fcfg);
+                if (t0 < t1 && rbytes <= 0xffff) Q6_l2fetch_AP(const_cast<float *>(shared_base + t0 * H + col_base), fcfg);
+                if (t0 + 1 < t1 && rbytes <= 0xffff) Q6_l2fetch_AP(const_cast<float *>(shared_base + (t0 + 1) * H + col_base), fcfg);
                 for (int64_t t = t0; t < t1; ++t) {
-                    if (t + 2 < t1 && rbytes <= 0xffff) Q6_l2fetch_AP(const_cast<float *>(shared_base + (t + 2) * H), fcfg);
+                    if (t + 2 < t1 && rbytes <= 0xffff) Q6_l2fetch_AP(const_cast<float *>(shared_base + (t + 2) * H + col_base), fcfg);
                     const HVX_Vector ws = hvx_splat_sf(s.shared_weight[t]);
-                    float *__restrict dst = out_in_vtcm ? (out_vtcm + t * H) : out_rows[t];
-                    const float *__restrict src = shared_base + t * H;
+                    float *__restrict dst = out_in_vtcm ? (out_vtcm + t * slice_H) : (out_rows[t] + col_base);
+                    const float *__restrict src = shared_base + t * H + col_base;
                     if (!((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 127)) {
                         const HVX_Vector *__restrict sv = reinterpret_cast<const HVX_Vector *>(src);
                         HVX_Vector *__restrict dv = reinterpret_cast<HVX_Vector *>(dst);
@@ -3024,7 +3077,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 ++b1;
             }
             const int b_cnt = b1 - b0;
-            const int64_t dn_groups = dn_panels / panel_batch;
+            const int64_t dn_groups = slice_dn_groups;
             const int64_t total_chunks = int64_t(b_cnt) * dn_groups * chunks_panel;
 
             // Step 2a: Direct 4-deep 32 KB linear UDMA of pre-packed FP16 HMX tiles straight into vtcm + act_off,
@@ -3096,14 +3149,14 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                             if (scale0) {
                                 _Float16 h0; memcpy(&h0, &h0_bits, 2);
                                 const float sc0 = float(h0) * (1.0f / 16.0f);
-                                s.slot_weight[slots_e[2 * p + 0]] *= sc0;
+                                if (hs == 0) s.slot_weight[slots_e[2 * p + 0]] *= sc0;
                                 const _Float16 ih0 = static_cast<_Float16>(1.0f / sc0);
                                 memcpy(&inv0_u, &ih0, 2);
                             }
                             if (scale1) {
                                 _Float16 h1; memcpy(&h1, &h1_bits, 2);
                                 const float sc1 = float(h1) * (1.0f / 16.0f);
-                                s.slot_weight[slots_e[2 * p + 1]] *= sc1;
+                                if (hs == 0) s.slot_weight[slots_e[2 * p + 1]] *= sc1;
                                 const _Float16 ih1 = static_cast<_Float16>(1.0f / sc1);
                                 memcpy(&inv1_u, &ih1, 2);
                             }
@@ -3126,7 +3179,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 const int64_t ck = g % chunks_panel;
                 const int64_t grp = g / chunks_panel;
                 const int bi = b0 + int(grp / dn_groups);
-                const int64_t p = (grp % dn_groups) * panel_batch;
+                const int64_t p = (grp_start + (grp % dn_groups)) * panel_batch;
                 return down_stack + (int64_t(active[bi].expert) * H + p * 32) * down_row + ck * udma_unit;
             };
 
@@ -3183,12 +3236,13 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 const int32_t *__restrict slots_e = s.expert_slots + s.expert_start[it.expert];
                 const int32_t nr = s.expert_start[it.expert + 1] - s.expert_start[it.expert];
                 const int64_t col_off = int64_t(it.panel) * 32;
+                const int64_t col_off_vtcm = col_off - col_base;
                 if (panel_batch == 4) {
                     const auto *__restrict tile1 = tile0 + 16;
                     const auto *__restrict tile2 = tile0 + 32;
                     const auto *__restrict tile3 = tile0 + 48;
                     if (out_in_vtcm) {
-                        float *const base_o = out_vtcm + col_off;
+                        float *const base_o = out_vtcm + col_off_vtcm;
                         for (int v = 0; v < 16; ++v) {
                             const int32_t r0 = it.rt * 32 + 2 * v;
                             if (r0 >= nr) break;
@@ -3199,13 +3253,13 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                             {
                                 const int32_t sl0 = slots_e[r0];
                                 const float w0 = s.slot_weight[sl0];
-                                HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl0) * H);
+                                HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl0) * slice_H);
                                 acc_quad_vtcm(o, Q6_V_lo_W(sf0), Q6_V_lo_W(sf1), Q6_V_lo_W(sf2), Q6_V_lo_W(sf3), w0, f32_bits(w0));
                             }
                             if (r0 + 1 < nr) {
                                 const int32_t sl1 = slots_e[r0 + 1];
                                 const float w1 = s.slot_weight[sl1];
-                                HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl1) * H);
+                                HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl1) * slice_H);
                                 acc_quad_vtcm(o, Q6_V_hi_W(sf0), Q6_V_hi_W(sf1), Q6_V_hi_W(sf2), Q6_V_hi_W(sf3), w1, f32_bits(w1));
                             }
                         }
@@ -3240,7 +3294,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 } else if (panel_batch == 2) {
                     const auto *__restrict tile1 = tile0 + 16;
                     if (out_in_vtcm) {
-                        float *const base_o = out_vtcm + col_off;
+                        float *const base_o = out_vtcm + col_off_vtcm;
                         for (int v = 0; v < 16; ++v) {
                             const int32_t r0 = it.rt * 32 + 2 * v;
                             if (r0 >= nr) break;
@@ -3249,13 +3303,13 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                             {
                                 const int32_t sl0 = slots_e[r0];
                                 const float w0 = s.slot_weight[sl0];
-                                HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl0) * H);
+                                HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl0) * slice_H);
                                 acc_pair_vtcm(o, Q6_V_lo_W(sf0), Q6_V_lo_W(sf1), w0, f32_bits(w0));
                             }
                             if (r0 + 1 < nr) {
                                 const int32_t sl1 = slots_e[r0 + 1];
                                 const float w1 = s.slot_weight[sl1];
-                                HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl1) * H);
+                                HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl1) * slice_H);
                                 acc_pair_vtcm(o, Q6_V_hi_W(sf0), Q6_V_hi_W(sf1), w1, f32_bits(w1));
                             }
                         }
@@ -3284,14 +3338,14 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         }
                     }
                 } else if (out_in_vtcm) {
-                    float *const base_o = out_vtcm + col_off;
+                    float *const base_o = out_vtcm + col_off_vtcm;
                     for (int v = 0; v < 16; ++v) {
                         const int32_t r0 = it.rt * 32 + 2 * v;
                         if (r0 >= nr) break;
                         const HVX_VectorPair sf = Q6_Wsf_vcvt_Vhf(tile0[v]);
                         {
                             const int32_t sl0 = slots_e[r0];
-                            HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl0) * H);
+                            HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl0) * slice_H);
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                             *o = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
                                 Q6_Vqf32_vmpy_VsfRsf(Q6_V_lo_W(sf), f32_bits(s.slot_weight[sl0])), *o));
@@ -3302,7 +3356,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         }
                         if (r0 + 1 < nr) {
                             const int32_t sl1 = slots_e[r0 + 1];
-                            HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl1) * H);
+                            HVX_Vector *o = reinterpret_cast<HVX_Vector *>(base_o + slot_tok(sl1) * slice_H);
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                             *o = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(
                                 Q6_Vqf32_vmpy_VsfRsf(Q6_V_hi_W(sf), f32_bits(s.slot_weight[sl1])), *o));
@@ -3378,7 +3432,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                                 w_off[ck] = wt_off + (w * buffers + (idx % buffers)) * chunk_bytes;
                             }
                             const int64_t g1_cur = g;
-                            const int64_t p0 = grp * panel_batch;
+                            const int64_t p0 = (grp_start + grp) * panel_batch;
                             const unsigned ow = unsigned(grp % n_dn_owners);
                             moe_hmx_dn_queue &q = queues[ow];
                             for (int32_t rt = 0; rt < ae.n_rt; ++rt) {
@@ -3457,14 +3511,8 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             b0 = b1;
         }
 
-        // Stream final FP32 outputs from VTCM to out_rows once in parallel (UDMA when contiguous & T>=64, else plain HVX stores)
+        // Stream final FP32 outputs from VTCM to out_rows once in parallel (UDMA when contiguous & single-slice, else plain HVX stores)
         if (out_in_vtcm) {
-            bool contig_out = (T >= 64) && (uint64_t(H) * 4ull * 4ull <= 0xffffu);
-            if (contig_out) {
-                for (int64_t t = 1; t < T; ++t) {
-                    if (out_rows[t] != out_rows[0] + t * H) { contig_out = false; break; }
-                }
-            }
             auto copy_out = [&](unsigned part, unsigned parts) {
                 const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
                 if (t0 >= t1) return;
@@ -3483,10 +3531,10 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         udma_wait(pend[i & 3]);
                     return;
                 }
-                const int nv = int(H / 32);
+                const int nv = int(slice_H / 32);
                 for (int64_t t = t0; t < t1; ++t) {
-                    const HVX_Vector *__restrict src = reinterpret_cast<const HVX_Vector *>(out_vtcm + t * H);
-                    float *__restrict dst = out_rows[t];
+                    const HVX_Vector *__restrict src = reinterpret_cast<const HVX_Vector *>(out_vtcm + t * slice_H);
+                    float *__restrict dst = out_rows[t] + col_base;
                     if (!(reinterpret_cast<uintptr_t>(dst) & 127)) {
                         HVX_Vector *__restrict d = reinterpret_cast<HVX_Vector *>(dst);
                         for (int i = 0; i < nv; ++i) d[i] = src[i];
@@ -3498,6 +3546,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             uint64_t tc0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(copy_out) *>(o))(p, ps); }, &copy_out);
             g_moe_hmx_stats.init_us += HAP_perf_get_time_us() - tc0;
+        }
         }
     }
 

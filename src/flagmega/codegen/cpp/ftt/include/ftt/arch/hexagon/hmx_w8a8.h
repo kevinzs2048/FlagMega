@@ -3874,7 +3874,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_dispatch(
     hmx_epilogue_t &ep = g_hmx_epilogue;
     const bool use_ep = ep.armed && !base_b && !panel_out && ep.mm_out == out && ep.rows == M
                         && ep.cols == rows && out_stride == rows
-                        && (!ep.row_stats || (M <= 512 && rows / q8_0_panel_rows <= 256));
+                        && (!ep.row_stats || (M <= 2048 && rows / q8_0_panel_rows <= 256));
     const float *const ep_res = use_ep ? ep.residual : nullptr;
     float *const ep_dst = use_ep ? ep.dst : nullptr;
     const bool ep_stats = use_ep && ep.row_stats;
@@ -3898,25 +3898,28 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_dispatch(
         g_fp16_out_arm = false;
         const bool is_glu_fp16_in = (!base_b) && use_fwht && contiguous && saved_glu.valid
                                     && saved_glu.ptr == sources[0] && saved_glu.M == M && saved_glu.K == K;
-        const int64_t M0 = (M / 128) * 64;
-        const int64_t M1 = M - M0;
-        if (is_glu_fp16_in) g_glu_fp16_fwht = {sources[0], M0, K, true};
-        else g_glu_fp16_fwht.valid = false;
-        float stats0[512];
-        if (M0 <= 512 && run_once(sources, contiguous, M0, out, ep_res, ep_dst, ep_stats)) {
-            if (use_ep && ep_stats)
-                for (int64_t r = 0; r < M0; ++r) stats0[r] = g_row_stats[r];
-            const float *m1_fp16_ptr = reinterpret_cast<const float *>(reinterpret_cast<const _Float16 *>(sources[0]) + M0 * K);
-            const float *const *m1_srcs = is_glu_fp16_in ? &m1_fp16_ptr : (sources + M0);
-            if (is_glu_fp16_in) g_glu_fp16_fwht = {m1_fp16_ptr, M1, K, true};
-            else g_glu_fp16_fwht.valid = false;
-            if (run_once(m1_srcs, contiguous, M1, out + M0 * out_stride,
-                         use_ep ? ep_res + M0 * out_stride : nullptr,
-                         use_ep ? ep_dst + M0 * out_stride : nullptr, ep_stats)) {
-                if (use_ep && ep_stats) {
-                    for (int64_t r = M1 - 1; r >= 0; --r) g_row_stats[M0 + r] = g_row_stats[r];
-                    for (int64_t r = 0; r < M0; ++r) g_row_stats[r] = stats0[r];
+        // Split M into power-of-2 / 64-aligned pieces (e.g. 2048 -> 4x512 or 2x1024) until VTCM fits.
+        for (int64_t chunk = (M / 128) * 64; chunk >= 64 && !ok; chunk = (chunk / 128) * 64) {
+            if (M % chunk != 0) continue;
+            alignas(64) static float s_split_stats[2048];
+            bool all_ok = true;
+            for (int64_t off = 0; off < M; off += chunk) {
+                const float *m_fp16_ptr = reinterpret_cast<const float *>(reinterpret_cast<const _Float16 *>(sources[0]) + off * K);
+                const float *const *m_srcs = is_glu_fp16_in ? &m_fp16_ptr : (sources + off);
+                if (is_glu_fp16_in) g_glu_fp16_fwht = {m_fp16_ptr, chunk, K, true};
+                else g_glu_fp16_fwht.valid = false;
+                if (!run_once(m_srcs, contiguous, chunk, out + off * out_stride,
+                              use_ep ? ep_res + off * out_stride : nullptr,
+                              use_ep ? ep_dst + off * out_stride : nullptr, ep_stats)) {
+                    all_ok = false;
+                    break;
                 }
+                if (use_ep && ep_stats)
+                    for (int64_t r = 0; r < chunk; ++r) s_split_stats[off + r] = g_row_stats[r];
+            }
+            if (all_ok) {
+                if (use_ep && ep_stats)
+                    for (int64_t r = 0; r < M; ++r) g_row_stats[r] = s_split_stats[r];
                 ok = true;
             }
         }
@@ -4463,8 +4466,10 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
     const uint32_t slot_bytes = 2 * quad_aligned;  // lhs + rhs per buffer
     const uint32_t stage_per_part = 2 * slot_bytes;
     const uint32_t stage_total = pool_parts * stage_per_part;
-    if (quad_bytes > 0x00ffffffu || act_bytes + da_bytes + stage_total > hmx_vtcm_bytes)
+    if (quad_bytes > 0x00ffffffu || stage_total > hmx_vtcm_bytes)
         return false;
+    const bool do_w8a8 = (act_bytes + da_bytes + stage_total <= hmx_vtcm_bytes);
+    const bool do_skip_ddr = skip_ddr_write && do_w8a8;
 
     unsigned char *vtcm = hmx_acquire();
     if (!vtcm) return false;
@@ -4480,7 +4485,7 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
     const bool use_bypass = (uint64_t(M) * uint64_t(N) * 4u >= 2u * 1024u * 1024u);
     const void *lhs_src = lhs;
     bool use_bypass_lhs = use_bypass;
-    if (lhs_fp16 && !skip_ddr_write && lhs == dst) {
+    if (lhs_fp16 && !do_skip_ddr && lhs == dst) {
         // Avoid parallel in-place FP16->FP32 expansion overwriting unread FP16 rows.
         ddr_bypass_ensure_hvx_readable(lhs, lhs_total_bytes);
         unsigned char *snap = reinterpret_cast<unsigned char *>(row_scratch(0, (lhs_total_bytes + 3u) / 4u));
@@ -4558,7 +4563,7 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
                         mr = Q6_Vsf_vmax_VsfVsf(mr, Q6_V_vand_VV(y1, sign_mask));
                         lv[k + 0] = y0;
                         lv[k + 1] = y1;
-                        if (!skip_ddr_write) {
+                        if (!do_skip_ddr) {
                             const int64_t off = int64_t(k) * 32;
                             if (use_nt) {
                                 hvx_store_nt_aligned(dr + off, y0, q_all);
@@ -4588,7 +4593,7 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
                     mr = Q6_Vsf_vmax_VsfVsf(mr, Q6_V_vand_VV(y1, sign_mask));
                     lv[kt + 0] = y0;
                     lv[kt + 1] = y1;
-                    if (!skip_ddr_write) {
+                    if (!do_skip_ddr) {
                         const int64_t off = int64_t(kt) * 32;
                         if (use_nt) {
                             hvx_store_nt_aligned(dr + off, y0, q_all);
@@ -4601,17 +4606,22 @@ __attribute__((noinline)) inline bool elementwise_gate_w8a8_handoff_impl(
                 }
                 mx[r] = mr;
             }
-            if (skip_ddr_write) kq_write_sig_quad_rows(dst, M, N, q, total_quads, lb0, lb0 + 3 * N);
-            uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
-            kq_quantize_act_quad_groups(tile_row_base, vtcm_da, M, r0,
-                lb0, lb0 + N, lb0 + 2 * N, lb0 + 3 * N,
-                rg, n_k_tiles, n_groups, use_fwht, true, mx[0], mx[1], mx[2], mx[3]);
+            if (do_skip_ddr) kq_write_sig_quad_rows(dst, M, N, q, total_quads, lb0, lb0 + 3 * N);
+            if (do_w8a8) {
+                uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
+                kq_quantize_act_quad_groups(tile_row_base, vtcm_da, M, r0,
+                    lb0, lb0 + N, lb0 + 2 * N, lb0 + 3 * N,
+                    rg, n_k_tiles, n_groups, use_fwht, true, mx[0], mx[1], mx[2], mx[3]);
+            }
         }
     };
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(worker) *>(o))(p, ps); }, &worker);
 
-    if (!skip_ddr_write) ddr_bypass_drop_overlap(dst, uint64_t(M) * uint64_t(N) * 4u);
-    g_kq_act_cache = {g_hmx_acquire_gen, dst, M, N, use_fwht, kq_quick_sig_contig(dst, M, N), true};
+    if (!do_skip_ddr) ddr_bypass_drop_overlap(dst, uint64_t(M) * uint64_t(N) * 4u);
+    if (do_w8a8)
+        g_kq_act_cache = {g_hmx_acquire_gen, dst, M, N, use_fwht, kq_quick_sig_contig(dst, M, N), true};
+    else
+        g_kq_act_cache.valid = false;
     g_act_handoff.valid = false;
     hmx_release();
     return true;
@@ -4641,8 +4651,10 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
     const uint32_t slot_bytes = 2 * quad_aligned;  // x + z per buffer
     const uint32_t stage_per_part = 2 * slot_bytes;
     const uint32_t stage_total = pool_parts * stage_per_part;
-    if (quad_bytes > 0x00ffffffu || act_bytes + da_bytes + stage_total > hmx_vtcm_bytes)
+    if (quad_bytes > 0x00ffffffu || stage_total > hmx_vtcm_bytes)
         return false;
+    const bool do_w8a8 = (act_bytes + da_bytes + stage_total <= hmx_vtcm_bytes);
+    const bool do_skip_ddr = skip_ddr_write && do_w8a8;
 
     unsigned char *vtcm = hmx_acquire();
     if (!vtcm) return false;
@@ -4661,7 +4673,7 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
     const bool use_bypass = (x_total_bytes >= 2u * 1024u * 1024u) || (z_total_bytes >= 2u * 1024u * 1024u);
     const void *x_src = rows;
     bool use_bypass_x = use_bypass;
-    if (x_fp16 && !skip_ddr_write) {
+    if (x_fp16 && !do_skip_ddr) {
         // Parallel in-place FP16->FP32 expansion into `rows` would overwrite unread FP16 rows across threads.
         ddr_bypass_ensure_hvx_readable(rows, x_total_bytes);
         unsigned char *snap = reinterpret_cast<unsigned char *>(row_scratch(0, (x_total_bytes + 3u) / 4u));
@@ -4684,7 +4696,7 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
     const uint32_t total_quads = n_row_tiles_64 * 16;
     constexpr int vectors = ValueDim / 32;
     constexpr int vectors_h = ValueDim / 64;
-    const bool fast_fp16 = x_fp16 && z_fp16 && !use_fwht && skip_ddr_write && (heads <= 32) && (n_groups == 1u);
+    const bool fast_fp16 = x_fp16 && z_fp16 && !use_fwht && do_skip_ddr && (heads <= 32) && (n_groups == 1u);
 
     auto worker = [&](unsigned part, unsigned parts) {
         const uint32_t q_begin = total_quads * part / parts;
@@ -4960,7 +4972,7 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
                         mr = Q6_Vsf_vmax_VsfVsf(mr, Q6_V_vand_VV(y1, sign_mask));
                         xv_row[kb + k] = y0;
                         xv_row[kb + k + 1] = y1;
-                        if (!skip_ddr_write) {
+                        if (!do_skip_ddr) {
                             const int64_t off = int64_t(kb + k) * 32;
                             if (use_nt) {
                                 hvx_store_nt_aligned(dr + off, y0, q_all);
@@ -4974,17 +4986,22 @@ __attribute__((noinline)) inline bool gdn_norm_gate_w8a8_handoff_impl(
                 }
                 mx[r] = mr;
             }
-            if (skip_ddr_write) kq_write_sig_quad_rows(rows, tokens, N, q, total_quads, xb0, xb0 + 3 * N);
-            uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
-            kq_quantize_act_quad_groups(tile_row_base, vtcm_da, tokens, r0,
-                xb0, xb0 + N, xb0 + 2 * N, xb0 + 3 * N,
-                rg, n_k_tiles, n_groups, use_fwht, true, mx[0], mx[1], mx[2], mx[3]);
+            if (do_skip_ddr) kq_write_sig_quad_rows(rows, tokens, N, q, total_quads, xb0, xb0 + 3 * N);
+            if (do_w8a8) {
+                uint8_t *tile_row_base = vtcm_act + size_t(rt) * n_k_tiles * ACT_TILE_BYTES;
+                kq_quantize_act_quad_groups(tile_row_base, vtcm_da, tokens, r0,
+                    xb0, xb0 + N, xb0 + 2 * N, xb0 + 3 * N,
+                    rg, n_k_tiles, n_groups, use_fwht, true, mx[0], mx[1], mx[2], mx[3]);
+            }
         }
     };
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(worker) *>(o))(p, ps); }, &worker);
 
-    if (!skip_ddr_write) ddr_bypass_drop_overlap(rows, uint64_t(tokens) * uint64_t(N) * 4u);
-    g_kq_act_cache = {g_hmx_acquire_gen, rows, tokens, N, use_fwht, kq_quick_sig_contig(rows, tokens, N), true};
+    if (!do_skip_ddr) ddr_bypass_drop_overlap(rows, uint64_t(tokens) * uint64_t(N) * 4u);
+    if (do_w8a8)
+        g_kq_act_cache = {g_hmx_acquire_gen, rows, tokens, N, use_fwht, kq_quick_sig_contig(rows, tokens, N), true};
+    else
+        g_kq_act_cache.valid = false;
     g_act_handoff.valid = false;
     hmx_release();
     return true;

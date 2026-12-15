@@ -12,11 +12,12 @@
 import re, sys, shutil
 from pathlib import Path
 
-def chunks_of(reloc):
+def chunks_of(reloc, max_chunk_bytes=0):
     """The chunk manifest (written to chunks-s<i>.txt, read by the provider as <part>/assets/chunks.txt): cuts at
-    every layer start, the end of the last layer, both ends of every non-layer weight (output_norm, token_embd: each
-    its own chunk, since another ggml context may hold it), and the padded end. A chunk without a weight holds only
-    FlagMega's derived constants and stays the provider's; weight chunks are allocated by ggml."""
+    every layer start (or coalesces adjacent layers within max_chunk_bytes when > 0), the end of the last layer,
+    both ends of every non-layer weight (output_norm, token_embd: each its own chunk, since another ggml context
+    may hold it), and the padded end. A chunk without a weight holds only FlagMega's derived constants and stays
+    the provider's; weight chunks are allocated by ggml."""
     ents = [l.split() for l in open(reloc)]
     layers, cuts, total = {}, {0}, 0
     for o, n, name in ents:
@@ -30,7 +31,22 @@ def chunks_of(reloc):
             cuts |= {o, o + n}
     total = (total + 4095) & ~4095
     spans = sorted(layers.values())
-    cuts |= {lo for lo, _ in spans} | {spans[-1][1], total}
+    if spans:
+        if max_chunk_bytes and max_chunk_bytes > 0:
+            fixed = sorted(cuts)
+            cur_lo = None
+            for lo, hi in spans:
+                if cur_lo is None:
+                    cuts.add(lo)
+                    cur_lo = lo
+                elif hi - cur_lo > max_chunk_bytes or any(cur_lo < c < hi for c in fixed):
+                    cuts.add(lo)
+                    cur_lo = lo
+            cuts |= {spans[-1][1], total}
+        else:
+            cuts |= {lo for lo, _ in spans} | {spans[-1][1], total}
+    else:
+        cuts.add(total)
     cuts = sorted(c for c in cuts if c <= total)
     chunks = [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
     # The head (the programs' rdata argument) holds no weight: empty when a weight starts the image (a prefix

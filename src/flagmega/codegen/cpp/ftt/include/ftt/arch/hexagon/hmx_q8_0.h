@@ -710,7 +710,7 @@ inline bool hmx_rows_run(SourceAt source_at, const unsigned char *base, const un
 // an output ring; every other thread stores ring tiles in order (split store), the GLU's gate tiles through
 // a SiLU stage buffer. The consumer does no HVX store work.
 constexpr unsigned hmx2_producers = pool_workers;
-constexpr unsigned hmx2_max_row_tiles = 16;
+constexpr unsigned hmx2_max_row_tiles = 64;
 #ifndef FTT_HMX2_RING_PANELS
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
 #define FTT_HMX2_RING_PANELS 4
@@ -757,7 +757,7 @@ struct hmx2_call {
 inline hmx2_call g_hmx2;
 alignas(128) inline float g_hmx2_stage[hmx2_stage_pairs * hmx2_max_row_tiles * 1024];
 // Per-thread lock-free qf32 partial square-sum vectors (zero false sharing, zero horizontal reductions in hmx2_store!).
-alignas(128) inline HVX_Vector g_hmx2_part_sq[pool_parts][512];
+alignas(128) inline HVX_Vector g_hmx2_part_sq[pool_parts][2048];
 
 inline void hmx2_store_row(float *dst, HVX_Vector v) {
 #if defined(FTT_HMX2_PLAIN_STORE)
@@ -1282,7 +1282,7 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
     ho.consume = ho.produce = false;
     hmx_epilogue_t &ep = g_hmx_epilogue;
     const bool use_ep = ep.armed && !base_b && !panel_out && ep.mm_out == out && ep.rows == M && ep.cols == rows
-                        && out_stride == rows && (!ep.row_stats || (M <= 512 && rows / q8_0_panel_rows <= 256));
+                        && out_stride == rows && (!ep.row_stats || (M <= 2048 && rows / q8_0_panel_rows <= 256));
     const float *const ep_res = use_ep ? ep.residual : nullptr;
     float *const ep_dst = use_ep ? ep.dst : nullptr;
     // Row square sums in the epilogue are accumulated per pool part, and tiles go to parts by a CAS race
@@ -1349,7 +1349,7 @@ inline bool hmx2_rows_run(SourceAt source_at, const unsigned char *base, const u
 #ifndef FTT_HMX2_UDMA_ROWS
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
 // On v79/v81, UDMA streams DDR weights at ~129 GB/s vs ~31 GB/s via L2 cache: keep UDMA active up to M=512.
-#define FTT_HMX2_UDMA_ROWS 512
+#define FTT_HMX2_UDMA_ROWS 2048
 #else
 #define FTT_HMX2_UDMA_ROWS 64
 #endif

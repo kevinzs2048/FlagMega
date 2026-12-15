@@ -156,7 +156,7 @@ class HexagonV73Machine(_AmdRdnaMachine):
         # VTCM is `shared`), so allow up to 256 MiB for PF512 wide-stream models (e.g. HC=4 Qwen4)
         # while first-fit still allocates only exact peak bytes (~48 MiB for PF256, ~96 MiB for PF512).
         spaces = tuple(
-            _replace(ms, maximum_bytes=256 * 1024 * 1024) if ms.name == "block_local_data" else ms
+            _replace(ms, maximum_bytes=512 * 1024 * 1024) if ms.name == "block_local_data" else ms
             for ms in opts.memory_spaces
         )
         return _replace(opts, memory_spaces=spaces)
