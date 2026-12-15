@@ -2035,15 +2035,111 @@ inline void phase_a_c64(const prep_args &pa, float *state_base, uint8_t *sarea, 
     }
 }
 
+__attribute__((noinline)) inline void phase_c_c64_fp32_fallback(
+    const head_tiles_c64 &T, const head_tiles_c64 &QK, const head_gates_c64 &hg,
+    bool rank1_ok, const float *e_pos, HVX_Vector e_neg0, HVX_Vector e_neg1,
+    HVX_Vector G0, HVX_Vector G1, uint16_t *a_hf) {
+    alignas(128) int32_t lanes_b[32];
+    for (int i = 0; i < 32; ++i) lanes_b[i] = i;
+    const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b);
+    const HVX_Vector zero = Q6_V_vzero(), floor_arg = hvx_f32(-87.0f);
+    auto *a_hf_v = reinterpret_cast<HVX_Vector *>(a_hf);
+    // 1) Block (0,0): mq_00 + A_00 -> T_00
+    for (unsigned q = 0; q < 16; q += 2) {
+        const HVX_VectorPair wq0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko)[q]);
+        const HVX_VectorPair wk0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko)[q]);
+        const HVX_VectorPair wq1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko)[q + 1]);
+        const HVX_VectorPair wk1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko)[q + 1]);
+        const unsigned t0 = 2 * q;
+        HVX_Vector ex[4];
+        if (rank1_ok) {
+            for (unsigned k = 0; k < 4; ++k) ex[k] = vmul(e_neg0, hvx_f32(e_pos[t0 + k]));
+        } else {
+            for (unsigned k = 0; k < 4; ++k) ex[k] = Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[t0 + k]), G0), floor_arg);
+            hvx_exp_n(ex);
+        }
+        const HVX_Vector qv[4] = {Q6_V_lo_W(wq0), Q6_V_hi_W(wq0), Q6_V_lo_W(wq1), Q6_V_hi_W(wq1)};
+        const HVX_Vector kv[4] = {Q6_V_lo_W(wk0), Q6_V_hi_W(wk0), Q6_V_lo_W(wk1), Q6_V_hi_W(wk1)};
+        HVX_Vector mq[4], ar[4];
+        for (unsigned k = 0; k < 4; ++k) {
+            const unsigned t = t0 + k;
+            const HVX_Vector m = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(t)), zero, ex[k]);
+            mq[k] = vmul(m, qv[k]);
+            const HVX_Vector arow = vmul(vmul(m, kv[k]), hvx_f32(hg.bb[t]));
+            ar[k] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(int(t) - 1)), zero, arow);
+        }
+        reinterpret_cast<HVX_Vector *>(T.mq)[q] = pack(mq[0], mq[1]);
+        reinterpret_cast<HVX_Vector *>(T.mq)[q + 1] = pack(mq[2], mq[3]);
+        a_hf_v[q] = Q6_Vh_vdeal_Vh(pack(ar[0], ar[1]));
+        a_hf_v[q + 1] = Q6_Vh_vdeal_Vh(pack(ar[2], ar[3]));
+    }
+    solve_tri32_c64_hf(a_hf, T.Tmat + 0 * TILE);
+
+    // 2) Block (1,1): mq_11 + A_11 -> T_11
+    for (unsigned q = 0; q < 16; q += 2) {
+        const HVX_VectorPair wq0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko + 2 * TILE)[q]);
+        const HVX_VectorPair wk0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko + 2 * TILE)[q]);
+        const HVX_VectorPair wq1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko + 2 * TILE)[q + 1]);
+        const HVX_VectorPair wk1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko + 2 * TILE)[q + 1]);
+        const unsigned tl0 = 2 * q;
+        HVX_Vector ex[4];
+        if (rank1_ok) {
+            for (unsigned k = 0; k < 4; ++k) ex[k] = vmul(e_neg1, hvx_f32(e_pos[32 + tl0 + k]));
+        } else {
+            for (unsigned k = 0; k < 4; ++k) ex[k] = Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[32 + tl0 + k]), G1), floor_arg);
+            hvx_exp_n(ex);
+        }
+        const HVX_Vector qv[4] = {Q6_V_lo_W(wq0), Q6_V_hi_W(wq0), Q6_V_lo_W(wq1), Q6_V_hi_W(wq1)};
+        const HVX_Vector kv[4] = {Q6_V_lo_W(wk0), Q6_V_hi_W(wk0), Q6_V_lo_W(wk1), Q6_V_hi_W(wk1)};
+        HVX_Vector mq[4], ar[4];
+        for (unsigned k = 0; k < 4; ++k) {
+            const unsigned tl = tl0 + k;
+            const HVX_Vector m = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(tl)), zero, ex[k]);
+            mq[k] = vmul(m, qv[k]);
+            const HVX_Vector arow = vmul(vmul(m, kv[k]), hvx_f32(hg.bb[32 + tl]));
+            ar[k] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(int(tl) - 1)), zero, arow);
+        }
+        reinterpret_cast<HVX_Vector *>(T.mq + 2 * TILE)[q] = pack(mq[0], mq[1]);
+        reinterpret_cast<HVX_Vector *>(T.mq + 2 * TILE)[q + 1] = pack(mq[2], mq[3]);
+        a_hf_v[q] = Q6_Vh_vdeal_Vh(pack(ar[0], ar[1]));
+        a_hf_v[q + 1] = Q6_Vh_vdeal_Vh(pack(ar[2], ar[3]));
+    }
+    solve_tri32_c64_hf(a_hf, T.Tmat + 2 * TILE);
+
+    // 3) Block (1,0): strictly lower -> mq_10 & -A_10
+    for (unsigned q = 0; q < 16; q += 2) {
+        const HVX_VectorPair wq0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko + 1 * TILE)[q]);
+        const HVX_VectorPair wk0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko + 1 * TILE)[q]);
+        const HVX_VectorPair wq1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko + 1 * TILE)[q + 1]);
+        const HVX_VectorPair wk1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko + 1 * TILE)[q + 1]);
+        const unsigned tl0 = 2 * q;
+        HVX_Vector ex[4];
+        if (rank1_ok) {
+            for (unsigned k = 0; k < 4; ++k) ex[k] = vmul(e_neg0, hvx_f32(e_pos[32 + tl0 + k]));
+        } else {
+            for (unsigned k = 0; k < 4; ++k) ex[k] = Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[32 + tl0 + k]), G0), floor_arg);
+            hvx_exp_n(ex);
+        }
+        const HVX_Vector qv[4] = {Q6_V_lo_W(wq0), Q6_V_hi_W(wq0), Q6_V_lo_W(wq1), Q6_V_hi_W(wq1)};
+        const HVX_Vector kv[4] = {Q6_V_lo_W(wk0), Q6_V_hi_W(wk0), Q6_V_lo_W(wk1), Q6_V_hi_W(wk1)};
+        HVX_Vector mq[4], na[4];
+        for (unsigned k = 0; k < 4; ++k) {
+            mq[k] = vmul(ex[k], qv[k]);
+            na[k] = vmul(vmul(ex[k], kv[k]), hvx_f32(-hg.bb[32 + tl0 + k]));
+        }
+        reinterpret_cast<HVX_Vector *>(T.mq + 1 * TILE)[q] = pack(mq[0], mq[1]);
+        reinterpret_cast<HVX_Vector *>(T.mq + 1 * TILE)[q + 1] = pack(mq[2], mq[3]);
+        reinterpret_cast<HVX_Vector *>(T.Tmat + 3 * TILE)[q] = pack(na[0], na[1]);
+        reinterpret_cast<HVX_Vector *>(T.Tmat + 3 * TILE)[q + 1] = pack(na[2], na[3]);
+    }
+}
+
 inline void phase_c_c64(uint8_t *work, uint8_t *vbuf_base, unsigned s, unsigned qk_s,
                         const head_gates_c64 *hg_base = nullptr) {
     const head_tiles_c64 T = tiles_of_c64(work, s);
     const head_tiles_c64 QK = (qk_s == s) ? T : tiles_of_c64(work, qk_s);
     const head_gates_c64 &hg = hg_base ? hg_base[s] : g_head_gates_c64[s];
-    alignas(128) int32_t lanes_b[32];
-    for (int i = 0; i < 32; ++i) lanes_b[i] = i;
-    const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b);
-    const HVX_Vector zero = Q6_V_vzero(), one = hvx_f32(1.0f), floor_arg = hvx_f32(-87.0f);
+    const HVX_Vector zero = Q6_V_vzero();
     const HVX_Vector G0 = *reinterpret_cast<const HVX_Vector *>(hg.g);
     const HVX_Vector G1 = *reinterpret_cast<const HVX_Vector *>(hg.g + 32);
 
@@ -2138,94 +2234,7 @@ inline void phase_c_c64(uint8_t *work, uint8_t *vbuf_base, unsigned s, unsigned 
             na1_v[q] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(e_neg0_hf, neb), kk1_v[q]));
         }
     } else {
-    // 1) Block (0,0): mq_00 + A_00 -> T_00 (direct FP16 rows into a_hf -> 4.1x faster solve_tri32_c64_hf!)
-    for (unsigned q = 0; q < 16; q += 2) {
-        const HVX_VectorPair wq0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko)[q]);
-        const HVX_VectorPair wk0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko)[q]);
-        const HVX_VectorPair wq1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko)[q + 1]);
-        const HVX_VectorPair wk1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko)[q + 1]);
-        const unsigned t0 = 2 * q;
-        HVX_Vector ex[4];
-        if (rank1_ok) {
-            for (unsigned k = 0; k < 4; ++k) ex[k] = vmul(e_neg0, hvx_f32(e_pos[t0 + k]));
-        } else {
-            for (unsigned k = 0; k < 4; ++k) ex[k] = Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[t0 + k]), G0), floor_arg);
-            hvx_exp_n(ex);
-        }
-        const HVX_Vector qv[4] = {Q6_V_lo_W(wq0), Q6_V_hi_W(wq0), Q6_V_lo_W(wq1), Q6_V_hi_W(wq1)};
-        const HVX_Vector kv[4] = {Q6_V_lo_W(wk0), Q6_V_hi_W(wk0), Q6_V_lo_W(wk1), Q6_V_hi_W(wk1)};
-        HVX_Vector mq[4], ar[4];
-        for (unsigned k = 0; k < 4; ++k) {
-            const unsigned t = t0 + k;
-            const HVX_Vector m = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(t)), zero, ex[k]);
-            mq[k] = vmul(m, qv[k]);
-            const HVX_Vector arow = vmul(vmul(m, kv[k]), hvx_f32(hg.bb[t]));
-            ar[k] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(int(t) - 1)), zero, arow);
-        }
-        reinterpret_cast<HVX_Vector *>(T.mq)[q] = pack(mq[0], mq[1]);
-        reinterpret_cast<HVX_Vector *>(T.mq)[q + 1] = pack(mq[2], mq[3]);
-        a_hf_v[q] = Q6_Vh_vdeal_Vh(pack(ar[0], ar[1]));
-        a_hf_v[q + 1] = Q6_Vh_vdeal_Vh(pack(ar[2], ar[3]));
-    }
-    solve_tri32_c64_hf(a_hf, T.Tmat + 0 * TILE);
-
-    // 2) Block (1,1): mq_11 + A_11 -> T_11
-    for (unsigned q = 0; q < 16; q += 2) {
-        const HVX_VectorPair wq0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko + 2 * TILE)[q]);
-        const HVX_VectorPair wk0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko + 2 * TILE)[q]);
-        const HVX_VectorPair wq1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko + 2 * TILE)[q + 1]);
-        const HVX_VectorPair wk1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko + 2 * TILE)[q + 1]);
-        const unsigned tl0 = 2 * q;
-        HVX_Vector ex[4];
-        if (rank1_ok) {
-            for (unsigned k = 0; k < 4; ++k) ex[k] = vmul(e_neg1, hvx_f32(e_pos[32 + tl0 + k]));
-        } else {
-            for (unsigned k = 0; k < 4; ++k) ex[k] = Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[32 + tl0 + k]), G1), floor_arg);
-            hvx_exp_n(ex);
-        }
-        const HVX_Vector qv[4] = {Q6_V_lo_W(wq0), Q6_V_hi_W(wq0), Q6_V_lo_W(wq1), Q6_V_hi_W(wq1)};
-        const HVX_Vector kv[4] = {Q6_V_lo_W(wk0), Q6_V_hi_W(wk0), Q6_V_lo_W(wk1), Q6_V_hi_W(wk1)};
-        HVX_Vector mq[4], ar[4];
-        for (unsigned k = 0; k < 4; ++k) {
-            const unsigned tl = tl0 + k;
-            const HVX_Vector m = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(tl)), zero, ex[k]);
-            mq[k] = vmul(m, qv[k]);
-            const HVX_Vector arow = vmul(vmul(m, kv[k]), hvx_f32(hg.bb[32 + tl]));
-            ar[k] = Q6_V_vmux_QVV(Q6_Q_vcmp_gt_VwVw(lanes, Q6_V_vsplat_R(int(tl) - 1)), zero, arow);
-        }
-        reinterpret_cast<HVX_Vector *>(T.mq + 2 * TILE)[q] = pack(mq[0], mq[1]);
-        reinterpret_cast<HVX_Vector *>(T.mq + 2 * TILE)[q + 1] = pack(mq[2], mq[3]);
-        a_hf_v[q] = Q6_Vh_vdeal_Vh(pack(ar[0], ar[1]));
-        a_hf_v[q + 1] = Q6_Vh_vdeal_Vh(pack(ar[2], ar[3]));
-    }
-    solve_tri32_c64_hf(a_hf, T.Tmat + 2 * TILE);
-
-    // 3) Block (1,0): strictly lower (all 32 lanes j < 32 <= 32+tl active, no causal mask!) -> mq_10 & -A_10
-    for (unsigned q = 0; q < 16; q += 2) {
-        const HVX_VectorPair wq0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko + 1 * TILE)[q]);
-        const HVX_VectorPair wk0 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko + 1 * TILE)[q]);
-        const HVX_VectorPair wq1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.qko + 1 * TILE)[q + 1]);
-        const HVX_VectorPair wk1 = Q6_Wsf_vcvt_Vhf(reinterpret_cast<const HVX_Vector *>(QK.kko + 1 * TILE)[q + 1]);
-        const unsigned tl0 = 2 * q;
-        HVX_Vector ex[4];
-        if (rank1_ok) {
-            for (unsigned k = 0; k < 4; ++k) ex[k] = vmul(e_neg0, hvx_f32(e_pos[32 + tl0 + k]));
-        } else {
-            for (unsigned k = 0; k < 4; ++k) ex[k] = Q6_Vsf_vmax_VsfVsf(vsub(hvx_f32(hg.g[32 + tl0 + k]), G0), floor_arg);
-            hvx_exp_n(ex);
-        }
-        const HVX_Vector qv[4] = {Q6_V_lo_W(wq0), Q6_V_hi_W(wq0), Q6_V_lo_W(wq1), Q6_V_hi_W(wq1)};
-        const HVX_Vector kv[4] = {Q6_V_lo_W(wk0), Q6_V_hi_W(wk0), Q6_V_lo_W(wk1), Q6_V_hi_W(wk1)};
-        HVX_Vector mq[4], na[4];
-        for (unsigned k = 0; k < 4; ++k) {
-            mq[k] = vmul(ex[k], qv[k]);
-            na[k] = vmul(vmul(ex[k], kv[k]), hvx_f32(-hg.bb[32 + tl0 + k]));
-        }
-        reinterpret_cast<HVX_Vector *>(T.mq + 1 * TILE)[q] = pack(mq[0], mq[1]);
-        reinterpret_cast<HVX_Vector *>(T.mq + 1 * TILE)[q + 1] = pack(mq[2], mq[3]);
-        reinterpret_cast<HVX_Vector *>(T.Tmat + 3 * TILE)[q] = pack(na[0], na[1]);
-        reinterpret_cast<HVX_Vector *>(T.Tmat + 3 * TILE)[q + 1] = pack(na[2], na[3]);
-    }
+        phase_c_c64_fp32_fallback(T, QK, hg, rank1_ok, e_pos, e_neg0, e_neg1, G0, G1, a_hf);
     }  // end !rank1_hf_ok
 
     // 4) v_prime = diag(beta) * (V - ks), computed directly in qf16 from compact FP16 V (5.6x fewer HVX ops!)

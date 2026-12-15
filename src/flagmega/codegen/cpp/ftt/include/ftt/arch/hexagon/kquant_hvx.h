@@ -1494,7 +1494,7 @@ __attribute__((noinline)) inline void kq_dequant_q5k_half_hmx(
 
 // `count` units at `units` -> count * unit_tiles FP16 weight tiles (K order) at `target`.
 template <kq_encoding F, bool I8Layout = false>
-inline void kq_dequantize_units(const unsigned char *__restrict units, int64_t count, unsigned char *__restrict target) {
+__attribute__((noinline)) inline void kq_dequantize_units(const unsigned char *__restrict units, int64_t count, unsigned char *__restrict target) {
     using fmt = kq_format<F>;
     auto *__restrict dst = reinterpret_cast<HVX_Vector *>(target);
     if constexpr (F == kq_encoding::q4_k) {

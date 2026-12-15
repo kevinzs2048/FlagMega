@@ -301,16 +301,23 @@ struct ftt_w8a8_arena_slab {{
     size_t capacity;
     size_t used;
     bool delayed;
-    int bound_program;  // -1 = global permanent, >= 0 = per-program delayed HAP_mmap
+    int bound_program;  // -1 = global permanent, >= 0 = delayed HAP_mmap bound to bound_mask programs
+    unsigned long long bound_mask[2];
 }};
 static ftt_w8a8_arena_slab g_w8a8_arenas[32] = {{}};
 static unsigned int g_w8a8_arena_count = 0;
 static int g_w8a8_active_program = -1;
 unsigned int ftt_hexagon_w8a8_arena_epoch = 0;
+static inline bool ftt_w8a8_matches(const ftt_w8a8_arena_slab &s, int prog) {{
+    if (s.bound_program < 0) return true;
+    if (prog < 0) return false;
+    if (prog < 128) return ((s.bound_mask[prog >> 6] >> (prog & 63)) & 1ull) != 0;
+    return s.bound_program == prog;
+}}
 static inline void ftt_w8a8_ensure_mapped(unsigned int i) {{
 #if defined(FTT_HEXAGON_FASTRPC)
     if (i < g_w8a8_arena_count && g_w8a8_arenas[i].base == nullptr
-        && g_w8a8_arenas[i].bound_program >= 0 && g_w8a8_arenas[i].bound_program == g_w8a8_active_program) {{
+        && g_w8a8_arenas[i].bound_program >= 0 && ftt_w8a8_matches(g_w8a8_arenas[i], g_w8a8_active_program)) {{
         void *b = HAP_mmap(nullptr, static_cast<int>(g_w8a8_arenas[i].capacity), HAP_PROT_READ | HAP_PROT_WRITE, 0,
                            g_w8a8_arenas[i].fd, 0);
         if (b != nullptr && b != reinterpret_cast<void *>(-1)) {{
@@ -328,7 +335,7 @@ unsigned char *ftt_hexagon_w8a8_slab_base(unsigned int slab_idx) {{
 unsigned char *ftt_hexagon_w8a8_arena_alloc_off(size_t bytes, size_t align, unsigned int *slab_out, size_t *off_out) {{
     if (align < 256) align = 256;
     for (unsigned int i = 0; i < g_w8a8_arena_count; ++i) {{
-        if (g_w8a8_arenas[i].bound_program >= 0 && g_w8a8_arenas[i].bound_program != g_w8a8_active_program) continue;
+        if (!ftt_w8a8_matches(g_w8a8_arenas[i], g_w8a8_active_program)) continue;
         ftt_w8a8_ensure_mapped(i);
         if (!g_w8a8_arenas[i].base) continue;
         size_t pos = (g_w8a8_arenas[i].used + align - 1) & ~(align - 1);
@@ -362,11 +369,23 @@ static int ftt_w8a8_arena_ctrl(unsigned program, const unsigned char *in, int in
                 memcpy(&cap, in + 12 + 16 * i, 8);
                 if (fd < 0 || cap == 0 || g_w8a8_arena_count >= 32u) {{ status = 91; break; }}
                 if (bound_prog >= 0) {{
+                    // If this fd is already registered as a delayed slab, share it across additional programs (e.g. pf512 + pf1024).
+                    bool merged = false;
+                    for (unsigned int j = 0; j < g_w8a8_arena_count; ++j) {{
+                        if (g_w8a8_arenas[j].fd == fd && g_w8a8_arenas[j].bound_program >= 0) {{
+                            if (bound_prog < 128) g_w8a8_arenas[j].bound_mask[bound_prog >> 6] |= (1ull << (bound_prog & 63));
+                            merged = true;
+                            break;
+                        }}
+                    }}
+                    if (merged) continue;
                     // Delayed per-program slab: verify HAP_mmap succeeds once, then unmap until bound_prog runs.
                     void *probe = HAP_mmap(nullptr, static_cast<int>(cap), HAP_PROT_READ | HAP_PROT_WRITE, 0, fd, 0);
                     if (probe == nullptr || probe == reinterpret_cast<void *>(-1)) {{ status = 92; break; }}
                     HAP_munmap(probe, static_cast<int>(cap));
-                    g_w8a8_arenas[g_w8a8_arena_count++] = {{fd, nullptr, size_t(cap), 0, true, bound_prog}};
+                    ftt_w8a8_arena_slab ns = {{fd, nullptr, size_t(cap), 0, true, bound_prog, {{0ull, 0ull}}}};
+                    if (bound_prog < 128) ns.bound_mask[bound_prog >> 6] |= (1ull << (bound_prog & 63));
+                    g_w8a8_arenas[g_w8a8_arena_count++] = ns;
                 }} else {{
                     void *base = nullptr;
                     uint64 phys = 0;
@@ -376,7 +395,7 @@ static int ftt_w8a8_arena_ctrl(unsigned program, const unsigned char *in, int in
                         if (base == nullptr || base == reinterpret_cast<void *>(-1)) {{ status = 92; break; }}
                         delayed = true;
                     }}
-                    g_w8a8_arenas[g_w8a8_arena_count++] = {{fd, static_cast<unsigned char *>(base), size_t(cap), 0, delayed, -1}};
+                    g_w8a8_arenas[g_w8a8_arena_count++] = {{fd, static_cast<unsigned char *>(base), size_t(cap), 0, delayed, -1, {{0ull, 0ull}}}};
                 }}
             }}
         }}
@@ -386,7 +405,7 @@ static int ftt_w8a8_arena_ctrl(unsigned program, const unsigned char *in, int in
                 HAP_munmap(g_w8a8_arenas[i].base, static_cast<int>(g_w8a8_arenas[i].capacity));
             else if (!g_w8a8_arenas[i].delayed && g_w8a8_arenas[i].fd >= 0)
                 HAP_mmap_put(g_w8a8_arenas[i].fd);
-            g_w8a8_arenas[i] = {{-1, nullptr, 0, 0, false, -1}};
+            g_w8a8_arenas[i] = {{-1, nullptr, 0, 0, false, -1, {{0ull, 0ull}}}};
         }}
         g_w8a8_arena_count = 0;
         ++ftt_hexagon_w8a8_arena_epoch;
@@ -466,7 +485,7 @@ static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *
     }}
 #if defined(FTT_HEXAGON_FASTRPC)
     for (unsigned int i = 0; i < g_w8a8_arena_count; ++i) {{
-        if (g_w8a8_arenas[i].bound_program == int(program) && g_w8a8_arenas[i].base != nullptr) {{
+        if (g_w8a8_arenas[i].bound_program >= 0 && ftt_w8a8_matches(g_w8a8_arenas[i], int(program)) && g_w8a8_arenas[i].base != nullptr) {{
             HAP_munmap(g_w8a8_arenas[i].base, static_cast<int>(g_w8a8_arenas[i].capacity));
             g_w8a8_arenas[i].base = nullptr;
         }}

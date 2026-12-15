@@ -232,6 +232,22 @@ inline bool fp16_buf_consume(const void *p, int64_t rows, int64_t cols) {
     return false;
 }
 
+inline bool fp16_buf_is(const void *p, int64_t rows, int64_t cols) {
+    for (uint32_t i = 0; i < g_fp16_buf_n; ++i) {
+        if (g_fp16_bufs[i].ptr == p && g_fp16_bufs[i].rows == rows && g_fp16_bufs[i].cols == cols)
+            return true;
+    }
+    return false;
+}
+
+inline bool fp16_buf_is_flat(const void *p, int64_t total) {
+    for (uint32_t i = 0; i < g_fp16_buf_n; ++i) {
+        if (g_fp16_bufs[i].ptr == p && g_fp16_bufs[i].rows * g_fp16_bufs[i].cols == total)
+            return true;
+    }
+    return false;
+}
+
 inline void ddr_bypass_drop_panel_or_out(const void *out, float *const *panel_out, int64_t M, int64_t N, int64_t out_stride) {
     if (panel_out) {
         const uint32_t n_panels = uint32_t(N / 32);
@@ -1673,7 +1689,7 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
     const float *const *sources, bool contiguous, uint8_t *vtcm, uint8_t *vtcm_act, float *vtcm_da,
     uint32_t act_bytes, uint32_t da_bytes, int64_t M, int64_t K,
     uint32_t n_row_tiles_64, uint32_t n_k_tiles, uint32_t n_groups,
-    uint32_t kg_tiles = KGROUP_TILES) {
+    uint32_t kg_tiles = KGROUP_TILES, bool src_fp16 = false) {
     const uint32_t kgroup_elems = kg_tiles * 32u;
     const uint32_t total_quads = n_row_tiles_64 * 16;
     const uint32_t quad_bytes = uint32_t(4 * K * 4);
@@ -1684,12 +1700,17 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
                           && (act_bytes + da_bytes + stage_total <= hmx_vtcm_bytes);
     if (use_udma) {
         const float *A = sources[0];
-        // For >= 2 MiB activations, a fixed ~10 us L2 FLUSH_ALL unlocks 100%-coherent 129 GB/s src_bypass=true UDMA
-        // (2.3x faster than 30 GB/s L2-snooping UDMA on 5-18 MB prefill buffers!).
-        const bool use_bypass = (uint64_t(M) * uint64_t(K) * 4u >= 2u * 1024u * 1024u);
+        const uint32_t quad_in_bytes = src_fp16 ? (quad_bytes >> 1) : quad_bytes;
+        const uint64_t total_in_bytes = uint64_t(M) * uint64_t(K) * (src_fp16 ? 2u : 4u);
+        // For >= 2 MiB activations (or clean FP16 DDR-bypass producers), unlock 129 GB/s src_bypass=true UDMA.
+        const bool use_bypass = (total_in_bytes >= 2u * 1024u * 1024u)
+                                || (src_fp16 && ddr_bypass_is_clean(A, total_in_bytes));
         if (use_bypass)
-            ddr_bypass_flush_if_needed(A, uint64_t(M) * uint64_t(K) * 4u);
+            ddr_bypass_flush_if_needed(A, total_in_bytes);
         uint8_t *sbase = vtcm + hmx_vtcm_bytes - stage_total;
+        const uint8_t *A_u8 = reinterpret_cast<const uint8_t *>(A);
+        const uint32_t stage_in_off = src_fp16 ? quad_in_bytes : 0u;
+        const uint32_t n_vh = uint32_t((4 * K) / 64);
         auto worker = [&](unsigned part, unsigned parts) {
             const uint32_t q_begin = total_quads * part / parts;
             const uint32_t q_end = total_quads * (part + 1) / parts;
@@ -1697,7 +1718,7 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
             uint8_t *sbuf[2] = { sbase + part * stage_per_part, sbase + part * stage_per_part + quad_aligned };
             udma_ring &ring = g_w8a8_udma_rings[part];
             auto issue = [&](uint32_t q, int b) {
-                return udma_push_contig_v81(ring, A + int64_t(q) * 4 * K, sbuf[b], quad_bytes, use_bypass);
+                return udma_push_contig_v81(ring, A_u8 + size_t(q) * quad_in_bytes, sbuf[b] + stage_in_off, quad_in_bytes, use_bypass);
             };
             udma_descriptor *pend[2] = {nullptr, nullptr};
             pend[0] = issue(q_begin, 0);
@@ -1705,6 +1726,15 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
                 const int cur = int((q - q_begin) & 1u), nxt = cur ^ 1;
                 if (q + 1 < q_end) pend[nxt] = issue(q + 1, nxt);
                 udma_wait(pend[cur]);
+                if (src_fp16) {
+                    const HVX_Vector *h_in = reinterpret_cast<const HVX_Vector *>(sbuf[cur] + stage_in_off);
+                    HVX_Vector *f_out = reinterpret_cast<HVX_Vector *>(sbuf[cur]);
+                    for (uint32_t i = 0; i < n_vh; ++i) {
+                        const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(h_in[i]));
+                        f_out[2 * i + 0] = Q6_V_lo_W(w);
+                        f_out[2 * i + 1] = Q6_V_hi_W(w);
+                    }
+                }
                 const uint32_t rt = q >> 4, rg = q & 15;
                 const int64_t r0 = int64_t(q) * 4;
                 float *base = reinterpret_cast<float *>(sbuf[cur]);
@@ -1722,9 +1752,12 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
         parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(worker) *>(o))(p, ps); }, &worker);
     } else {
         // Large-K or non-contiguous fallback: stage one group (<= min(K, kgroup_elems)) per quad into VTCM (100% L2-coherent).
+        if (src_fp16 && contiguous)
+            ddr_bypass_ensure_hvx_readable(sources[0], uint64_t(M) * uint64_t(K) * 2u);
         const uint32_t max_grp_k = uint32_t(K < int64_t(kgroup_elems) ? K : int64_t(kgroup_elems));
         const uint32_t grp_quad_aligned = (4 * max_grp_k * 4 + 2047u) & ~2047u;
         uint8_t *sbase = vtcm + hmx_vtcm_bytes - pool_parts * grp_quad_aligned;
+        const _Float16 *A_hf = reinterpret_cast<const _Float16 *>(sources[0]);
         auto worker = [&](unsigned part, unsigned parts) {
             const uint32_t q_begin = total_quads * part / parts;
             const uint32_t q_end = total_quads * (part + 1) / parts;
@@ -1738,7 +1771,19 @@ __attribute__((noinline)) inline void kq_quantize_activations_all(
                     const uint32_t n_kt = (kt0 + kg_tiles <= n_k_tiles) ? kg_tiles : (n_k_tiles - kt0);
                     const uint32_t k0 = kt0 * 32;
                     const uint32_t k_cnt = n_kt * 32;
-                    for (int r = 0; r < 4; ++r) memcpy(sb + r * k_cnt, sources[r0 + r] + k0, k_cnt * 4);
+                    if (src_fp16 && contiguous) {
+                        for (int r = 0; r < 4; ++r) {
+                            const HVX_UVector *hs = reinterpret_cast<const HVX_UVector *>(A_hf + (r0 + r) * K + k0);
+                            HVX_Vector *fd = reinterpret_cast<HVX_Vector *>(sb + r * k_cnt);
+                            for (uint32_t i = 0; i < k_cnt / 64; ++i) {
+                                const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(hs[i]));
+                                fd[2 * i + 0] = Q6_V_lo_W(w);
+                                fd[2 * i + 1] = Q6_V_hi_W(w);
+                            }
+                        }
+                    } else {
+                        for (int r = 0; r < 4; ++r) memcpy(sb + r * k_cnt, sources[r0 + r] + k0, k_cnt * 4);
+                    }
                     kq_quantize_act_quad_vtcm<UseFwht>(tile_row_base, vtcm_da + size_t(g) * M + r0,
                         sb + 0 * k_cnt, sb + 1 * k_cnt, sb + 2 * k_cnt, sb + 3 * k_cnt,
                         rg, kt0, n_kt);
@@ -2870,7 +2915,8 @@ __attribute__((noinline)) inline const unsigned char *kq_w8a8_get_or_pack_impl(
         if (e.tag == tag && e.rel == rel && e.N == N && e.K == K && e.fmt_id == fid && e.fwht == fw) {
             if (has_off) {
                 unsigned char *sb = ftt_hexagon_w8a8_slab_base(e.slab_idx);
-                return sb ? (sb + e.slab_off) : nullptr;
+                if (sb) return sb + e.slab_off;
+                continue;
             }
             return e.packed;
         }
@@ -2958,7 +3004,8 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
     const float *const *sources, bool contiguous,
     const unsigned char *W_w8a8, const unsigned char *W_up,
     float *out, int64_t M, int64_t N, int64_t K, int64_t out_stride,
-    float *const *panel_out, bool use_ep, const float *ep_res, float *ep_dst, bool ep_stats, bool use_fwht) {
+    float *const *panel_out, bool use_ep, const float *ep_res, float *ep_dst, bool ep_stats, bool use_fwht,
+    bool src_fp16 = false) {
     if (M <= 0 || M % 64 || N <= 0 || N % 64 || K <= 0 || K % 64) return false;
     constexpr uint32_t local_kg_tiles = KGROUP_TILES;
     const uint32_t n_mats = W_up ? 2u : 1u;
@@ -3054,7 +3101,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
             return false;
         }
     } else {
-        const bool act_cand = contiguous && (local_kg_tiles == KGROUP_TILES) && g_kq_act_cache.valid
+        const bool act_cand = !src_fp16 && contiguous && (local_kg_tiles == KGROUP_TILES) && g_kq_act_cache.valid
                               && g_kq_act_cache.gen == pre_gen
                               && g_kq_act_cache.src0 == sources[0] && g_kq_act_cache.M == M && g_kq_act_cache.K == K
                               && g_kq_act_cache.fwht == use_fwht;
@@ -3066,11 +3113,11 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
             if (use_fwht)
                 kq_quantize_activations_all<true>(
                     sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
-                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles);
+                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles, src_fp16);
             else
                 kq_quantize_activations_all<false>(
                     sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
-                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles);
+                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles, src_fp16);
         }
     }
 
@@ -3393,7 +3440,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_packed_impl(
         ddr_bypass_drop_panel_or_out(use_ep ? ep_dst : out, panel_out, M, N, out_stride);
     }
 
-    const bool can_cache_act = !use_glu_fp16 && (local_kg_tiles == KGROUP_TILES) && contiguous && (out != sources[0]) && (!use_ep || ep_dst != sources[0]);
+    const bool can_cache_act = !use_glu_fp16 && !src_fp16 && (local_kg_tiles == KGROUP_TILES) && contiguous && (out != sources[0]) && (!use_ep || ep_dst != sources[0]);
     if (can_cache_act && (hit_act || !ddr_bypass_is_clean(sources[0], uint64_t(M) * uint64_t(K) * 4u))) {
         if (!hit_act) act_sig = kq_act_quick_sig(sources, M, K);
         g_kq_act_cache = {g_hmx_acquire_gen, sources[0], M, K, use_fwht, act_sig, true};
@@ -3409,7 +3456,8 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
     const unsigned char *W_panel, const unsigned char *W_up,
     float *out, int64_t M, int64_t N, int64_t K, int64_t out_stride,
     float *const *panel_out, bool use_ep, const float *ep_res, float *ep_dst, bool ep_stats,
-    uint32_t unit_k, uint32_t unit_bytes, bool use_fwht, kq_rescale_fn_t rescale_fn) {
+    uint32_t unit_k, uint32_t unit_bytes, bool use_fwht, kq_rescale_fn_t rescale_fn,
+    bool src_fp16 = false) {
     // For large-K (>4096) OTF projections (e.g. K=8192 Q8_0/Q6_K), use 2048-elem K-groups (64 tiles):
     // shrinks per-worker UDMA staging 4x (4.28 MB -> 1.12 MB) so M=512 fits in 1 pass + higher precision!
     const uint32_t local_kg_tiles = (K > 4096 && KGROUP_TILES > 64u && (2048u % unit_k) == 0u) ? 64u : KGROUP_TILES;
@@ -3488,7 +3536,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
             return false;
         }
     } else {
-        const bool act_cand = contiguous && (local_kg_tiles == KGROUP_TILES) && g_kq_act_cache.valid
+        const bool act_cand = !src_fp16 && contiguous && (local_kg_tiles == KGROUP_TILES) && g_kq_act_cache.valid
                               && g_kq_act_cache.gen == pre_gen
                               && g_kq_act_cache.src0 == sources[0] && g_kq_act_cache.M == M && g_kq_act_cache.K == K
                               && g_kq_act_cache.fwht == use_fwht;
@@ -3500,11 +3548,11 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
             if (use_fwht)
                 kq_quantize_activations_all<true>(
                     sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
-                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles);
+                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles, src_fp16);
             else
                 kq_quantize_activations_all<false>(
                     sources, contiguous, vtcm, vtcm_act, vtcm_da, act_bytes, da_bytes,
-                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles);
+                    M, K, n_row_tiles_64, n_k_tiles, n_groups, local_kg_tiles, src_fp16);
         }
     }
     if (use_ep) ddr_bypass_ensure_hvx_readable(ep_res, uint64_t(M) * uint64_t(N) * 4u);
@@ -3691,7 +3739,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_gemm_otf_impl(
     parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(persistent_otf) *>(o))(p, ps); }, &persistent_otf);
 
     ddr_bypass_drop_panel_or_out(use_ep ? ep_dst : out, panel_out, M, N, out_stride);
-    const bool can_cache_act = !use_glu_fp16 && (local_kg_tiles == KGROUP_TILES) && contiguous && (out != sources[0]) && (!use_ep || ep_dst != sources[0]);
+    const bool can_cache_act = !use_glu_fp16 && !src_fp16 && (local_kg_tiles == KGROUP_TILES) && contiguous && (out != sources[0]) && (!use_ep || ep_dst != sources[0]);
     if (can_cache_act && (hit_act || !ddr_bypass_is_clean(sources[0], uint64_t(M) * uint64_t(K) * 4u))) {
         if (!hit_act) act_sig = kq_act_quick_sig(sources, M, K);
         g_kq_act_cache = {g_hmx_acquire_gen, sources[0], M, K, use_fwht, act_sig, true};
@@ -3879,15 +3927,16 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_dispatch(
     float *const ep_dst = use_ep ? ep.dst : nullptr;
     const bool ep_stats = use_ep && ep.row_stats;
 
+    const bool is_plain_fp16_in = (!base_b) && contiguous && fp16_buf_is(sources[0], M, K);
     auto run_once = [&](const float *const *srcs, bool contig, int64_t cur_M,
                         float *cur_out, const float *cur_res, float *cur_dst, bool cur_stats) -> bool {
         if (use_packed)
             return kq_hmx_w8a8_gemm_packed_impl(
                 srcs, contig, pk_a, pk_b, cur_out, cur_M, rows, K, out_stride,
-                panel_out, use_ep, cur_res, cur_dst, cur_stats, use_fwht);
+                panel_out, use_ep, cur_res, cur_dst, cur_stats, use_fwht, is_plain_fp16_in);
         return kq_hmx_w8a8_gemm_otf_impl(
             srcs, contig, base, base_b, cur_out, cur_M, rows, K, out_stride,
-            panel_out, use_ep, cur_res, cur_dst, cur_stats, unit_k, unit_bytes, use_fwht, rfn);
+            panel_out, use_ep, cur_res, cur_dst, cur_stats, unit_k, unit_bytes, use_fwht, rfn, is_plain_fp16_in);
     };
 
     if (!use_packed) g_fp16_out_arm = false;
@@ -3905,7 +3954,7 @@ __attribute__((noinline)) inline bool kq_hmx_w8a8_dispatch(
             bool all_ok = true;
             for (int64_t off = 0; off < M; off += chunk) {
                 const float *m_fp16_ptr = reinterpret_cast<const float *>(reinterpret_cast<const _Float16 *>(sources[0]) + off * K);
-                const float *const *m_srcs = is_glu_fp16_in ? &m_fp16_ptr : (sources + off);
+                const float *const *m_srcs = (is_glu_fp16_in || is_plain_fp16_in) ? &m_fp16_ptr : (sources + off);
                 if (is_glu_fp16_in) g_glu_fp16_fwht = {m_fp16_ptr, chunk, K, true};
                 else g_glu_fp16_fwht.valid = false;
                 if (!run_once(m_srcs, contiguous, chunk, out + off * out_stride,

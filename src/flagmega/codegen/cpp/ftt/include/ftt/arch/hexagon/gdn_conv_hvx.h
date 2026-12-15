@@ -334,7 +334,7 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
 #endif
 
 #if defined(FTT_HEXAGON_W8A8_HMX)
-    const bool in_fp16 = hmx_w8a8::fp16_buf_consume(x, tokens, x_stride);
+    const bool in_fp16 = hmx_w8a8::fp16_buf_is(x, tokens, x_stride);
     const bool out_fp16 = hmx_w8a8::g_gdn_conv_fp16_out_arm && (tokens >= 64) && ((tokens % 64) == 0);
     hmx_w8a8::g_gdn_conv_fp16_out_arm = false;
 #else
