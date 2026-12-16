@@ -22,14 +22,18 @@ class RoutedBankDownCandidateProvider:
 
     def propose(self, node, context):
         mesh = effective_execution_mesh(context.module, node)
-        if mesh is None or mesh.kind is not ExecutionMeshKind.DYNAMIC:
+        is_dynamic = mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC
+        if not is_dynamic and context.target.codegen_platform != "amd":
             return None
         activation = tensor_of(context.module.node_map[node.inputs[0]].type)
         routes, width = (dim.fixed_value for dim in activation.shape)
         rows = tensor_of(node.type).shape[1].fixed_value
         architecture = context.target.codegen_architecture
         candidates = tuple(
-            context.configure_implementation(implementation, semantic_parameters=parameters)
+            context.configure_implementation(
+                implementation,
+                semantic_parameters=(parameters if is_dynamic else {}),
+            )
             for implementation in context.implementations("routed_bank_down", weight_encoding=node.attrs["weight_encoding"])
             if implementation.contract.get("architecture", architecture) == architecture
             and supports_routed_bank_down(implementation, node.attrs["weight_encoding"], routes, width, rows)

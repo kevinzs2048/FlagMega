@@ -4,6 +4,15 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if call.amd_row0_4cta | default(false) %}
+    if shard_index < 4:
+        _hi_col = tl.max_contiguous(tl.arange(0, {{ call.width }}), 4)
+        _hi_off = shard_index * {{ call.width }} + _hi_col
+        _hi_val = tl.load({{ call.value }} + _hi_col)
+        _hi_g = tl.load({{ call.injection }} + shard_index)
+        _hi_s = tl.load({{ call.streams }} + _hi_off)
+        tl.store({{ call.result }} + _hi_off, _hi_s + _hi_val * _hi_g)
+{% else %}
     if {{ call.writer_active }}:
         for token in tl.range(0, {{ call.tokens }}):
 {% if call.element_tile_cta | default(false) %}
@@ -36,5 +45,6 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
             tl.store({{ call.result }} + ({{ call.result_offset }}), summed, active)
 {% endfilter %}
+{% endif %}
 
 {% endfor %}

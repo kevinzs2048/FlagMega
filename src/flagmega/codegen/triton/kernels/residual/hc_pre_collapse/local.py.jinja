@@ -3,15 +3,15 @@
 {% if render_calls | selectattr("q8_result", "defined") | list %}
 from flagmega.codegen.triton.renderers.residual.hc_collapse_q8 import collapse_q8 as _flagmega_collapse_q8
 {% endif %}
-{% macro collapse_tile(call) %}
+{% macro collapse_tile(call, tile) %}
 {% if call.q8_result is defined %}
 _flagmega_collapse_q8({{ call.norm }}, {{ call.up }}, {{ call.result }}, {{ call.q8_result }},
                       token, start, {{ call.width }}, {{ call.hc_count }}, {{ call.stream_scale }},
-                      {{ call.tile }}, {{ num_warps }})
+                      {{ tile }}, {{ num_warps }})
 {% else %}
-col = start + tl.arange(0, {{ call.tile }})
+col = start + tl.arange(0, {{ tile }})
 active = col < {{ call.width }}
-accum = tl.full(({{ call.tile }},), 0., tl.float32)
+accum = tl.full(({{ tile }},), 0., tl.float32)
 for stream in tl.static_range({{ call.hc_count }}):
     offset = token * {{ call.packed }} + stream * {{ call.width }} + col
     stream_value = tl.load({{ call.norm }} + offset, active, 0.)
@@ -21,7 +21,7 @@ tl.store({{ call.result }} + token * {{ call.width }} + col, accum * {{ call.str
 {% endif %}
 {% endmacro %}
 {% for call in render_calls if call.family == "hc_pre_collapse" %}
-{{ entry.kernel_decorator(call, prefer_inline=True) }}
+{{ entry.kernel_decorator(call, prefer_inline=(platform | default("") != "amd")) }}
 def {{ call.symbol }}({{ call.signature }}):
 {% if call.dynamic_grid %}
 {% if call.parameters.task_mapping.work_size < call.tokens * call.tiles_per_token %}
@@ -29,20 +29,27 @@ def {{ call.symbol }}({{ call.signature }}):
                             {{ call.parameters.task_mapping.work_size }}):
         token = task_id // {{ call.tiles_per_token }}
         start = (task_id % {{ call.tiles_per_token }}) * {{ call.tile }}
-{{ collapse_tile(call) | indent(8, true) }}
+{{ collapse_tile(call, call.tile) | indent(8, true) }}
 {% elif call.tokens == 1 %}
     token = 0
     start = tl.program_id(0) * {{ call.tile }}
-{{ collapse_tile(call) | indent(4, true) }}
+{{ collapse_tile(call, call.tile) | indent(4, true) }}
 {% else %}
     task_id = tl.program_id(0)
     token = task_id // {{ call.tiles_per_token }}
     start = (task_id % {{ call.tiles_per_token }}) * {{ call.tile }}
-{{ collapse_tile(call) | indent(4, true) }}
+{{ collapse_tile(call, call.tile) | indent(4, true) }}
 {% endif %}
+{% elif distributed_entry and call.chip_shared | default(false) %}
+{{ entry.mesh_coordinates() }}
+{% set coop_tile = 32 if call.width >= 2048 else 64 %}
+    _hc_blocks = tl.num_programs(0) * tl.num_programs(1) * tl.num_programs(2)
+    for token in tl.range({{ call.tokens }}):
+        for start in tl.range(shard_index.to(tl.int32) * {{ coop_tile }}, {{ call.width }}, _hc_blocks * {{ coop_tile }}):
+{{ collapse_tile(call, coop_tile) | indent(12, true) }}
 {% else %}
     for token in tl.range({{ call.tokens }}):
         for start in tl.range(0, {{ call.width }}, {{ call.tile }}):
-{{ collapse_tile(call) | indent(12, true) }}
+{{ collapse_tile(call, call.tile) | indent(12, true) }}
 {% endif %}
 {% endfor %}

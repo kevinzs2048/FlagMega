@@ -64,11 +64,222 @@ tl.load(
 {{ call.symbol }}__dim_layout = tl.constexpr(tle.gpu.SlicedEncoding(0, {{ call.symbol }}__tile_layout.value))
 {{ call.symbol }}__tok_layout = tl.constexpr(tle.gpu.SlicedEncoding(1, {{ call.symbol }}__tile_layout.value))
 {% endif %}
+{% set dsa_token_tile = 16 if (platform | default("") == "amd" and call.token_tile >= 32) else call.token_tile %}
+{% set amd_fused_2h = (platform | default("") == "amd") and call.head_sharded and (call.num_query_heads == 2) and (call.head_dim == 256) and ((call.global_query_heads // call.num_kv_heads) % 2 == 0) and (call.query_value_type == "tl.float32") %}
+{% set _ns = namespace(bld_stride=0) %}
+{% if runtime_binding is defined and runtime_binding.pools is defined %}
+{% for _p in runtime_binding.pools %}
+{% if _p.name == "block_local_data" and (_p.scope_count | default(1)) > 1 %}
+{% set _ns.bld_stride = _p.scope_nbytes | default(0) %}
+{% endif %}
+{% endfor %}
+{% endif %}
+{% set amd_splitk_2h = amd_fused_2h and distributed_entry and (_ns.bld_stride >= 4096 + call.topk_width * 4 + 16) and ("block_local_data" in call.query) and ("+ 512)" in call.result) and (mesh_hierarchy is defined and mesh_hierarchy | length == 2 and mesh_hierarchy[1] == 8 and tasks_per_owner | default(1) == 1) %}
+{% if amd_splitk_2h %}
+@triton.jit(noinline=True)
+def {{ call.symbol }}__short({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    query_dim = tl.arange(0, 256)
+    topk_offsets = tl.arange(0, 16)
+    query_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
+    active_limit = tl.minimum(query_position + 1, {{ call.topk_width }})
+    head = 0
+    q0 = tl.load({{ call.query }} + {{ call.simt_query_offset }}, mask=0 < ({{ call.head_active }}), other=0.).to(tl.float32)
+    kv_head = ({{ call.global_head }}) // ({{ call.global_query_heads }} // {{ call.num_kv_heads }})
+    res_off0 = {{ call.simt_result_offset }}
+    head = 1
+    q1 = tl.load({{ call.query }} + {{ call.simt_query_offset }}, mask=1 < ({{ call.head_active }}), other=0.).to(tl.float32)
+    res_off1 = {{ call.simt_result_offset }}
+    rm0 = -float("inf")
+    rs0 = 0.0
+    acc0 = tl.zeros((256,), tl.float32)
+    rm1 = -float("inf")
+    rs1 = 0.0
+    acc1 = tl.zeros((256,), tl.float32)
+    for token_start in tl.range(0, active_limit, 16, num_stages=1, loop_unroll_factor=1):
+        token_slot = token_start + topk_offsets
+        logical_token = tl.load({{ call.topk }} + token_slot * {{ call.topk_stride }}, mask=token_slot < {{ call.topk_width }}, other=-1).to(tl.int32)
+        valid_token = (token_slot < {{ call.topk_width }}) & (logical_token >= 0) & (logical_token <= query_position)
+        logical_block = logical_token // {{ call.block_size }}
+        block_offset = logical_token % {{ call.block_size }}
+        physical_block = tl.load({{ call.block_table }} + logical_block, mask=valid_token, other=0).to(tl.int32)
+        cache_base = (
+            physical_block * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+            + block_offset * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }}
+        )
+        key = tl.load({{ call.kv_cache }} + cache_base[:, None] + query_dim[None, :], mask=valid_token[:, None], other=0.0).to(tl.float32)
+        sc0 = tl.where(valid_token, tl.sum(key * q0[None, :], axis=1) * {{ call.scale }}, -float("inf"))
+        sc1 = tl.where(valid_token, tl.sum(key * q1[None, :], axis=1) * {{ call.scale }}, -float("inf"))
+        um0 = tl.maximum(rm0, tl.max(sc0, axis=0))
+        o0 = tl.where(um0 == -float("inf"), 0.0, um0)
+        ps0 = tl.where(rs0 > 0.0, tl.exp2((rm0 - o0) * 1.4426950408889634), 0.0)
+        pr0 = tl.where(valid_token, tl.exp2(sc0 * 1.4426950408889634 - o0 * 1.4426950408889634), 0.0)
+        rs0 = rs0 * ps0 + tl.sum(pr0, axis=0)
+        rm0 = um0
+        um1 = tl.maximum(rm1, tl.max(sc1, axis=0))
+        o1 = tl.where(um1 == -float("inf"), 0.0, um1)
+        ps1 = tl.where(rs1 > 0.0, tl.exp2((rm1 - o1) * 1.4426950408889634), 0.0)
+        pr1 = tl.where(valid_token, tl.exp2(sc1 * 1.4426950408889634 - o1 * 1.4426950408889634), 0.0)
+        rs1 = rs1 * ps1 + tl.sum(pr1, axis=0)
+        rm1 = um1
+        val = tl.load({{ call.kv_cache }} + cache_base[:, None] + {{ call.cache_strides[2] }} + query_dim[None, :], mask=valid_token[:, None], other=0.0).to(tl.float32)
+        acc0 = acc0 * ps0 + tl.sum(pr0[:, None] * val, axis=0)
+        acc1 = acc1 * ps1 + tl.sum(pr1[:, None] * val, axis=0)
+    tl.store({{ call.result }} + res_off0, acc0 / tl.maximum(rs0, 1e-20), mask=({{ call.writer_active }}) & (0 < ({{ call.head_active }})))
+    tl.store({{ call.result }} + res_off1, acc1 / tl.maximum(rs1, 1e-20), mask=({{ call.writer_active }}) & (1 < ({{ call.head_active }})))
+
+
+@triton.jit(noinline=True)
+def {{ call.symbol }}__split({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    query_dim = tl.arange(0, 256)
+    topk_offsets = tl.arange(0, 32)
+    query_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
+    active_limit = tl.minimum(query_position + 1, {{ call.topk_width }})
+    chunk = (active_limit + 7) // 8
+    c_start = tl.minimum(shard_x.to(tl.int32) * chunk, active_limit)
+    c_end = tl.minimum(c_start + chunk, active_limit)
+    stat_ptr = ({{ call.query }}.to(tl.pointer_type(tl.uint8)) + {{ _ns.bld_stride - 16 }}).to(tl.pointer_type(tl.float32))
+    head = 0
+    q0 = tl.load({{ call.query }} + {{ call.simt_query_offset }}, mask=0 < ({{ call.head_active }}), other=0.).to(tl.float32)
+    kv_head = ({{ call.global_head }}) // ({{ call.global_query_heads }} // {{ call.num_kv_heads }})
+    head = 1
+    q1 = tl.load({{ call.query }} + {{ call.simt_query_offset }}, mask=1 < ({{ call.head_active }}), other=0.).to(tl.float32)
+    rm0 = -float("inf")
+    rs0 = 0.0
+    acc0 = tl.zeros((256,), tl.float32)
+    rm1 = -float("inf")
+    rs1 = 0.0
+    acc1 = tl.zeros((256,), tl.float32)
+    for token_start in tl.range(c_start, c_end, 32, num_stages=1, loop_unroll_factor=1):
+        token_slot = token_start + topk_offsets
+        in_chunk = token_slot < c_end
+        logical_token = tl.load({{ call.topk }} + token_slot * {{ call.topk_stride }}, mask=in_chunk, other=-1).to(tl.int32)
+        valid_token = in_chunk & (logical_token >= 0) & (logical_token <= query_position)
+        logical_block = logical_token // {{ call.block_size }}
+        block_offset = logical_token % {{ call.block_size }}
+        physical_block = tl.load({{ call.block_table }} + logical_block, mask=valid_token, other=0).to(tl.int32)
+        cache_base = (
+            physical_block * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+            + block_offset * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }}
+        )
+        key = tl.load({{ call.kv_cache }} + cache_base[:, None] + query_dim[None, :], mask=valid_token[:, None], other=0.0, cache_modifier=".cg").to(tl.float32)
+        sc0 = tl.where(valid_token, tl.sum(key * q0[None, :], axis=1) * {{ call.scale }}, -float("inf"))
+        sc1 = tl.where(valid_token, tl.sum(key * q1[None, :], axis=1) * {{ call.scale }}, -float("inf"))
+        um0 = tl.maximum(rm0, tl.max(sc0, axis=0))
+        o0 = tl.where(um0 == -float("inf"), 0.0, um0)
+        ps0 = tl.where(rs0 > 0.0, tl.exp2((rm0 - o0) * 1.4426950408889634), 0.0)
+        pr0 = tl.where(valid_token, tl.exp2(sc0 * 1.4426950408889634 - o0 * 1.4426950408889634), 0.0)
+        rs0 = rs0 * ps0 + tl.sum(pr0, axis=0)
+        rm0 = um0
+        um1 = tl.maximum(rm1, tl.max(sc1, axis=0))
+        o1 = tl.where(um1 == -float("inf"), 0.0, um1)
+        ps1 = tl.where(rs1 > 0.0, tl.exp2((rm1 - o1) * 1.4426950408889634), 0.0)
+        pr1 = tl.where(valid_token, tl.exp2(sc1 * 1.4426950408889634 - o1 * 1.4426950408889634), 0.0)
+        rs1 = rs1 * ps1 + tl.sum(pr1, axis=0)
+        rm1 = um1
+        val = tl.load({{ call.kv_cache }} + cache_base[:, None] + {{ call.cache_strides[2] }} + query_dim[None, :], mask=valid_token[:, None], other=0.0, cache_modifier=".cg").to(tl.float32)
+        acc0 = acc0 * ps0 + tl.sum(pr0[:, None] * val, axis=0)
+        acc1 = acc1 * ps1 + tl.sum(pr1[:, None] * val, axis=0)
+    tl.store({{ call.query }} + query_dim, acc0)
+    tl.store({{ call.query }} + 256 + query_dim, acc1)
+    tl.store(stat_ptr + 0, rm0)
+    tl.store(stat_ptr + 1, rs0)
+    tl.store(stat_ptr + 2, rm1)
+    tl.store(stat_ptr + 3, rs1)
+
+
+@triton.jit(noinline=True)
+def {{ call.symbol }}__merge({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+    query_dim = tl.arange(0, 256)
+    my_u8 = {{ call.query }}.to(tl.pointer_type(tl.uint8))
+    for head in tl.range(0, 2, num_stages=1, loop_unroll_factor=1):
+        tot_m = -float("inf")
+        tot_s = 0.0
+        tot_a = tl.zeros((256,), tl.float32)
+        for sx in tl.range(0, 8, num_stages=1, loop_unroll_factor=1):
+            sib_u8 = my_u8 + (sx - shard_x) * {{ _ns.bld_stride }}
+            sib_f32 = sib_u8.to(tl.pointer_type(tl.float32))
+            sib_st = (sib_u8 + {{ _ns.bld_stride - 16 }}).to(tl.pointer_type(tl.float32))
+            m_s = tl.load(sib_st + head * 2 + 0)
+            s_s = tl.load(sib_st + head * 2 + 1)
+            a_s = tl.load(sib_f32 + head * 256 + query_dim)
+            nm = tl.maximum(tot_m, m_s)
+            o = tl.where(nm == -float("inf"), 0.0, nm)
+            sp = tl.where(tot_s > 0.0, tl.exp2((tot_m - o) * 1.4426950408889634), 0.0)
+            sc = tl.where(s_s > 0.0, tl.exp2((m_s - o) * 1.4426950408889634), 0.0)
+            tot_s = tot_s * sp + s_s * sc
+            tot_a = tot_a * sp + a_s * sc
+            tot_m = nm
+        res_off = {{ call.simt_result_offset }}
+        tl.store({{ call.result }} + res_off, tot_a / tl.maximum(tot_s, 1e-20), mask=({{ call.writer_active }}) & (head < ({{ call.head_active }})))
+
+
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    if tl.load({{ call.slot_mapping }}).to(tl.int32) >= 64:
+        {{ call.symbol }}__split({{ call.signature }})
+        tle.distributed_barrier(FLAGMEGA_AMD_ROW_GROUP_1x8)
+        {{ call.symbol }}__merge({{ call.signature }})
+    else:
+        {{ call.symbol }}__short({{ call.signature }})
+{% else %}
 @triton.jit(noinline=True)
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if amd_fused_2h %}
+    query_dim = tl.arange(0, 256)
+    topk_offsets = tl.arange(0, 16)
+    query_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
+    head = 0
+    q0 = tl.load({{ call.query }} + {{ call.simt_query_offset }}, mask=0 < ({{ call.head_active }}), other=0.).to(tl.float32)
+    kv_head = ({{ call.global_head }}) // ({{ call.global_query_heads }} // {{ call.num_kv_heads }})
+    res_off0 = {{ call.simt_result_offset }}
+    head = 1
+    q1 = tl.load({{ call.query }} + {{ call.simt_query_offset }}, mask=1 < ({{ call.head_active }}), other=0.).to(tl.float32)
+    res_off1 = {{ call.simt_result_offset }}
+    active_limit = tl.minimum(query_position + 1, {{ call.topk_width }})
+    rm0 = -float("inf")
+    rs0 = 0.0
+    acc0 = tl.zeros((256,), tl.float32)
+    rm1 = -float("inf")
+    rs1 = 0.0
+    acc1 = tl.zeros((256,), tl.float32)
+    for token_start in tl.range(0, active_limit, 16, num_stages=1, loop_unroll_factor=1):
+        token_slot = token_start + topk_offsets
+        logical_token = tl.load({{ call.topk }} + token_slot * {{ call.topk_stride }}, mask=token_slot < {{ call.topk_width }}, other=-1).to(tl.int32)
+        valid_token = (token_slot < {{ call.topk_width }}) & (logical_token >= 0) & (logical_token <= query_position)
+        logical_block = logical_token // {{ call.block_size }}
+        block_offset = logical_token % {{ call.block_size }}
+        physical_block = tl.load({{ call.block_table }} + logical_block, mask=valid_token, other=0).to(tl.int32)
+        cache_base = (
+            physical_block * {{ call.cache_strides[0] }} + {{ call.layer_id }} * {{ call.cache_strides[1] }}
+            + block_offset * {{ call.cache_strides[3] }} + kv_head * {{ call.cache_strides[4] }}
+        )
+        key = tl.load({{ call.kv_cache }} + cache_base[:, None] + query_dim[None, :], mask=valid_token[:, None], other=0.0).to(tl.float32)
+        s0 = tl.where(valid_token, tl.sum(key * q0[None, :], axis=1) * {{ call.scale }}, -float("inf"))
+        s1 = tl.where(valid_token, tl.sum(key * q1[None, :], axis=1) * {{ call.scale }}, -float("inf"))
+        um0 = tl.maximum(rm0, tl.max(s0, axis=0))
+        o0 = tl.where(um0 == -float("inf"), 0.0, um0)
+        ps0 = tl.where(rs0 > 0.0, tl.exp2((rm0 - o0) * 1.4426950408889634), 0.0)
+        p0 = tl.where(valid_token, tl.exp2(s0 * 1.4426950408889634 - o0 * 1.4426950408889634), 0.0)
+        rs0 = rs0 * ps0 + tl.sum(p0, axis=0)
+        rm0 = um0
+        um1 = tl.maximum(rm1, tl.max(s1, axis=0))
+        o1 = tl.where(um1 == -float("inf"), 0.0, um1)
+        ps1 = tl.where(rs1 > 0.0, tl.exp2((rm1 - o1) * 1.4426950408889634), 0.0)
+        p1 = tl.where(valid_token, tl.exp2(s1 * 1.4426950408889634 - o1 * 1.4426950408889634), 0.0)
+        rs1 = rs1 * ps1 + tl.sum(p1, axis=0)
+        rm1 = um1
+        val = tl.load({{ call.kv_cache }} + cache_base[:, None] + {{ call.cache_strides[2] }} + query_dim[None, :], mask=valid_token[:, None], other=0.0).to(tl.float32)
+        acc0 = acc0 * ps0 + tl.sum(p0[:, None] * val, axis=0)
+        acc1 = acc1 * ps1 + tl.sum(p1[:, None] * val, axis=0)
+    tl.store({{ call.result }} + res_off0, acc0 / tl.maximum(rs0, 1e-20), mask=({{ call.writer_active }}) & (0 < ({{ call.head_active }})))
+    tl.store({{ call.result }} + res_off1, acc1 / tl.maximum(rs1, 1e-20), mask=({{ call.writer_active }}) & (1 < ({{ call.head_active }})))
+{% else %}
     query_dim = {{ bind(call, "tl.arange(0, " ~ call.head_dim ~ ")", "dim") }}
-    topk_offsets = {{ bind(call, "tl.arange(0, " ~ call.token_tile ~ ")", "tok") }}
+    topk_offsets = {{ bind(call, "tl.arange(0, " ~ dsa_token_tile ~ ")", "tok") }}
     query_position = tl.load({{ call.slot_mapping }}).to(tl.int32)
 {% if canonical_heads %}
     active_heads = tl.where({{ call.writer_active }}, {{ call.num_query_heads }}, 0)
@@ -98,18 +309,23 @@ def {{ call.symbol }}({{ call.signature }}):
         query_value = {{ bind(call, "tl.load(" ~ call.query ~ " + query_offset)", "dim") }}.to(tl.float32)
         kv_head = head // ({{ call.num_query_heads }} // {{ call.num_kv_heads }})
 {% endif %}
-{% if call.probability_rounding == "online_bf16" %}
+{% if call.probability_rounding == "online_bf16" or (platform | default("") == "amd" and call.query_value_type == "tl.float32") %}
+        active_limit = tl.minimum(query_position + 1, {{ call.topk_width }})
         running_max = -float("inf")
         running_sum = 0.0
         accumulator = {{ bind(call, "tl.zeros((" ~ call.head_dim ~ ",), tl.float32)", "dim") }}
-        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
+        for token_start in tl.range(0, {% if platform | default("") == "amd" %}active_limit{% else %}{{ token_end }}{% endif %}, {{ dsa_token_tile }}):
 {{ score_tile(call) }}
             updated_max = tl.maximum(running_max, tl.max(score, axis=0))
             origin = tl.where(updated_max == -float("inf"), 0.0, updated_max)
             previous_scale = tl.where(running_sum > 0.0, tl.exp2((running_max - origin) * 1.4426950408889634), 0.0)
             probability = tl.where(valid_token, tl.exp2(score * 1.4426950408889634 - origin * 1.4426950408889634), 0.0)
             running_sum = running_sum * previous_scale + tl.sum(probability, axis=0)
+{% if call.probability_rounding == "online_bf16" %}
             rounded_probability = probability.to(tl.bfloat16).to(tl.float32)
+{% else %}
+            rounded_probability = probability
+{% endif %}
             value = {{ value_tile(call) }}
             accumulator = accumulator * previous_scale + tl.sum(rounded_probability[:, None] * value, axis=0)
             running_max = updated_max
@@ -126,7 +342,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% else %}
         running_max = -float("inf")
         running_sum = 0.0
-        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
+        for token_start in tl.range(0, {{ token_end }}, {{ dsa_token_tile }}):
 {{ score_tile(call) }}
 {% if cache_scores %}
             score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ call.token_tile }},))
@@ -145,10 +361,10 @@ def {{ call.symbol }}({{ call.signature }}):
         tl.debug_barrier()
 {% endif %}
         accumulator = {{ bind(call, "tl.zeros((" ~ call.head_dim ~ ",), tl.float32)", "dim") }}
-        for token_start in tl.range(0, {{ token_end }}, {{ call.token_tile }}):
+        for token_start in tl.range(0, {{ token_end }}, {{ dsa_token_tile }}):
 {% if cache_scores %}
 {{ position_tile(call) }}
-            score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ call.token_tile }},))
+            score_pointer = tle.gpu.local_ptr(score_cache, (token_slot,), shape=({{ dsa_token_tile }},))
             score = tl.load({{ bind(call, "score_pointer", "tok") }}, valid_token, -float("inf"))
 {% else %}
 {{ score_tile(call) }}
@@ -169,6 +385,8 @@ def {{ call.symbol }}({{ call.signature }}):
         tl.store({{ call.result }} + result_offset, accumulator, mask=({{ call.writer_active }}) & (head < ({{ call.head_active }})))
 {% else %}
         tl.store({{ call.result }} + result_offset, accumulator)
+{% endif %}
+{% endif %}
 {% endif %}
 {% endif %}
 {% endif %}

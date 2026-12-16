@@ -1,0 +1,8 @@
+{#- AMD RDNA3.5 (gfx1151): the RDNA GDN body with split-phase single-head
+    hoisting and fp32 recurrent state written through (".wt") so the ~2 MB/layer
+    state write-back drains directly instead of polluting the 32 MB MALL cache. #}
+{% set gdn_recurrent_platform = "amd" %}
+{% set gdn_amd_state_cache_modifier = ".wt" %}
+{% set gdn_native_dense_rows = "kernels/recurrent/gdn_recurrent/platforms/amd/_native_dense_rows.py.jinja" %}
+{% set gdn_function_template = "kernels/recurrent/gdn_recurrent/platforms/amd/gfx1151/_function.py.jinja" %}
+{% include "kernels/recurrent/gdn_recurrent/persistent.py.jinja" %}

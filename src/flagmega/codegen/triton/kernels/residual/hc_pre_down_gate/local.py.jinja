@@ -1,8 +1,29 @@
 # flagmega-kernel: hc_pre_down_gate/local platform=generic
 {% import "entrypoints/_common.py.jinja" as entry with context %}
 {% for call in render_calls if call.family == "hc_pre_down_gate" %}
-{{ entry.kernel_decorator(call, prefer_inline=True) }}
+{{ entry.kernel_decorator(call, prefer_inline=(platform | default("") != "amd")) }}
 def {{ call.symbol }}({{ call.signature }}):
+{% if distributed_entry and call.chip_shared | default(false) %}
+{{ entry.mesh_coordinates() }}
+    if shard_index == 0:
+        lane = tl.arange(0, {{ call.tile }})
+        for token in tl.range({{ call.tokens }}):
+            for start in tl.range(0, {{ call.up_rank }}, {{ call.tile }}):
+                col = start + lane
+                x = tl.load({{ call.down }} + token * {{ call.rank }} + col, col < {{ call.up_rank }}, 0.)
+                x *= {{ call.down_scale }}
+                silu = x * (1.0 / (1.0 + tl.exp(-x)))
+                tl.store({{ call.result }} + token * {{ call.up_rank }} + col, silu, col < {{ call.up_rank }})
+{% if call.inject is defined %}
+            for start in tl.range(0, {{ call.rank - call.up_rank }}, {{ call.tile }}):
+                col = start + lane
+                x = tl.load({{ call.down }} + token * {{ call.rank }} + {{ call.up_rank }} + col,
+                            col < {{ call.rank - call.up_rank }}, 0.)
+                inject = (1.0 / (1.0 + tl.exp(-(x * {{ call.inject_in_scale }})))) * {{ call.inject_out_scale }}
+                tl.store({{ call.inject }} + token * {{ call.rank - call.up_rank }} + col,
+                         inject, col < {{ call.rank - call.up_rank }})
+{% endif %}
+{% else %}
     lane = tl.arange(0, {{ call.tile }})
     for token in tl.range({{ call.tokens }}):
         for start in tl.range(0, {{ call.up_rank }}, {{ call.tile }}):
@@ -19,5 +40,6 @@ def {{ call.symbol }}({{ call.signature }}):
             inject = (1.0 / (1.0 + tl.exp(-(x * {{ call.inject_in_scale }})))) * {{ call.inject_out_scale }}
             tl.store({{ call.inject }} + token * {{ call.rank - call.up_rank }} + col,
                      inject, col < {{ call.rank - call.up_rank }})
+{% endif %}
 {% endif %}
 {% endfor %}

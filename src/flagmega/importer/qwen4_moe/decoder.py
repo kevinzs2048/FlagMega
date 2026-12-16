@@ -87,7 +87,10 @@ def packed_moe(value, weights, config, *, prefix):
     result = routed[0]
     for contribution in routed[1:]:
         result = F.math.add(result, contribution)
-    shared_gate = F.math.sigmoid(linear(value, weights["mlp.shared_expert_gate.weight"], output_dtype="float32"))
+    shared_gate_weight = weights["mlp.shared_expert_gate.weight"]
+    if shared_gate_weight.type.rank == 1:
+        shared_gate_weight = F.tensors.reshape(shared_gate_weight, (1, config.hidden_size))
+    shared_gate = F.math.sigmoid(linear(value, shared_gate_weight, output_dtype="float32"))
     shared = dense_shared_expert(F.tensors.cast(value, "float32"), weights, shared_gate, prefix=prefix)
     return F.tensors.cast(F.math.add(result, shared), value.type.dtype, name=f"{prefix}_moe_output")
 

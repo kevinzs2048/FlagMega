@@ -1,0 +1,198 @@
+{#- AMD RDNA GDN recurrent body. A call whose value tiles provably stay inside
+    one value head (uniform_projection_rows) with native GGUF gate weights
+    computes both gates in one pass per head and keeps the core and norm tiles
+    in the [values, keys] layout: per-value quantities are [V, 1] columns.
+    Every other call keeps the generic body. #}
+{% set hoisted_calls = [] %}
+{% for call in render_calls %}
+{% if call.family == "gdn_recurrent" and call.variant == "persistent"
+      and call.uniform_projection_rows | default(false)
+      and (call.local_m | default(1) == 1)
+      and not (call.whole_head_cta | default(false))
+      and (call.b_weight_encoding in ("IQ4_XS", "Q4_K", None, "", "None"))
+      and (call.a_weight_encoding in ("IQ4_XS", "Q4_K", None, "", "None")) %}
+{% set _ = hoisted_calls.append(call.symbol) %}
+{% endif %}
+{% endfor %}
+{% with render_calls = render_calls | rejectattr("symbol", "in", hoisted_calls) | list %}
+{% include "kernels/recurrent/gdn_recurrent/_function.py.jinja" %}
+{% endwith %}
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+{% for call in render_calls %}
+{% if call.symbol in hoisted_calls %}
+{% set amd_vtile = 8 if call.value_tile >= 16 and (call.local_capacity % 8 == 0) else call.value_tile %}
+{% set amd_single_head = (call.local_capacity <= call.value_dim) and (call.projection_dim % 512 == 0) %}
+@triton.jit(noinline=True)
+def {{ call.symbol }}__core({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if amd_single_head %}
+    recurrent_start = 0
+    value_heads = (({{ call.global_projection_value }}) // {{ call.value_dim }}).to(tl.int64)
+    projection_active = (0 < ({{ call.active_values }})) & ({{ call.writer_active }})
+{% if call.b_weight_encoding in ("IQ4_XS", "Q4_K") and call.a_weight_encoding in ("IQ4_XS", "Q4_K") %}
+    beta_projection, a_projection = _flagmega_amd_gdn_gate_rows(
+        {{ call.projection_input }}, {{ call.b_weight }}, {{ call.a_weight }}, value_heads,
+        {{ call.projection_dim }}, "{{ call.b_weight_encoding }}", "{{ call.a_weight_encoding }}",
+    )
+{% else %}
+    beta_projection, a_projection = _flagmega_amd_gdn_bf16_gate_rows(
+        {{ call.projection_input }}, {{ call.b_weight }}, {{ call.a_weight }}, value_heads,
+        {{ call.projection_dim }},
+    )
+{% endif %}
+    beta, decay = _flagmega_gdn_head_gates(
+        beta_projection, a_projection, value_heads, projection_active,
+        {{ call.a_log }}, {{ call.dt_bias }}, {{ call.round_beta }},
+        GATE_MATH_MODE="{{ call.gate_math_mode | default('accurate') }}",
+    )
+    head_gv = tl.zeros((1, 1), tl.int64) + value_heads * {{ call.value_dim }}
+    head_act = tl.zeros((1, 1), tl.int1) | projection_active
+    normalized_key, normalized_query = _flagmega_amd_gdn_head_qk_columns(
+        {{ call.qkv }}, head_gv, head_act,
+        {{ call.key_heads }}, {{ call.key_dim }}, {{ call.value_dim }}, {{ call.repeats }},
+        {{ call.head_block }}, {{ call.qk_norm_add }}, {{ call.qk_norm_epsilon }},
+        {{ call.round_normalized_qk }}, {{ call.tiled_value_heads | default(false) }},
+    )
+    for recurrent_start in tl.range(
+        0, {{ call.local_capacity }}, {{ amd_vtile }}
+    ):
+        local_values = recurrent_start + tl.arange(0, {{ amd_vtile }})[:, None]
+        recurrent_mask = (
+            (local_values < ({{ call.active_values }}))
+            & ({{ call.writer_active }})
+        )
+        global_values = {{ call.global_value }}
+        _flagmega_amd_gdn_core_hoisted(
+            {{ call.qkv }}, beta, decay, {{ call.state }},
+            {{ call.core_scratch }}, global_values, recurrent_mask,
+            normalized_key, normalized_query,
+            {{ call.key_heads }}, {{ call.key_dim }}, {{ call.head_block }}, {{ call.round_core }},
+        )
+{% else %}
+    cached_heads = tl.full((), -1, tl.int64)
+    beta = tl.zeros((), tl.float32)
+    decay = tl.zeros((), tl.float32)
+    normalized_key = tl.zeros((1, {{ call.head_block }}), tl.float32)
+    normalized_query = tl.zeros((1, {{ call.head_block }}), tl.float32)
+    for recurrent_start in tl.range(
+        0, {{ call.local_capacity }}, {{ amd_vtile }}
+    ):
+        local_values = recurrent_start + tl.arange(0, {{ amd_vtile }})[:, None]
+        recurrent_mask = (
+            (local_values < ({{ call.active_values }}))
+            & ({{ call.writer_active }})
+        )
+        global_values = {{ call.global_value }}
+        value_heads = (({{ call.global_projection_value }}) // {{ call.value_dim }}).to(tl.int64)
+        projection_active = (recurrent_start < ({{ call.active_values }})) & ({{ call.writer_active }})
+        if projection_active & (value_heads != cached_heads):
+{% if call.b_weight_encoding in ("IQ4_XS", "Q4_K") and call.a_weight_encoding in ("IQ4_XS", "Q4_K") %}
+            beta_projection, a_projection = _flagmega_amd_gdn_gate_rows(
+                {{ call.projection_input }}, {{ call.b_weight }}, {{ call.a_weight }}, value_heads,
+                {{ call.projection_dim }}, "{{ call.b_weight_encoding }}", "{{ call.a_weight_encoding }}",
+            )
+{% else %}
+            beta_projection = _flagmega_dense_rows(
+                {{ call.projection_input }}, {{ call.b_weight }}, value_heads, projection_active,
+                {{ call.projection_dim }}, {{ call.projection_tile }},
+                False, "{{ call.b_weight_encoding | default('') }}",
+                {{ call.packed_projection_q8_1 | default(false) }},
+            )
+            a_projection = _flagmega_dense_rows(
+                {{ call.projection_input }}, {{ call.a_weight }}, value_heads, projection_active,
+                {{ call.projection_dim }}, {{ call.projection_tile }},
+                False, "{{ call.a_weight_encoding | default('') }}",
+                {{ call.packed_projection_q8_1 | default(false) }},
+            )
+{% endif %}
+            beta, decay = _flagmega_gdn_head_gates(
+                beta_projection, a_projection, value_heads, projection_active,
+                {{ call.a_log }}, {{ call.dt_bias }}, {{ call.round_beta }},
+                GATE_MATH_MODE="{{ call.gate_math_mode | default('accurate') }}",
+            )
+            head_gv = tl.zeros((1, 1), tl.int64) + value_heads * {{ call.value_dim }}
+            head_act = tl.zeros((1, 1), tl.int1) | projection_active
+            normalized_key, normalized_query = _flagmega_amd_gdn_head_qk_columns(
+                {{ call.qkv }}, head_gv, head_act,
+                {{ call.key_heads }}, {{ call.key_dim }}, {{ call.value_dim }}, {{ call.repeats }},
+                {{ call.head_block }}, {{ call.qk_norm_add }}, {{ call.qk_norm_epsilon }},
+                {{ call.round_normalized_qk }}, {{ call.tiled_value_heads | default(false) }},
+            )
+            cached_heads = tl.where(projection_active, value_heads, -1)
+        _flagmega_amd_gdn_core_hoisted(
+            {{ call.qkv }}, beta, decay, {{ call.state }},
+            {{ call.core_scratch }}, global_values, recurrent_mask,
+            normalized_key, normalized_query,
+            {{ call.key_heads }}, {{ call.key_dim }}, {{ call.head_block }}, {{ call.round_core }},
+        )
+{% endif %}
+
+
+@triton.jit(noinline=True)
+def {{ call.symbol }}__norm({{ call.signature }}):
+{{ entry.mesh_coordinates() }}
+{% if amd_single_head %}
+    local_values = tl.arange(0, {{ call.local_capacity }})[:, None]
+    recurrent_norm_mask = (local_values < ({{ call.active_values }})) & ({{ call.writer_active }})
+    global_values = {{ call.global_value }}
+    _cur_nhead = tl.min(global_values // {{ call.value_dim }}).to(tl.int64)
+    _norm_head_offs = tl.arange(0, {{ call.value_dim }})
+    _hc = tl.load({{ call.core_scratch }} + _cur_nhead * {{ call.value_dim }} + _norm_head_offs).to(tl.float32)
+    _norm_inv_rms = tl.rsqrt(tl.sum(_hc * _hc, axis=0) / {{ call.value_dim }} + {{ call.epsilon }})
+    _core = tl.load({{ call.core_scratch }} + global_values, mask=recurrent_norm_mask, other=0.0)
+    _nw = tl.load({{ call.norm_weight }} + global_values % {{ call.value_dim }}, mask=recurrent_norm_mask, other=0.0).to(tl.float32)
+    _gate = tl.load({{ call.z }} + {{ call.z_offset }}, mask=recurrent_norm_mask, other=0.0).to(tl.float32)
+{% if (call.output_gate | default("silu")) == "sigmoid" %}
+    _act = tl.sigmoid(_gate)
+{% elif call.accurate_norm_silu | default(false) %}
+    _act = _gate / (1.0 + libdevice.exp(-_gate))
+{% else %}
+    _act = _flagmega_silu(_gate)
+{% endif %}
+    _res = _core * _norm_inv_rms * _nw * _act
+    tl.store({{ call.result }} + {{ call.result_offset }}, _res.to({{ call.result }}.dtype.element_ty), mask=recurrent_norm_mask)
+{% else %}
+    _norm_head = tl.full((), -1, tl.int64)
+    _norm_inv_rms = tl.zeros((), tl.float32)
+    _norm_head_offs = tl.arange(0, {{ call.value_dim }})
+    for recurrent_norm_start in tl.range(
+        0, {{ call.local_capacity }}, {{ amd_vtile }}
+    ):
+        local_values = recurrent_norm_start + tl.arange(0, {{ amd_vtile }})[:, None]
+        recurrent_norm_mask = (
+            (local_values < ({{ call.active_values }}))
+            & ({{ call.writer_active }})
+        )
+        global_values = {{ call.global_value }}
+        _cur_nhead = tl.min(global_values // {{ call.value_dim }}).to(tl.int64)
+        _cur_nact = (recurrent_norm_start < ({{ call.active_values }})) & ({{ call.writer_active }})
+        if _cur_nact & (_cur_nhead != _norm_head):
+            _hc = tl.load({{ call.core_scratch }} + _cur_nhead * {{ call.value_dim }} + _norm_head_offs).to(tl.float32)
+            _norm_inv_rms = tl.rsqrt(tl.sum(_hc * _hc, axis=0) / {{ call.value_dim }} + {{ call.epsilon }})
+            _norm_head = tl.where(_cur_nact, _cur_nhead, _norm_head)
+        _core = tl.load({{ call.core_scratch }} + global_values, mask=recurrent_norm_mask, other=0.0)
+        _nw = tl.load({{ call.norm_weight }} + global_values % {{ call.value_dim }}, mask=recurrent_norm_mask, other=0.0).to(tl.float32)
+        _gate = tl.load({{ call.z }} + {{ call.z_offset }}, mask=recurrent_norm_mask, other=0.0).to(tl.float32)
+{% if (call.output_gate | default("silu")) == "sigmoid" %}
+        _act = tl.sigmoid(_gate)
+{% elif call.accurate_norm_silu | default(false) %}
+        _act = _gate / (1.0 + libdevice.exp(-_gate))
+{% else %}
+        _act = _flagmega_silu(_gate)
+{% endif %}
+        _res = _core * _norm_inv_rms * _nw * _act
+        tl.store({{ call.result }} + {{ call.result_offset }}, _res.to({{ call.result }}.dtype.element_ty), mask=recurrent_norm_mask)
+{% endif %}
+
+
+{% if distributed_entry and amd_single_head and call.local_capacity * 2 == call.value_dim and mesh_hierarchy is defined and mesh_hierarchy | length == 2 and mesh_hierarchy[1] == 8 and tasks_per_owner | default(1) == 1 %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    {{ call.symbol }}__core({{ call.signature }})
+    tle.distributed_barrier(FLAGMEGA_AMD_PAIR_GROUP_1x2)
+    {{ call.symbol }}__norm({{ call.signature }})
+{% else %}
+{{ entry.phase_schedule(call, ("core", "norm")) }}
+{% endif %}
+{% endif %}
+{% endfor %}

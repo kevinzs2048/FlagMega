@@ -65,6 +65,52 @@ def {{ call.symbol }}__score(query_ptr, cache, table, layer, norm, rank_keys, n_
     query = tl.load(query_ptr + h[:, None] * {{ call.dim }} + query_d[None, :],
                     mask=(h[:, None] < {{ call.heads }}) & (query_d[None, :] < {{ call.dim }}),
                     other=0.).to(tl.float32)
+{% if platform | default("") == "amd" %}
+    _qsa_lds = tle.gpu.alloc([{{ call.dim_tile }}], tl.float32, nv_mma_shared_layout=False)
+    tok_v = tl.arange(0, {{ call.ratio_tile }})
+    tok_valid = tok_v < {{ call.ratio }}
+    d_valid = d < {{ call.dim }}
+    for group in tl.range(block_index, n_groups, block_count):
+{% if call.page_size % call.ratio == 0 and call.ratio == call.ratio_tile and call.dim == call.dim_tile %}
+        page = tl.load(table + group // {{ call.page_size // call.ratio }}).to(tl.int64)
+        base_g = (page * {{ call.cache_strides[0] }} + layer * {{ call.cache_strides[1] }}
+                  + ((group * {{ call.ratio }}) % {{ call.page_size }}) * {{ call.cache_strides[3] }})
+        keys = tl.load(cache + base_g + tok_v[:, None] * {{ call.cache_strides[3] }} + d[None, :]).to(tl.float32)
+{% else %}
+        pos = group * {{ call.ratio }} + tok_v
+        page = tl.load(table + pos // {{ call.page_size }}, mask=tok_valid, other=0).to(tl.int64)
+        base = (page * {{ call.cache_strides[0] }} + layer * {{ call.cache_strides[1] }}
+                + (pos % {{ call.page_size }}) * {{ call.cache_strides[3] }})
+        keys = tl.load(cache + base[:, None] + d[None, :], mask=tok_valid[:, None] & d_valid[None, :], other=0.).to(tl.float32)
+{% endif %}
+        pooled = (tl.sum(keys, axis=0) / {{ call.ratio }}).to(tl.bfloat16).to(tl.float32)
+        tl.store(tle.gpu.local_ptr(_qsa_lds, (d,)), pooled)
+        tl.debug_barrier()
+        paired = tl.load(tle.gpu.local_ptr(_qsa_lds, (partner,)))
+        tl.debug_barrier()
+        rms = tl.rsqrt(tl.sum(pooled * pooled, axis=0) / {{ call.dim }} + {{ call.epsilon }})
+        key = (pooled * rms * scale).to(tl.bfloat16).to(tl.float32)
+        paired = (paired * rms * partner_scale).to(tl.bfloat16).to(tl.float32)
+        angle = (group * {{ call.ratio }}).to(tl.float32) * inv_freq
+        signed_pair = tl.where(d < {{ call.rotary_half }}, -paired, paired)
+        rotated = key * tl.cos(angle) + signed_pair * tl.sin(angle)
+        key = tl.where(roped, rotated, key).to(tl.bfloat16).to(tl.float32)
+        scores = tl.sum(query * key[None, :], axis=1)
+        score = tl.sum(tl.maximum(scores, 0.), axis=0) * {{ call.scale }}
+{% if call.group_tile >= 1024 and (call.budget // call.ratio) == 512 and call.winner_tile == 512 %}
+        if n_groups <= 1024:
+            code32 = (score.to(tl.uint32, bitcast=True) & 0xFFFFFC00) | (1023 - group).to(tl.uint32)
+            tl.store(rank_keys.to(tl.pointer_type(tl.uint32)) + group, code32)
+        else:
+            high = score.to(tl.uint32, bitcast=True).to(tl.uint64) << 32
+            code = high | ({{ call.group_tile }} - group).to(tl.uint64)
+            tl.store(rank_keys + group, code)
+{% else %}
+        high = score.to(tl.uint32, bitcast=True).to(tl.uint64) << 32
+        code = high | ({{ call.group_tile }} - group).to(tl.uint64)
+        tl.store(rank_keys + group, code)
+{% endif %}
+{% else %}
     group_offsets = tl.arange(0, {{ call.score_tile }})
 {% if bind_score_layout %}
     scale = tle.gpu.set_layout(scale, {{ call.symbol }}__key_dim_layout)
@@ -126,7 +172,7 @@ def {{ call.symbol }}__score(query_ptr, cache, table, layer, norm, rank_keys, n_
         code = high | ({{ call.group_tile }} - groups).to(tl.uint64)
         tl.store(rank_keys + groups, code, mask=groups < n_groups)
 {% endif %}
-
+{% endif %}
 {% if ascend %}
 @triton.jit
 def {{ call.symbol }}__select(rank_keys, result, length, n_groups):
@@ -156,6 +202,21 @@ def {{ call.symbol }}__select(rank_keys, result, length, n_groups):
 
 @triton.jit(noinline=True)
 def {{ call.symbol }}__merge(rank_keys, n_groups):
+{% if platform | default("") == "amd" and call.group_tile >= 2048 and (call.budget // call.ratio) <= 1024 %}
+    if n_groups <= 1024:
+        g1 = tl.arange(0, 1024)
+        r1 = tl.sort(tl.load(rank_keys + g1, mask=g1 < n_groups, other=0), descending=True)
+        tl.store(rank_keys + g1, r1, mask=g1 < {{ call.budget // call.ratio }})
+    elif n_groups <= 2048:
+        g2 = tl.arange(0, 2048)
+        r2 = tl.sort(tl.load(rank_keys + g2, mask=g2 < n_groups, other=0), descending=True)
+        tl.store(rank_keys + g2, r2, mask=g2 < {{ call.budget // call.ratio }})
+    else:
+        groups = tl.arange(0, {{ call.group_tile }})
+        ranked = tl.load(rank_keys + groups, mask=groups < n_groups, other=0)
+        ranked = tl.sort(ranked, descending=True)
+        tl.store(rank_keys + groups, ranked, mask=groups < {{ call.budget // call.ratio }})
+{% else %}
     groups = tl.arange(0, {{ call.group_tile }})
     ranked = tl.load(rank_keys + groups, mask=groups < n_groups, other=0)
     ranked = tl.sort(ranked, descending=True)
@@ -167,6 +228,7 @@ def {{ call.symbol }}__merge(rank_keys, n_groups):
     tl.store(rank_keys + lane, winner.to(tl.uint64), mask=lane < {{ call.budget // call.ratio }})
 {% else %}
     tl.store(rank_keys + groups, ranked, mask=groups < {{ call.budget // call.ratio }})
+{% endif %}
 {% endif %}
 
 
@@ -192,6 +254,31 @@ def {{ call.symbol }}__emit(rank_keys, result, length, n_groups):
 {% endif %}
 
 {% endif %}
+
+{% if platform | default("") == "amd" and call.group_tile >= 1024 and (call.budget // call.ratio) == 512 and call.winner_tile == 512 %}
+@triton.jit(noinline=True)
+def {{ call.symbol }}__merge_emit_1k(rank_keys, result, length, n_groups, shard_x):
+    rk32 = rank_keys.to(tl.pointer_type(tl.uint32))
+    groups = tl.arange(0, 512)
+    a = tl.sort(tl.load(rk32 + groups), descending=True)
+    b = tl.sort(tl.load(rk32 + 512 + groups, mask=(512 + groups) < n_groups, other=0), descending=False)
+    top = tl.maximum(a, b)
+    winner = (1023 - (top & 0x3FF)).to(tl.int32)
+    chunk: tl.constexpr = ({{ call.width }} + 7) // 8
+    c_start = shard_x.to(tl.int32) * chunk
+    c_end = tl.minimum(c_start + chunk, {{ call.width }})
+    for tok in tl.static_range({{ call.ratio }}):
+        slot = groups * {{ call.ratio }} + tok
+        tl.store(result + slot, winner * {{ call.ratio }} + tok, mask=(slot >= c_start) & (slot < c_end))
+{% if call.ratio > 1 %}
+    if shard_x == 7:
+        token = tl.arange(0, {{ call.ratio_tile }})
+        tail = n_groups * {{ call.ratio }} + token
+        tl.store(result + {{ call.budget }} + token, tl.where(tail < length, tail, -1),
+                 mask=token < {{ call.ratio - 1 }})
+{% endif %}
+{% endif %}
+
 
 {% endif %}
 {{ entry.kernel_decorator(call) }}
@@ -231,20 +318,48 @@ def {{ call.symbol }}({{ call.signature }}):
         {{ call.symbol }}__score({{ call.query }}, {{ call.cache }}, {{ call.table }}, {{ call.layer }},
                              {{ call.norm }}, {{ call.rank_keys }}, n_groups, tl.cast(block_index, tl.int32), block_count)
 {{ entry.stage_barrier() | indent(4, true) }}
+{% if platform | default("") == "amd" and call.group_tile >= 1024 and (call.budget // call.ratio) == 512 and call.winner_tile == 512 %}
+        if n_groups <= 1024:
+            if {{ call.writer_active }}:
+                {{ call.symbol }}__merge_emit_1k({{ call.rank_keys }}, {{ call.result }}, length, n_groups, shard_x)
+        else:
+            if block_index == 0:
+                {{ call.symbol }}__merge({{ call.rank_keys }}, n_groups)
+{{ entry.stage_barrier() | indent(8, true) }}
+            if {{ call.writer_active }}:
+                {{ call.symbol }}__emit({{ call.rank_keys }}, {{ call.result }}, length, n_groups)
+{% else %}
         if block_index == 0:
             {{ call.symbol }}__merge({{ call.rank_keys }}, n_groups)
 {{ entry.stage_barrier() | indent(4, true) }}
         # A block-private result needs a local copy for every consumer.
         if {{ call.writer_active }}:
             {{ call.symbol }}__emit({{ call.rank_keys }}, {{ call.result }}, length, n_groups)
+{% endif %}
     else:
 {% endif %}
 {% endif %}
 {% if call.qsa_phase | default("") != "score" %}
+{% if platform | default("") == "amd" and distributed_entry and mesh_hierarchy is defined and mesh_hierarchy | length == 2 and mesh_hierarchy[1] == 8 %}
 {{ "    " if not call.can_rank else "        " }}if {{ call.writer_active }}:
-{{ "    " if not call.can_rank else "        " }}    output = tl.arange(0, {{ call.output_tile }})
-{{ "    " if not call.can_rank else "        " }}    tl.store({{ call.result }} + output, tl.where(output < length, output, -1),
-{{ "    " if not call.can_rank else "        " }}             mask=output < {{ call.width }})
+{{ "    " if not call.can_rank else "        " }}    _qsa_lim = tl.minimum(length, {{ call.width }})
+{{ "    " if not call.can_rank else "        " }}    if length >= 65:
+{{ "    " if not call.can_rank else "        " }}        _qsa_ch = (_qsa_lim + 7) // 8
+{{ "    " if not call.can_rank else "        " }}        _qsa_cs = tl.minimum(shard_x.to(tl.int32) * _qsa_ch, _qsa_lim)
+{{ "    " if not call.can_rank else "        " }}        _qsa_ce = tl.minimum(_qsa_cs + _qsa_ch, _qsa_lim)
+{{ "    " if not call.can_rank else "        " }}        for _qsa_out0 in tl.range(_qsa_cs, _qsa_ce, 256):
+{{ "    " if not call.can_rank else "        " }}            output = _qsa_out0 + tl.arange(0, 256)
+{{ "    " if not call.can_rank else "        " }}            tl.store({{ call.result }} + output, output, mask=output < _qsa_ce)
+{{ "    " if not call.can_rank else "        " }}    else:
+{{ "    " if not call.can_rank else "        " }}        output = tl.arange(0, 64)
+{{ "    " if not call.can_rank else "        " }}        tl.store({{ call.result }} + output, tl.where(output < length, output, -1), mask=output < _qsa_lim)
+{% else %}
+{{ "    " if not call.can_rank else "        " }}if {{ call.writer_active }}:
+{{ "    " if not call.can_rank else "        " }}    for _qsa_out0 in tl.range(0, {{ call.width }}, 256):
+{{ "    " if not call.can_rank else "        " }}        output = _qsa_out0 + tl.arange(0, 256)
+{{ "    " if not call.can_rank else "        " }}        tl.store({{ call.result }} + output, tl.where(output < length, output, -1),
+{{ "    " if not call.can_rank else "        " }}                 mask=output < {{ call.width }})
+{% endif %}
 {% endif %}
 {% endif %}
 {% endfor %}

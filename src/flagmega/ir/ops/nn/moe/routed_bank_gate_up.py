@@ -13,7 +13,7 @@ from flagmega.ir.ops.nn.moe._sparse_experts import role_axes
 from flagmega.ir.type_pattern import has_rank, is_tensor
 
 
-ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "none"}
+ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "none", "Q4_K": "ggml_q8_1"}
 
 
 @op_definition("nn.routed_bank_gate_up", namespace="nn", functional_name="routed_bank_gate_up")
@@ -93,8 +93,9 @@ class RoutedBankGateUp(OpDefinition):
     def evaluate(cls, node, arguments, context):
         value, ids, gate, up = arguments
         torch = context.torch
-        if node.attrs["activation_quantization"] == "ggml_q8_1_fp32":
-            value = ggml_q8_1_dequantize(value, fp32=True)
+        mode = node.attrs["activation_quantization"]
+        if mode in ("ggml_q8_1_fp32", "ggml_q8_1"):
+            value = ggml_q8_1_dequantize(value, fp32=(mode == "ggml_q8_1_fp32"))
         encoding = node.attrs["weight_encoding"]
         chosen = ids.reshape(-1).long()
         rows = gate.shape[1]

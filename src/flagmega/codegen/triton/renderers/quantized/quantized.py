@@ -516,6 +516,10 @@ def _block_fp8_call(raw) -> dict[str, object]:
             context.update(_iq4_projection_alignment(value_abi, weight["abi"]))
     elif raw["parameters"].get("iq4_xs_dp4a"):
         context.update(_iq4_dp4a_context(raw, context, value_abi, weight["abi"], global_n_size, global_k_size, local_m))
+    if raw["parameters"].get("amd_q4_k_dp4a") or raw["parameters"].get("amd_q6_k_dp4a"):
+        context["amd_q4_k_dp4a"] = bool(raw["parameters"].get("amd_q4_k_dp4a"))
+        context["amd_q6_k_dp4a"] = bool(raw["parameters"].get("amd_q6_k_dp4a"))
+        context["dp4a_tile_n"] = raw["parameters"]["dp4a_tile_n"]
     if raw["parameters"].get("q6_k_dp4a"):
         if (encoding != "Q6_K" or context["activation_quantization"] != "ggml_q8_1"
                 or local_m != 1 or global_k_size % 512

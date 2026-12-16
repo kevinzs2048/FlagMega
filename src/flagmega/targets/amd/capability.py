@@ -134,9 +134,14 @@ def Gfx1100Capability() -> AmdCapability:
     return AmdCapability(gfx_arch="gfx1100")
 
 
+def Gfx1151Capability() -> AmdCapability:
+    """Radeon 8060S (Strix Halo) — RDNA3.5, 20 WGPs, wave32, 64 KB LDS, WMMA."""
+    return AmdCapability(gfx_arch="gfx1151")
+
+
 def Gfx1201Capability() -> AmdCapability:
     """Radeon AI PRO R9700 — RDNA4, wave32, 64 KB LDS, WMMA + FP8."""
     return AmdCapability(gfx_arch="gfx1201", supports_fp8=True, supports_fp8_mma=True)
 
 
-__all__ = ["AmdCapability", "Gfx1100Capability", "Gfx1201Capability"]
+__all__ = ["AmdCapability", "Gfx1100Capability", "Gfx1151Capability", "Gfx1201Capability"]

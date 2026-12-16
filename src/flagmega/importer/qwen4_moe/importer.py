@@ -337,6 +337,10 @@ class Qwen4MoeImporter:
             if prefix + combined in self.checkpoint.keys:
                 del types[stem + "input_mix_weight_down.weight"], types[stem + "block_inject_weight.weight"]
                 types[combined] = tensor_type("bfloat16", (c.hc_lowrank + c.hc_count, c.hc_width))
+        shexp_gate = "mlp.shared_expert_gate.weight"
+        if prefix + shexp_gate in self.checkpoint.keys:
+            if self.checkpoint.tensor_info(prefix + shexp_gate).shape == (c.hidden_size,):
+                types[shexp_gate] = tensor_type("float32", (c.hidden_size,))
         return types
 
     def import_module(self):

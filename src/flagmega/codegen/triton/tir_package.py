@@ -621,6 +621,462 @@ def _attach_greedy_sample_workspace_slots(call):
         call["partial_workspace_slots"] = slots
 
 
+def _split_top_level_csv(text: str) -> list[str]:
+    out, depth, cur = [], 0, []
+    for ch in text:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            item = "".join(cur).strip()
+            if item:
+                out.append(item)
+            cur = []
+        else:
+            cur.append(ch)
+    item = "".join(cur).strip()
+    if item:
+        out.append(item)
+    return out
+
+
+def _fuse_amd_hc_program(local: dict[str, object]) -> None:
+    """Fuse AMD chip-shared HC event chains to eliminate redundant grid barriers and scratch traffic."""
+    if local.get("platform") != "amd":
+        return
+    mh = local.get("mesh_hierarchy")
+    if not (isinstance(mh, (list, tuple)) and len(mh) == 2 and mh[0] * mh[1] == 64):
+        return
+    if local.get("tasks_per_owner", 1) != 1:
+        return
+    calls = list(local.get("render_calls") or ())
+    if not calls:
+        return
+    by_sym = {c["symbol"]: dict(c) for c in calls if isinstance(c, dict) and "symbol" in c}
+    removed_syms: set[str] = set()
+
+    def _is_grid_barrier(ev: dict) -> bool:
+        return ev.get("kind") == "barrier" and ev.get("scope", "grid") == "grid" and not ev.get("barrier_axis_group_key")
+
+    def _is_local_barrier(ev: dict) -> bool:
+        return ev.get("kind") == "barrier" and ev.get("scope") != "grid"
+
+    def _rewrite_events(events: list[dict]) -> list[dict]:
+        out: list[dict] = []
+        i, n = 0, len(events)
+        while i < n:
+            # Pattern 5: staged_routing -> grid barrier -> routed_bank_gate_up (cooperative)
+            p5_span = 0
+            e_sr = e_gu = None
+            if i + 2 < n and _is_grid_barrier(events[i + 1]):
+                e_sr, e_gu, p5_span = events[i], events[i + 2], 3
+            elif i + 1 < n and events[i + 1].get("barrier_before") and not _is_grid_barrier(events[i + 1]):
+                e_sr, e_gu, p5_span = events[i], events[i + 1], 2
+            if p5_span:
+                csr = by_sym.get(e_sr.get("symbol", ""))
+                cgu = by_sym.get(e_gu.get("symbol", ""))
+                if (csr and cgu
+                        and csr.get("family") == "staged_routing" and csr.get("variant") == "local"
+                        and csr.get("rows") == 1 and csr.get("tile") == 256 and csr.get("capacity") == 256
+                        and csr.get("k") == 8 and not csr.get("has_bias") and csr.get("arithmetic") == "standard"
+                        and cgu.get("family") == "routed_bank_gate_up" and cgu.get("cooperative")
+                        and cgu.get("routes") == 8 and cgu.get("hidden_size") == 2048):
+                    gu_params = set(_split_top_level_csv(cgu.get("signature", "")))
+                    if set(_split_top_level_csv(csr.get("signature", ""))) <= gu_params:
+                        cgu["amd_fused_staged_routing"] = {
+                            "logits_source": csr["source"],
+                            "scores_out": csr["values_pointer"],
+                            "ids_out": csr["indices_pointer"],
+                            "scoring": csr.get("scoring", "softmax"),
+                            "normalize": bool(csr.get("normalize", True)),
+                            "scaling": csr.get("scaling", 1.0),
+                        }
+                        removed_syms.add(csr["symbol"])
+                        new_gu = dict(e_gu)
+                        if e_sr.get("barrier_before"):
+                            new_gu["barrier_before"] = True
+                            if "barrier_scope" in e_sr:
+                                new_gu["barrier_scope"] = e_sr["barrier_scope"]
+                        else:
+                            new_gu["barrier_before"] = False
+                        out.append(new_gu)
+                        i += p5_span
+                        continue
+            # Pattern 4: shared_gate (block_fp8 K=2048 N_loc=8 Q4_K) + shared_up + elementwise/mul(silu)
+            c0_gu = by_sym.get(events[i].get("symbol", ""))
+            if (c0_gu and c0_gu.get("family") == "block_fp8" and c0_gu.get("weight_encoding") == "Q4_K"
+                    and c0_gu.get("k") == 2048 and c0_gu.get("local_n_capacity") == 8
+                    and "block_local_data" in str(c0_gu.get("result", ""))):
+                j = i + 1
+                while j < n and _is_local_barrier(events[j]):
+                    j += 1
+                c_up = by_sym.get(events[j].get("symbol", "")) if j < n else None
+                if (c_up and c_up.get("family") == "block_fp8" and c_up.get("weight_encoding") == "Q4_K"
+                        and c_up.get("k") == 2048 and c_up.get("local_n_capacity") == 8
+                        and c_up.get("value") == c0_gu.get("value")
+                        and "block_local_data" in str(c_up.get("result", ""))):
+                    k = j + 1
+                    while k < n and _is_local_barrier(events[k]):
+                        k += 1
+                    c_mul = by_sym.get(events[k].get("symbol", "")) if k < n else None
+                    if (c_mul and c_mul.get("family") == "elementwise" and c_mul.get("variant") == "mul"
+                            and c_mul.get("local_capacity") == 8
+                            and c_mul.get("lhs") == c0_gu.get("result")
+                            and c_mul.get("rhs") == c_up.get("result")
+                            and any("sigmoid" in ln for ln in (c_mul.get("fusion_lines") or ()))):
+                        p_g = _split_top_level_csv(c0_gu.get("signature", ""))
+                        a_g = _split_top_level_csv(events[i].get("arguments", ""))
+                        p_u = _split_top_level_csv(c_up.get("signature", ""))
+                        a_u = _split_top_level_csv(events[j].get("arguments", ""))
+                        if len(p_g) == len(a_g) and len(p_u) == len(a_u):
+                            mp, ma = list(p_g), list(a_g)
+                            for pn, ae in zip(p_u, a_u):
+                                if pn not in mp:
+                                    mp.append(pn)
+                                    ma.append(ae)
+                            c0_gu["signature"] = ", ".join(mp)
+                            c0_gu["amd_fused_shared_gate_up"] = {
+                                "up_weight": c_up["weight"],
+                                "out_result": c_mul["result"],
+                            }
+                            removed_syms.add(c_up["symbol"])
+                            removed_syms.add(c_mul["symbol"])
+                            out.append({**events[i], "arguments": ", ".join(ma)})
+                            i = k + 1
+                            continue
+            # Pattern 3: shared_expert_gate 8-call + 1-grid-barrier chain -> single fused call
+            # Sequence: broadcast_to(x[2048]), [local_bar], mul(x*gate_w), grid_bar, reduce_sum,
+            #           [local_bar], pad, [local_bar], sigmoid, [local_bar], broadcast_to,
+            #           [local_bar], mul(shared_down*sig), [local_bar], add(routed_down+shared)
+            c0 = by_sym.get(events[i].get("symbol", ""))
+            if c0 and c0.get("family") == "broadcast_to" and c0.get("capacity") == 2048:
+                # Scan forward through the fixed 8-op chain (allowing optional local barriers between ops)
+                chain_evs = [events[i]]
+                chain_cs = [c0]
+                j = i + 1
+                expected = [
+                    ("elementwise", "mul"),
+                    ("GRID_BAR", None),
+                    ("reduce_sum", None),
+                    ("pad", None),
+                    ("elementwise", "sigmoid"),
+                    ("broadcast_to", None),
+                    ("elementwise", "mul"),
+                    ("elementwise", "add"),
+                ]
+                ok = True
+                for fam, var in expected:
+                    while j < n and _is_local_barrier(events[j]):
+                        j += 1
+                    if j >= n:
+                        ok = False
+                        break
+                    ev = events[j]
+                    if fam == "GRID_BAR":
+                        if not _is_grid_barrier(ev):
+                            ok = False
+                            break
+                        j += 1
+                        continue
+                    c = by_sym.get(ev.get("symbol", ""))
+                    if not c or c.get("family") != fam or (var is not None and c.get("variant") != var):
+                        ok = False
+                        break
+                    chain_evs.append(ev)
+                    chain_cs.append(c)
+                    j += 1
+                if ok and len(chain_cs) == 8:
+                    # chain_cs: [0]=bcast_x, [1]=mul_xw, [2]=rsum, [3]=pad, [4]=sig, [5]=bcast_sig, [6]=mul_sd, [7]=add_out
+                    c_bx, c_mxw, c_msd, c_add = chain_cs[0], chain_cs[1], chain_cs[6], chain_cs[7]
+                    e_mxw, e_add = chain_evs[1], chain_evs[7]
+                    if c_msd.get("local_capacity") == 32 and c_add.get("local_capacity") == 32:
+                        p_mxw = _split_top_level_csv(c_mxw.get("signature", ""))
+                        a_mxw = _split_top_level_csv(e_mxw.get("arguments", ""))
+                        p_add = _split_top_level_csv(c_add.get("signature", ""))
+                        a_add = _split_top_level_csv(e_add.get("arguments", ""))
+                        if len(p_mxw) == len(a_mxw) and len(p_add) == len(a_add):
+                            mp, ma = list(p_add), list(a_add)
+                            for pn, ae in zip(p_mxw, a_mxw):
+                                if pn not in mp:
+                                    mp.append(pn)
+                                    ma.append(ae)
+                            c_add["signature"] = ", ".join(mp)
+                            c_add["amd_fused_shared_gate_add"] = {
+                                "x_src": c_bx["source"],
+                                "gate_w": c_mxw["rhs"],
+                                "shared_down": c_msd["lhs"],
+                                "routed_down": c_add["lhs"],
+                                "out_result": c_add["result"],
+                            }
+                            for cc_rm in chain_cs[:-1]:
+                                removed_syms.add(cc_rm["symbol"])
+                            new_add = {**e_add, "arguments": ", ".join(ma), "barrier_before": bool(events[i].get("barrier_before"))}
+                            if events[i].get("barrier_before") and "barrier_scope" in events[i]:
+                                new_add["barrier_scope"] = events[i]["barrier_scope"]
+                            out.append(new_add)
+                            i = j
+                            continue
+            # Pattern 1a: [gate, barrier, up, barrier, collapse] (explicit barrier events)
+            # Pattern 1b: [gate, up(barrier_before), collapse(barrier_before)] (inline barrier_before)
+            p1_span = 0
+            e_gate = e_up = e_col = None
+            if i + 4 < n and _is_grid_barrier(events[i + 1]) and _is_grid_barrier(events[i + 3]):
+                e_gate, e_up, e_col, p1_span = events[i], events[i + 2], events[i + 4], 5
+            elif (i + 2 < n and events[i + 1].get("barrier_before") and events[i + 2].get("barrier_before")
+                  and not _is_grid_barrier(events[i + 1]) and not _is_grid_barrier(events[i + 2])):
+                e_gate, e_up, e_col, p1_span = events[i], events[i + 1], events[i + 2], 3
+            if p1_span:
+                cg = by_sym.get(e_gate.get("symbol", ""))
+                cu = by_sym.get(e_up.get("symbol", ""))
+                cc = by_sym.get(e_col.get("symbol", ""))
+                if (cg and cu and cc
+                        and cg.get("family") == "hc_pre_down_gate" and cg.get("chip_shared")
+                        and cu.get("family") == "dense_matmul"
+                        and cc.get("family") == "hc_pre_collapse" and cc.get("chip_shared")
+                        and cg.get("tokens") == 1 and cc.get("tokens") == 1
+                        and cg.get("up_rank") == 256 and cu.get("local_k_capacity") == 256
+                        and cc.get("hc_count") == 4 and cc.get("width") == 2048
+                        and cg.get("result") == cu.get("source")
+                        and cu.get("result") == cc.get("up")
+                        and not (cu.get("fusion_post_lines") or ())):
+                    up_params = set(_split_top_level_csv(cu.get("signature", "")))
+                    if (set(_split_top_level_csv(cg.get("signature", ""))) <= up_params
+                            and set(_split_top_level_csv(cc.get("signature", ""))) <= up_params):
+                        cu["amd_fused_hc_collapse"] = {
+                            "down": cg["down"],
+                            "rank": cg["rank"],
+                            "up_rank": cg["up_rank"],
+                            "down_scale": cg["down_scale"],
+                            "inject": cg.get("inject"),
+                            "inject_in_scale": cg.get("inject_in_scale", 1.0),
+                            "inject_out_scale": cg.get("inject_out_scale", 1.0),
+                            "norm": cc["norm"],
+                            "mixed_result": cc["result"],
+                            "stream_scale": cc["stream_scale"],
+                            "hc_count": cc["hc_count"],
+                            "width": cc["width"],
+                        }
+                        removed_syms.add(cg["symbol"])
+                        removed_syms.add(cc["symbol"])
+                        new_up = dict(e_up)
+                        if e_gate.get("barrier_before"):
+                            new_up["barrier_before"] = True
+                            if "barrier_scope" in e_gate:
+                                new_up["barrier_scope"] = e_gate["barrier_scope"]
+                        else:
+                            new_up["barrier_before"] = False
+                        out.append(new_up)
+                        i += p1_span
+                        continue
+            # Pattern 2a: [hyper_inject, barrier, hc_pre_norm] or 2b: [hyper_inject, hc_pre_norm(barrier_before)]
+            p2_span = 0
+            e_inj = e_norm = None
+            if i + 2 < n and _is_grid_barrier(events[i + 1]):
+                e_inj, e_norm, p2_span = events[i], events[i + 2], 3
+            elif i + 1 < n and events[i + 1].get("barrier_before") and not _is_grid_barrier(events[i + 1]):
+                e_inj, e_norm, p2_span = events[i], events[i + 1], 2
+            if p2_span:
+                ci = by_sym.get(e_inj.get("symbol", ""))
+                cn = by_sym.get(e_norm.get("symbol", ""))
+                if (ci and cn
+                        and ci.get("family") == "hyper_inject"
+                        and cn.get("family") == "hc_pre_norm" and cn.get("chip_shared")
+                        and ci.get("tokens") == 1 and cn.get("tokens") == 1
+                        and ci.get("gates") == 4 and cn.get("hc_count") == 4
+                        and ci.get("width") == 2048 and cn.get("width") == 2048
+                        and ci.get("result") == cn.get("streams")
+                        and not cn.get("residual")):
+                    inj_p = _split_top_level_csv(ci.get("signature", ""))
+                    inj_a = _split_top_level_csv(e_inj.get("arguments", ""))
+                    norm_p = _split_top_level_csv(cn.get("signature", ""))
+                    norm_a = _split_top_level_csv(e_norm.get("arguments", ""))
+                    if len(inj_p) == len(inj_a) and len(norm_p) == len(norm_a):
+                        merged_p = list(norm_p)
+                        merged_a = list(norm_a)
+                        for p_name, a_expr in zip(inj_p, inj_a):
+                            if p_name not in merged_p:
+                                merged_p.append(p_name)
+                                merged_a.append(a_expr)
+                        cn["signature"] = ", ".join(merged_p)
+                        cn["amd_fused_inject"] = {
+                            "streams": ci["streams"],
+                            "value": ci["value"],
+                            "injection": ci["injection"],
+                            "result": ci["result"],
+                        }
+                        removed_syms.add(ci["symbol"])
+                        new_norm = {**e_norm, "arguments": ", ".join(merged_a)}
+                        if e_inj.get("barrier_before"):
+                            new_norm["barrier_before"] = True
+                            if "barrier_scope" in e_inj:
+                                new_norm["barrier_scope"] = e_inj["barrier_scope"]
+                        else:
+                            new_norm["barrier_before"] = False
+                        out.append(new_norm)
+                        i += p2_span
+                        continue
+            out.append(events[i])
+            i += 1
+        # Pass 2 (Pattern 6): [rgu+route, GRID_BAR, rd, sgu, GRID_BAR, sd, sga]
+        # -> [rgu+route+sgu, GRID_BAR, rd, sd+sga_lb] (deletes 1 GRID_BAR, 1 Q8 quant(2048), 2 calls per layer!)
+        out2: list[dict] = []
+        i, n2 = 0, len(out)
+        while i < n2:
+            c_rgu = by_sym.get(out[i].get("symbol", ""))
+            if (c_rgu and c_rgu.get("family") == "routed_bank_gate_up"
+                    and c_rgu.get("amd_fused_staged_routing") is not None
+                    and c_rgu.get("hidden_size") == 2048 and c_rgu.get("expert_rows") == 512
+                    and c_rgu.get("routes") == 8):
+                # Match: e_rgu, bar1, e_rd, e_sgu, bar2, e_sd, e_sga (explicit grid barriers or barrier_before)
+                j = i + 1
+                bar1_ev = None
+                if j < n2 and _is_grid_barrier(out[j]):
+                    bar1_ev = out[j]
+                    j += 1
+                e_rd = out[j] if j < n2 else None
+                c_rd = by_sym.get(e_rd.get("symbol", "")) if e_rd else None
+                j2 = j + 1
+                while j2 < n2 and _is_local_barrier(out[j2]):
+                    j2 += 1
+                e_sgu = out[j2] if j2 < n2 else None
+                c_sgu = by_sym.get(e_sgu.get("symbol", "")) if e_sgu else None
+                j3 = j2 + 1
+                has_bar2 = False
+                if j3 < n2 and _is_grid_barrier(out[j3]):
+                    has_bar2 = True
+                    j3 += 1
+                e_sd = out[j3] if j3 < n2 else None
+                if e_sd and e_sd.get("barrier_before"):
+                    has_bar2 = True
+                c_sd = by_sym.get(e_sd.get("symbol", "")) if e_sd else None
+                j4 = j3 + 1
+                while j4 < n2 and _is_local_barrier(out[j4]):
+                    j4 += 1
+                e_sga = out[j4] if j4 < n2 else None
+                c_sga = by_sym.get(e_sga.get("symbol", "")) if e_sga else None
+                if (c_rd and c_sgu and c_sd and c_sga and has_bar2
+                        and c_rd.get("family") == "routed_bank_down" and c_rd.get("cooperative")
+                        and c_rd.get("hidden_size") == 512 and c_rd.get("expert_rows") == 2048 and c_rd.get("routes") == 8
+                        and c_sgu.get("family") == "block_fp8" and c_sgu.get("amd_fused_shared_gate_up") is not None
+                        and str(c_rgu["pointers"][0]) in str(c_sgu.get("value", ""))
+                        and c_sd.get("family") == "block_fp8" and c_sd.get("weight_encoding") in ("Q4_K", "Q6_K")
+                        and c_sd.get("k") == 512 and c_sd.get("local_n_capacity") == 32
+                        and c_sga.get("family") == "elementwise" and c_sga.get("amd_fused_shared_gate_add") is not None
+                        and c_sga["amd_fused_shared_gate_add"]["routed_down"] == c_rd["pointers"][4]):
+                    p_rgu = _split_top_level_csv(c_rgu.get("signature", ""))
+                    a_rgu = _split_top_level_csv(out[i].get("arguments", ""))
+                    p_sgu = _split_top_level_csv(c_sgu.get("signature", ""))
+                    a_sgu = _split_top_level_csv(e_sgu.get("arguments", ""))
+                    p_sd = _split_top_level_csv(c_sd.get("signature", ""))
+                    a_sd = _split_top_level_csv(e_sd.get("arguments", ""))
+                    p_sga = _split_top_level_csv(c_sga.get("signature", ""))
+                    a_sga = _split_top_level_csv(e_sga.get("arguments", ""))
+                    if (len(p_rgu) == len(a_rgu) and len(p_sgu) == len(a_sgu)
+                            and len(p_sd) == len(a_sd) and len(p_sga) == len(a_sga)):
+                        mp1, ma1 = list(p_rgu), list(a_rgu)
+                        for pn, ae in zip(p_sgu, a_sgu):
+                            if pn not in mp1:
+                                mp1.append(pn)
+                                ma1.append(ae)
+                        c_rgu["signature"] = ", ".join(mp1)
+                        c_rgu["amd_fused_shared_gate_up"] = {
+                            "gate_weight": c_sgu["weight"],
+                            "up_weight": c_sgu["amd_fused_shared_gate_up"]["up_weight"],
+                            "out_result": c_sgu["amd_fused_shared_gate_up"]["out_result"],
+                        }
+                        mp2, ma2 = list(p_sd), list(a_sd)
+                        for pn, ae in zip(p_sga, a_sga):
+                            if pn not in mp2:
+                                mp2.append(pn)
+                                ma2.append(ae)
+                        c_sd["signature"] = ", ".join(mp2)
+                        sga = c_sga["amd_fused_shared_gate_add"]
+                        c_sd["amd_fused_shared_down_gate_add_lb"] = {
+                            "x_src": sga["x_src"],
+                            "gate_w": sga["gate_w"],
+                            "routed_down": sga["routed_down"],
+                            "out_result": sga["out_result"],
+                        }
+                        removed_syms.add(c_sgu["symbol"])
+                        removed_syms.add(c_sga["symbol"])
+                        out2.append({**out[i], "arguments": ", ".join(ma1)})
+                        if bar1_ev is not None:
+                            out2.append(bar1_ev)
+                        out2.append(e_rd)
+                        new_sd = {**e_sd, "arguments": ", ".join(ma2), "barrier_before": False}
+                        out2.append(new_sd)
+                        i = j4 + 1
+                        continue
+            out2.append(out[i])
+            i += 1
+        return out2
+
+    new_dfs = []
+    for df in local.get("device_functions") or ():
+        if isinstance(df, dict):
+            sched = df.get("schedule")
+            if isinstance(sched, dict) and isinstance(sched.get("consumer_events"), list):
+                new_dfs.append({**df, "schedule": {**sched, "consumer_events": _rewrite_events(sched["consumer_events"])}})
+            elif isinstance(df.get("events"), list):
+                new_dfs.append({**df, "events": _rewrite_events(df["events"])})
+            else:
+                new_dfs.append(df)
+        else:
+            new_dfs.append(df)
+    if local.get("device_functions") is not None:
+        local["device_functions"] = new_dfs
+    # Pattern 7: Inter-layer hyper_inject (4 CTAs on row 0) -> amd_row0 (8-CTA) barrier -> hc_pre_norm (4 CTAs on row 0)
+    row0_end_funcs: set[str] = set()
+    row0_start_funcs: set[str] = set()
+    for df in new_dfs:
+        if not isinstance(df, dict):
+            continue
+        fname = df.get("function")
+        sched = df.get("schedule")
+        evs = sched.get("consumer_events") if isinstance(sched, dict) else df.get("events")
+        if not fname or not isinstance(evs, list) or not evs:
+            continue
+        first_c = by_sym.get(evs[0].get("symbol", ""))
+        if (first_c and first_c.get("family") == "hc_pre_norm" and first_c.get("chip_shared")
+                and first_c.get("tokens") == 1 and first_c.get("hc_count") == 4
+                and first_c.get("width") == 2048 and not first_c.get("residual")
+                and len(evs) > 1 and _is_grid_barrier(evs[1])):
+            row0_start_funcs.add(fname)
+        last_c = by_sym.get(evs[-1].get("symbol", ""))
+        if (last_c and last_c.get("family") == "hyper_inject"
+                and last_c.get("tokens") == 1 and last_c.get("gates") == 4
+                and last_c.get("width") == 2048):
+            row0_end_funcs.add(fname)
+            last_c["amd_row0_4cta"] = True
+    if isinstance(local.get("entry_events"), list):
+        ee = _rewrite_events(local["entry_events"])
+        if row0_end_funcs:
+            ee2: list[dict] = []
+            for idx, ev in enumerate(ee):
+                if (_is_grid_barrier(ev) and idx > 0 and idx + 1 < len(ee)
+                        and ee[idx - 1].get("kind") == "function_call"
+                        and ee[idx - 1].get("callee") in row0_end_funcs):
+                    nxt = ee[idx + 1]
+                    nxt_ok = False
+                    if nxt.get("kind") == "function_call" and nxt.get("callee") in row0_start_funcs:
+                        nxt_ok = True
+                    else:
+                        nc = by_sym.get(nxt.get("symbol", ""))
+                        if (nc and nc.get("family") == "hc_pre_norm" and nc.get("chip_shared")
+                                and nc.get("tokens") == 1 and nc.get("hc_count") == 4
+                                and nc.get("width") == 2048 and not nc.get("residual")
+                                and idx + 2 < len(ee) and _is_grid_barrier(ee[idx + 2])):
+                            nxt_ok = True
+                    if nxt_ok:
+                        ee2.append({**ev, "scope": "amd_row0"})
+                        continue
+                ee2.append(ev)
+            ee = ee2
+        local["entry_events"] = ee
+    local["render_calls"] = [by_sym[c["symbol"]] for c in calls if c["symbol"] not in removed_syms]
+
+
 def prepare_tir_package(
     descriptor: dict[str, object], renderer_version: str
 ) -> dict[str, object]:
@@ -653,6 +1109,7 @@ def prepare_tir_package(
                      "scoped_entry_arguments": program.get("scoped_entry_arguments", ()),
                      "entry_inline_function": program.get("entry_inline_function"),
                      "tasks_per_owner": program.get("tasks_per_owner", 1)}
+        _fuse_amd_hc_program(local)
         programs.append({**program, "rendered_source": registry.render("module.py.jinja", local)})
     return {**descriptor, "programs": programs}
 

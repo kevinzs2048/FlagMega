@@ -108,16 +108,105 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
 {% set native_tiles = (call.local_n_capacity + tile_n - 1) // tile_n %}
 {% set amd_native_helper = native_hooks and block_fp8_native_gguf_helpers is defined %}
+{% set amd_q8_dp4a = (block_fp8_simt_platform | default("") == "amd") and (call.local_m | default(1) == 1) and (activation_quantization == "ggml_q8_1") and (call.weight_encoding in ("Q4_K", "Q6_K")) and (call.k >= 256) and ((call.k % 256) == 0) and (call.k in (256, 512, 1024, 2048, 4096, 8192)) and ((not tiled and tile_n in (8, 16)) or (tiled and (call.amd_q4_k_dp4a | default(false) or call.amd_q6_k_dp4a | default(false)) and tile_n >= 8 and (tile_n % 8 == 0))) %}
+{% if amd_q8_dp4a and not tiled and tile_n in (8, 16) %}
+{% set tile_n = 4 if call.k >= 2048 else (16 if (call.k == 512 and call.local_n_capacity % 16 == 0) else 8) %}
+{% endif %}
 {% if native_activation %}
 {% include native_gguf_activation_prologue %}
+{% elif amd_q8_dp4a %}
+    _amd_q8_words = tle.gpu.alloc([{{ call.k // 4 }}], tl.int32, nv_mma_shared_layout=False)
+    _amd_q8_d = tle.gpu.alloc([{{ call.k // 32 }}], tl.float32, nv_mma_shared_layout=False)
+{% if call.weight_encoding == "Q6_K" %}
+    _amd_q8_aux = tle.gpu.alloc([{{ call.k // 16 }}], tl.int32, nv_mma_shared_layout=False)
+    _flagmega_amd_q8_quantize_q6_lds({{ call.value_row | default(call.value) }}, _amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.k }})
+{% else %}
+    _amd_q8_aux = tle.gpu.alloc([{{ call.k // 32 }}], tl.float32, nv_mma_shared_layout=False)
+    _flagmega_amd_q8_quantize_q4_lds({{ call.value_row | default(call.value) }}, _amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.k }})
 {% endif %}
+{% endif %}
+{% set amd_grid_size = (mesh_hierarchy[0] * mesh_hierarchy[1]) if (mesh_hierarchy is defined and mesh_hierarchy | length == 2) else 0 %}
+{% set amd_static_lb = amd_q8_dp4a and (not tiled) and (tile_n == 4) and (amd_grid_size == 64) and ("block_local_data" not in call.result) and (((call.local_n_capacity == 192) and (call.k == 2048) and ("* 12288" in call.destination_offset)) or ((call.local_n_capacity == 128) and (call.k == 2048) and ("* 8192" in call.destination_offset)) or ((call.local_n_capacity == 32) and (call.k == 4096) and ("* 2048" in call.destination_offset)) or ((call.local_n_capacity == 3880) and (call.k == 2048) and ("* 248320" in call.destination_offset))) %}
+{% if call.amd_fused_shared_down_gate_add_lb is defined and amd_q8_dp4a %}
+{% set fsd = call.amd_fused_shared_down_gate_add_lb %}
+    _sg_k = tl.arange(0, 1024)
+    _sg_dot = tl.sum(
+        tl.load({{ fsd.x_src }} + _sg_k) * tl.load({{ fsd.gate_w }} + _sg_k)
+        + tl.load({{ fsd.x_src }} + 1024 + _sg_k) * tl.load({{ fsd.gate_w }} + 1024 + _sg_k),
+        axis=0,
+    )
+    _sg_g = 1.0 / (1.0 + tl.exp(-_sg_dot))
+    _lb_p = shard_index.to(tl.int32)
+    _lb_sb = (_lb_p // 20) * 4 + tl.minimum(_lb_p % 20, 4)
+    _lb_fb = _lb_p - _lb_sb
+    _lb_r0 = (_lb_sb * 3 + _lb_fb * 4 + tl.minimum(_lb_fb, 16)) * 8
+    _lb_nr = tl.where((_lb_p % 20) < 4, 24, (4 + (_lb_fb < 16).to(tl.int32)) * 8)
+    _ = tl.inline_asm_elementwise("s_waitcnt_vscnt null, 0", "=v,0", [tl.full((1,), 0, tl.int32)], dtype=tl.int32, is_pure=False, pack=1)
+    tl.debug_barrier()
+    for {{ names.local_n_start }} in tl.range(0, _lb_nr, 16, num_stages=1, loop_unroll_factor=1):
+        _sd_loc = {{ names.local_n_start }} + tl.arange(0, 16)
+        _sd_mask = _sd_loc < _lb_nr
+        _sd_grow = _lb_r0 + _sd_loc
+{% if call.weight_encoding == "Q6_K" %}
+        _sd_rows = tl.where(_sd_mask, _sd_grow, 0).to(tl.int64) * 420
+        _sd_v = _flagmega_amd_q6_k_q8_rows16_k512(_amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, _sd_rows, 512)
+{% else %}
+        _sd_rows = tl.where(_sd_mask, _sd_grow, 0).to(tl.int64) * 288
+        _sd_v = _flagmega_amd_q4_k_q8_rows16_k512(_amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, _sd_rows, 512)
+{% endif %}
+        _rd_v = tl.load({{ fsd.routed_down }} + _sd_grow, mask=_sd_mask, other=0.0)
+        tl.store({{ fsd.out_result }} + _sd_grow, _rd_v + _sd_v * _sg_g, mask=_sd_mask)
+{% elif call.amd_fused_shared_gate_up is defined and amd_q8_dp4a %}
+{% set fsgu = call.amd_fused_shared_gate_up %}
+    for {{ names.local_n_start }} in tl.range(0, 8, 4, num_stages=1, loop_unroll_factor=1):
+        _sgu_grow = shard_index * 8 + {{ names.local_n_start }} + tl.arange(0, 4)
+        _sgu_rows4 = _sgu_grow.to(tl.int64) * 1152
+        _sgu_vg = _flagmega_amd_q4_k_q8_rows4(_amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, _sgu_rows4, 2048)
+        _sgu_vu = _flagmega_amd_q4_k_q8_rows4(_amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ fsgu.up_weight }}, _sgu_rows4, 2048)
+        tl.store({{ fsgu.out_result }} + _sgu_grow, (_sgu_vg * tl.sigmoid(_sgu_vg)) * _sgu_vu)
+{% elif amd_static_lb %}
+{% if call.local_n_capacity == 192 %}
+{% set lb_rs, lb_rf = 144, 208 %}
+{% elif call.local_n_capacity == 128 %}
+{% set lb_rs, lb_rf = 104, 136 %}
+{% elif call.local_n_capacity == 32 %}
+{% set lb_rs, lb_rf = 20, 36 %}
+{% else %}
+{% set lb_rs, lb_rf = 2848, 4224 %}
+{% endif %}
+{% set lb_row_bytes = (call.k // 256) * (210 if call.weight_encoding == "Q6_K" else 144) %}
+    _lb_p = shard_index.to(tl.int64)
+    _lb_sb = (_lb_p // 20) * 4 + tl.minimum(_lb_p % 20, 4)
+    _lb_fb = _lb_p - _lb_sb
+    _lb_r0 = _lb_sb * {{ lb_rs }} + _lb_fb * {{ lb_rf }}
+    _lb_n = tl.where((_lb_p % 20) < 4, {{ lb_rs }}, {{ lb_rf }})
+{% if call.k == 2048 and call.weight_encoding == "Q6_K" %}
+    _flagmega_amd_q6_k_q8_loop_k2048(_amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, {{ call.result }}, _lb_r0, _lb_n)
+{% elif call.k == 2048 and call.weight_encoding == "Q4_K" %}
+    _flagmega_amd_q4_k_q8_loop_k2048(_amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, {{ call.result }}, _lb_r0, _lb_n)
+{% elif call.k == 4096 and call.weight_encoding == "Q4_K" %}
+    _flagmega_amd_q4_k_q8_loop_k4096(_amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, {{ call.result }}, _lb_r0, _lb_n)
+{% else %}
+    _lb_mask = tl.full((4,), True, tl.int1)
+    for {{ names.local_n_start }} in tl.range(0, _lb_n, 4, num_stages=1, loop_unroll_factor=1):
+        _lb_grow = _lb_r0 + {{ names.local_n_start }} + tl.arange(0, 4)
+{% if call.weight_encoding == "Q6_K" %}
+        _flagmega_amd_q6_k_q8_linear_local_tile(
+{% else %}
+        _flagmega_amd_q4_k_q8_linear_local_tile(
+{% endif %}
+            _amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, {{ call.result }},
+            _lb_grow * {{ lb_row_bytes }}, _lb_grow, _lb_mask, {{ call.k }}, 4,
+        )
+{% endif %}
+{% else %}
 {% if tiled %}
     {{ names.local_n_start }} = _flagmega_task_index.to(tl.int32) * {{ tile_n }}
 {% elif native_hooks and native_gguf_rotate_tiles is defined and native_gguf_rotate_tiles and native_tiles > 1 %}
     for {{ names.local_n_tile }} in tl.range(0, {{ native_tiles }}):
         {{ names.local_n_start }} = ((({{ names.local_n_tile }} + shard_index) % {{ native_tiles }}) * {{ tile_n }}).to(tl.int32)
 {% else %}
-    for {{ names.local_n_start }} in tl.range(0, {{ call.local_n_capacity }}, {{ tile_n }}):
+    for {{ names.local_n_start }} in tl.range(0, {{ call.local_n_capacity }}, {{ tile_n }}{% if amd_q8_dp4a %}, num_stages=1, loop_unroll_factor=1{% endif %}):
 {% endif %}
 {% filter indent(0 if tiled else 4, first=True) %}
 {% set gate = call.fused_down_gate | default(none) %}
@@ -207,6 +296,35 @@ def {{ call.symbol }}({{ call.signature }}):
         {{ call.weight_row_offset }}, {{ call.destination_offset }}, {{ call.n_mask }},
         {{ call.k }}, {{ tile_n }}, {{ call.q5_k_aligned_words }},
     )
+{% elif amd_q8_dp4a %}
+{% set amd_step = 4 if (call.k >= 2048 and tile_n % 4 == 0) else 8 %}
+{% if tiled and tile_n > amd_step %}
+    for _amd_sub in tl.range(0, {{ tile_n }}, {{ amd_step }}):
+        {{ names.local_n_offsets }} = {{ names.local_n_start }} + _amd_sub + tl.arange(0, {{ amd_step }})
+        {{ names.n_mask }} = {{ call.n_mask }}
+{% if call.weight_encoding == "Q6_K" %}
+        _flagmega_amd_q6_k_q8_linear_local_tile(
+{% else %}
+        _flagmega_amd_q4_k_q8_linear_local_tile(
+{% endif %}
+            _amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, {{ call.result }},
+            {{ call.weight_row_offset }}, {{ call.destination_offset }}, {{ names.n_mask }}, {{ call.k }}, {{ amd_step }},
+        )
+{% else %}
+    {{ names.local_n_offsets }} = {{ names.local_n_start }} + tl.arange(0, {{ tile_n }})
+    {{ names.n_mask }} = {{ call.n_mask }}
+{% if not tiled and call.local_n_capacity % tile_n %}
+    {{ names.n_mask }} = {{ names.n_mask }} & ({{ names.local_n_offsets }} < {{ call.local_n_capacity }})
+{% endif %}
+{% if call.weight_encoding == "Q6_K" %}
+    _flagmega_amd_q6_k_q8_linear_local_tile(
+{% else %}
+    _flagmega_amd_q4_k_q8_linear_local_tile(
+{% endif %}
+        _amd_q8_words, _amd_q8_d, _amd_q8_aux, {{ call.weight }}, {{ call.result }},
+        {{ call.weight_row_offset }}, {{ call.destination_offset }}, {{ names.n_mask }}, {{ call.k }}, {{ tile_n }},
+    )
+{% endif %}
 {% elif amd_native_helper %}
     {{ names.local_n_offsets }} = {{ names.local_n_start }} + tl.arange(0, {{ tile_n }})
     {{ names.n_mask }} = {{ call.n_mask }}

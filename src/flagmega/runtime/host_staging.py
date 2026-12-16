@@ -557,11 +557,18 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
         else:
             self._validate_external_arguments(self._external_values(values))
         self._prepare_io_guard(input_ids, logits, next_token)
+        rdna_resident = os.environ.get("FLAGMEGA_RDNA_RESIDENT_LAUNCH") == "1"
         self._graph_compatible = (
             self._staging_device
-            and all(not kernel.contract.requires_grid_wide_sync
-                    and not getattr(kernel.compiled_kernel.metadata, "launch_cooperative_grid", False)
-                    and kernel._global_scratch is None for kernel in self._prepared)
+            and all(
+                (not kernel.contract.requires_grid_wide_sync
+                 and not getattr(kernel.compiled_kernel.metadata, "launch_cooperative_grid", False)
+                 and kernel._global_scratch is None)
+                or (rdna_resident
+                    and (kernel._launch_admission is not None
+                         or not getattr(kernel.compiled_kernel.metadata, "launch_cooperative_grid", False)))
+                for kernel in self._prepared
+            )
         )
         return self
 
@@ -660,6 +667,11 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             self._copy_rows(state, staging)
             state.graph_input_ids.copy_(input_ids, non_blocking=True)
         if cached is None:
+            stream.synchronize()
+            for kernel in getattr(self, "_prepared", ()):
+                inner = getattr(kernel, "prepared", kernel)
+                if getattr(inner, "_global_scratch", None) is not None:
+                    inner._scratch_stream = None
             values = self._binding_values(state.graph_input_ids, state, logits, state.graph_next_token)
             graph_type = device_graph_cls(torch, self._device)
             capture = device_graph_ctx(torch, self._device)
@@ -712,6 +724,12 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
             self._launch_host_bank_graph(input_ids, state, logits, next_token, staging, capture_graph=capture_graph)
         elif not (capture_graph and self._can_use_cuda_graph()
                   and self._replay_step(input_ids, state, logits, next_token, staging)):
+            if self._graph_stream is not None:
+                self._graph_stream.synchronize()
+                for kernel in getattr(self, "_prepared", ()):
+                    inner = getattr(kernel, "prepared", kernel)
+                    if getattr(inner, "_global_scratch", None) is not None:
+                        inner._scratch_stream = None
             self._copy_rows(state, staging)
             self._launch_bound_eager(self._binding_values(input_ids, state, logits, next_token))
         state.history, state.next_history = state.next_history, state.history
@@ -722,6 +740,39 @@ class GeneratedHostStagedDecodeModule(GeneratedTirCallGraphModule):
         logits, token = self.create_outputs()
         self._run_into(logits, token, input_ids, state, stream=None, capture_graph=False)
         return logits, token, state
+
+    def prefill(self, token_ids, state, *, chunk_size: int = 2048):
+        """Chunked RDNA3.5 WMMA prefill updating ``state`` for seamless decode-1 handoff."""
+        self._require_loaded()
+        engine = getattr(self, "_amd_prefill_engine", None)
+        if engine is None:
+            from flagmega.runtime.amd_chunked_prefill import AmdChunkedPrefillEngine
+            engine = AmdChunkedPrefillEngine(self)
+            self._amd_prefill_engine = engine
+        return engine.prefill(token_ids, state, chunk_size=chunk_size)
+
+    def enable_mtp(self, mtp_gguf_path, *, draft_head_quant: str = "q4_0", max_seq: int = 4096):
+        """Load a NextN MTP checkpoint for HIP-Graph speculative decoding."""
+        self._require_loaded()
+        from flagmega.runtime.amd_mtp_engine import AmdMtpEngine
+        engine = AmdMtpEngine(self, mtp_gguf_path, draft_head_quant=draft_head_quant, max_seq=max_seq)
+        self._amd_mtp_engine = engine
+        return engine
+
+    def generate_mtp(self, prompt_ids, state, *, mtp_gguf_path=None, max_new_tokens: int = 256,
+                     num_drafts: int = 2, eos_token_id: int | None = 248046,
+                     use_graph: bool = True, kv_sync_mode: str = "missing_only"):
+        """End-to-end Prefill + HIP-Graph NextN MTP speculative greedy generation."""
+        self._require_loaded()
+        engine = getattr(self, "_amd_mtp_engine", None)
+        if engine is None:
+            if mtp_gguf_path is None:
+                raise RuntimeContractError("Call enable_mtp(mtp_gguf_path) or pass mtp_gguf_path.")
+            engine = self.enable_mtp(mtp_gguf_path)
+        return engine.generate_mtp(
+            prompt_ids, state, max_new_tokens=max_new_tokens, num_drafts=num_drafts,
+            eos_token_id=eos_token_id, use_graph=use_graph, kv_sync_mode=kv_sync_mode,
+        )
 
     def _release_resources(self):
         self._clear_cuda_graphs()

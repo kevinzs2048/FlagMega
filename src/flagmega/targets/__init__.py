@@ -37,6 +37,7 @@ from flagmega.targets.iluvatar_bi_v150 import (
 )
 from flagmega.targets.nvidia_sm89 import NvidiaSm89Target
 from flagmega.targets.amd_gfx1100 import AmdGfx1100Target
+from flagmega.targets.amd_gfx1151 import AmdGfx1151Target
 from flagmega.targets.amd_gfx1201 import AmdGfx1201Target
 from flagmega.targets.ascend import Ascend910Capability, Ascend910Machine
 from flagmega.targets.ascend_910 import Ascend910Target
@@ -46,6 +47,7 @@ register_target(NvidiaSm120Target())
 register_target(IluvatarBiV150Target())
 register_target(NvidiaSm89Target())
 register_target(AmdGfx1100Target())
+register_target(AmdGfx1151Target())
 register_target(AmdGfx1201Target())
 register_target(Ascend910Target())
 

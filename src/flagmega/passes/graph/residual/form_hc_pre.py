@@ -128,7 +128,7 @@ def _match_collapse(anchor, nodes):
         if sigmoid.op != "math.sigmoid":
             continue
         up = nodes[sigmoid.inputs[0]]
-        if up.op != "math.block_scaled_matmul" or not _f32(up):
+        if up.op not in ("math.block_scaled_matmul", "math.matmul") or not _f32(up):
             continue
         silu = nodes[up.inputs[0]]
         if silu.op != "math.silu" or not _f32(silu):
@@ -138,7 +138,7 @@ def _match_collapse(anchor, nodes):
             continue
         start, down_scale = scaled_down
         down = nodes[start.inputs[0]] if start.op == "tensors.slice" else start
-        if down.op != "math.block_scaled_matmul" or not _f32(down):
+        if down.op not in ("math.block_scaled_matmul", "math.matmul") or not _f32(down):
             continue
         if len(_shape(down)) != 2 or len(_shape(silu)) != 2:
             continue

@@ -66,6 +66,11 @@ def {{ call.symbol }}({{ call.signature }}):
         selected = tl.gather(tl.reshape(decoded, ({{ call.tile }},)), lane, 0)
         value = tl.where(in_tile, selected.to({{ call.native_value_type }}), value)
 {% endif %}
+{% elif call.weight_encoding == "Q5_0" %}
+    value = _flagmega_q5_0_embedding(
+        {{ call.weight }} + ({{ call.native_weight_row_offset }}),
+        {{ call.global_feature }}, local_mask, {{ call.native_value_type }},
+    )
 {% elif call.weight_encoding == "Q8_0" %}
     value = _flagmega_q8_0_embedding(
         {{ call.weight }} + ({{ call.native_weight_row_offset }}),

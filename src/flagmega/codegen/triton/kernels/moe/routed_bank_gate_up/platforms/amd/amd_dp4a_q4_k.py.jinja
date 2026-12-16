@@ -1,0 +1,30 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: routed_bank_gate_up/amd_dp4a_q4_k platform=amd
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+from flagmega.codegen.triton.renderers.moe.amd_routed_bank import (
+    routed_gate_up_amd_q4_k as _flagmega_routed_gate_up_amd_q4_k,
+    routed_gate_up_amd_q4_k_coop as _flagmega_routed_gate_up_amd_q4_k_coop,
+    routed_gate_up_amd_q4_k_coop_fused_route as _flagmega_routed_gate_up_amd_q4_k_coop_fused_route,
+    routed_gate_up_amd_q4_k_coop_fused_route_shared as _flagmega_routed_gate_up_amd_q4_k_coop_fused_route_shared,
+)
+
+{% for call in render_calls if call.family == "routed_bank_gate_up" and call.variant == "amd_dp4a_q4_k" %}
+{{ entry.kernel_decorator(call, prefer_inline=False) }}
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.cooperative | default(false) %}
+{{ entry.mesh_coordinates() }}
+    _moe_grid = tl.num_programs(0) * tl.num_programs(1) * tl.num_programs(2)
+{% if call.amd_fused_staged_routing is defined and call.amd_fused_shared_gate_up is defined %}
+{% set fsr = call.amd_fused_staged_routing %}
+{% set fsgu = call.amd_fused_shared_gate_up %}
+    _flagmega_routed_gate_up_amd_q4_k_coop_fused_route_shared({{ call.pointers[0] }}, {{ fsr.logits_source }}, {{ fsr.scores_out }}, {{ fsr.ids_out }}, {{ call.pointers[2] }}, {{ call.pointers[3] }}, {{ call.pointers[4] }}, {{ fsgu.gate_weight }}, {{ fsgu.up_weight }}, {{ fsgu.out_result }}, {{ call.hidden_size }}, {{ call.expert_rows }}, {{ call.routes }}, shard_index, _moe_grid, {{ fsr.scoring == "sigmoid" }}, {{ fsr.normalize }}, {{ fsr.scaling }})
+{% elif call.amd_fused_staged_routing is defined %}
+{% set fsr = call.amd_fused_staged_routing %}
+    _flagmega_routed_gate_up_amd_q4_k_coop_fused_route({{ call.pointers[0] }}, {{ fsr.logits_source }}, {{ fsr.scores_out }}, {{ fsr.ids_out }}, {{ call.pointers[2] }}, {{ call.pointers[3] }}, {{ call.pointers[4] }}, {{ call.hidden_size }}, {{ call.expert_rows }}, {{ call.routes }}, shard_index, _moe_grid, {{ fsr.scoring == "sigmoid" }}, {{ fsr.normalize }}, {{ fsr.scaling }})
+{% else %}
+    _flagmega_routed_gate_up_amd_q4_k_coop({{ call.pointers | join(", ") }}, {{ call.hidden_size }}, {{ call.expert_rows }}, {{ call.routes }}, shard_index, _moe_grid)
+{% endif %}
+{% else %}
+    _flagmega_routed_gate_up_amd_q4_k({{ call.pointers | join(", ") }}, {{ call.hidden_size }}, {{ call.expert_rows }}, {{ call.tile_n }})
+{% endif %}
+{% endfor %}

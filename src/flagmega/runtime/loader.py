@@ -44,6 +44,7 @@ def _register_builtin_packages() -> None:
     # The TIR call-graph runtime is model- and platform-neutral; the RDNA path
     # differs only in device validation (HIP vs CUDA capability).
     package_registry.register("tir_call_graph/v1", "amd-gfx1100", create_tir_runtime)
+    package_registry.register("tir_call_graph/v1", "amd-gfx1151", create_tir_runtime)
     package_registry.register("tir_call_graph/v1", "amd-gfx1201", create_tir_runtime)
 
 

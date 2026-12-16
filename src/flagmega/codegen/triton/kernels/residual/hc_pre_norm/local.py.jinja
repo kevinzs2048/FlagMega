@@ -11,10 +11,17 @@ col = tl.arange(0, {{ call.block_width }})
 col = tl.max_contiguous(col, 4)
 {% endif %}
 offset = base + col
+{% if call.amd_fused_inject is defined %}
+{% set finj = call.amd_fused_inject %}
+_inj_g = tl.load({{ finj.injection }} + stream)
+x = tl.load({{ finj.streams }} + offset{{ load_mask }}) + tl.load({{ finj.value }} + col{{ load_mask }}) * _inj_g
+tl.store({{ finj.result }} + offset, x{{ store_mask }})
+{% else %}
 x = tl.load({{ call.streams }} + offset{{ load_mask }})
 {% if call.residual is defined %}
 x = x + tl.load({{ call.residual }} + offset{{ load_mask }})
 tl.store({{ call.updated }} + offset, x{{ store_mask }})
+{% endif %}
 {% endif %}
 inverse = tl.rsqrt(tl.sum(x * x, 0) * {{ 1.0 / call.width }} + {{ call.epsilon }})
 affine = tl.load({{ call.weight }} + token * {{ call.weight_stride }}
@@ -46,7 +53,7 @@ for start in tl.range(0, {{ call.width }}, {{ call.tile }}):
 {% endif %}
 {% endmacro %}
 {% for call in render_calls if call.family == "hc_pre_norm" %}
-{{ entry.kernel_decorator(call, prefer_inline=True) }}
+{{ entry.kernel_decorator(call, prefer_inline=(platform | default("") != "amd")) }}
 def {{ call.symbol }}({{ call.signature }}):
 {% if call.dynamic_grid %}
 {% if call.tokens == 1 %}
@@ -58,6 +65,12 @@ def {{ call.symbol }}({{ call.signature }}):
     stream = task_id % {{ call.hc_count }}
 {% endif %}
 {{ normalize_stream(call) | indent(4, true) }}
+{% elif distributed_entry and call.chip_shared | default(false) %}
+{{ entry.mesh_coordinates() }}
+    if shard_index < {{ call.hc_count }}:
+        stream = shard_index
+        for token in tl.range({{ call.tokens }}):
+{{ normalize_stream(call) | indent(12, true) }}
 {% else %}
     for token in tl.range({{ call.tokens }}):
         for stream in tl.range({{ call.hc_count }}):

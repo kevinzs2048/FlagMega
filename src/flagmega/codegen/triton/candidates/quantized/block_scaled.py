@@ -130,6 +130,8 @@ class BlockFp8CandidateProvider:
                  or _supports_q5_k_dp4a_v3(node, context, implementation.parameters["dp4a_tile_n"]))
             and (not implementation.parameters.get("q5_k_dp4a_v4")
                  or _supports_q5_k_dp4a_v4(node, context, implementation.parameters))
+            and (not (implementation.parameters.get("amd_q4_k_dp4a") or implementation.parameters.get("amd_q6_k_dp4a"))
+                 or _supports_amd_dp4a(node, context, implementation))
             and (not implementation.contract.get("requires_chip_projection_blocks", False)
                  or _supports_chip_projection_blocks(node, context)))
         if not candidates:
@@ -199,6 +201,36 @@ def _supports_iq4_xs_dp4a(node, context, parameters):
     if parameters.get("iq4_schedule") and isinstance(dtype, VectorType):
         dtype = dtype.elem_type
     return len(result.shape) == 2 and all(d.is_fixed for d in result.shape) and dtype == DType.FLOAT32
+
+
+def _supports_amd_dp4a(node, context, implementation):
+    from flagmega.ir.execution_mesh import effective_execution_mesh
+
+    params = implementation.parameters
+    expected = "Q4_K" if params.get("amd_q4_k_dp4a") else "Q6_K"
+    if (node.attrs.get("weight_encoding") != expected
+            or node.attrs.get("activation_quantization") != "ggml_q8_1"
+            or node.attrs.get("weight_block_k") != 256
+            or node.metadata.get("kernel_program_kind") not in (None, "ordinary")):
+        return False
+    mesh = effective_execution_mesh(context.module, node)
+    if mesh is None or mesh.fixed_size != 1 or mesh.mapping != "row_major":
+        return False
+    value = tensor_of(context.module.node_map[node.inputs[0]].type)
+    result = tensor_of(node.type)
+    if any(len(t.shape) != 2 or not all(d.is_fixed for d in t.shape) for t in (value, result)):
+        return False
+    rows, width = (d.fixed_value for d in result.shape)
+    k = value.shape[1].fixed_value
+    tile = params["dp4a_tile_n"]
+    min_n = implementation.contract.get("min_n")
+    max_n = implementation.contract.get("max_n")
+    if min_n is not None and width < min_n:
+        return False
+    if max_n is not None and width > max_n:
+        return False
+    return (rows == value.shape[0].fixed_value == 1 and width > tile and width % tile == 0
+            and k in (256, 512, 1024, 2048, 4096, 8192))
 
 
 def _supports_q6_k_dp4a(node, context):

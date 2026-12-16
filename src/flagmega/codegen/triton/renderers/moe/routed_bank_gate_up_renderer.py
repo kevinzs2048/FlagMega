@@ -57,14 +57,15 @@ def routed_bank_gate_up_call(raw):
     names = ("value", "router_expert_ids", "gate_weight", "up_weight", "result")
     buffers = tuple(_buffer(raw, "outputs" if name == "result" else "inputs", name) for name in names)
     shapes = tuple(_static_shape(buffer["abi"], "logical_shape") for buffer in buffers)
+    parameters = raw["parameters"]
+    cooperative = "task_mapping" not in parameters
     for name, shape, buffer in zip(names, shapes, buffers, strict=True):
         abi = buffer["abi"]
         strides = tuple(prod(shape[i + 1:]) for i in range(len(shape)))
         if (tuple(abi["local_capacity_shape"]) != shape or tuple(abi["scalar_storage_strides"]) != strides
-                or abi["scalar_lane_count"] != 1 or abi["owner_count"] != 1
+                or abi["scalar_lane_count"] != 1 or (not cooperative and abi["owner_count"] != 1)
                 or abi["memory_sharing_scope"] != "chip"):
             raise CodegenError(f"Routed gate/up {name!r} requires contiguous chip storage with one owner.")
-    parameters = raw["parameters"]
     value_abi = buffers[0]["abi"]
     mapping = parameters.get("task_mapping")
     return {
@@ -73,6 +74,7 @@ def routed_bank_gate_up_call(raw):
         "hidden_size": shapes[0][1],
         "expert_rows": shapes[-1][1],
         "tile_n": parameters["tile_n"],
+        "cooperative": cooperative,
         "compute_num_warps": parameters["compute_num_warps"],
         "pair_unroll": parameters.get("pair_unroll"),
         "prefetch": parameters.get("prefetch"),

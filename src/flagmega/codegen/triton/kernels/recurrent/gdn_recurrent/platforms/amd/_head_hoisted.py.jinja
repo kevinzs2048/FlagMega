@@ -2,6 +2,22 @@
     value tiles provably stay inside one value head. #}
 
 @triton.jit
+def _flagmega_amd_gdn_bf16_gate_rows(source, b_weight, a_weight, row, K: tl.constexpr):
+    """Fused BF16/FP32 gate projections of value head `row` in one pass (K_TILE=512, .cg weights)."""
+    b_acc = tl.zeros((512,), tl.float32)
+    a_acc = tl.zeros((512,), tl.float32)
+    row_base = row.to(tl.int64) * K
+    for k0 in tl.range(0, K, 512, num_stages=1, loop_unroll_factor=1):
+        k = k0 + tl.arange(0, 512)
+        x = tl.load(source + k).to(tl.float32)
+        bw = tl.load(b_weight + row_base + k, cache_modifier=".cg").to(tl.float32)
+        aw = tl.load(a_weight + row_base + k, cache_modifier=".cg").to(tl.float32)
+        b_acc += bw * x
+        a_acc += aw * x
+    return tl.sum(b_acc, axis=0).to(tl.bfloat16).to(tl.float32), tl.sum(a_acc, axis=0).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
 def _flagmega_amd_gdn_gate_rows(source, b_weight, a_weight, row, K: tl.constexpr,
                                 B_FORMAT: tl.constexpr, A_FORMAT: tl.constexpr):
     """Both gate projections of value head `row` (a scalar) in one pass.
@@ -35,6 +51,7 @@ def _flagmega_amd_gdn_norm_columns(
     z, destination, norm_weight, core_scratch,
     source_offsets, result_offsets, global_values, active,
     VALUE_DIM: tl.constexpr, EPS: tl.constexpr, ACCURATE_SILU: tl.constexpr = False,
+    OUTPUT_GATE: tl.constexpr = "silu",
 ):
     """The generic norm tile with [V, 1] value columns."""
     head_offsets = tl.arange(0, triton.next_power_of_2(VALUE_DIM))[None, :]
@@ -44,12 +61,14 @@ def _flagmega_amd_gdn_norm_columns(
     core = tl.load(core_scratch + global_values, mask=active, other=0.0)
     norm = tl.load(norm_weight + global_values % VALUE_DIM, mask=active, other=0.0).to(tl.float32)
     gate = tl.load(z + source_offsets, mask=active, other=0.0).to(tl.float32)
-    if ACCURATE_SILU:
+    if OUTPUT_GATE == "sigmoid":
+        activated = tl.sigmoid(gate)
+    elif ACCURATE_SILU:
         activated = gate / (1.0 + libdevice.exp(-gate))
     else:
         activated = _flagmega_silu(gate)
     result = core * inverse_rms * norm * activated
-    tl.store(destination + result_offsets, result.to(tl.bfloat16), mask=active)
+    tl.store(destination + result_offsets, result.to(destination.dtype.element_ty), mask=active)
 
 @triton.jit
 def _flagmega_amd_gdn_key_lanes(TILE_K: tl.constexpr):
@@ -106,10 +125,11 @@ def _flagmega_amd_gdn_core_hoisted(
     mask = active & (key_offsets < KEY_DIM)
     state_offsets = global_values.to(tl.int64) * KEY_DIM + key_offsets
     old_state = tl.load(recurrent_state + state_offsets, mask=mask, other=0.0).to(tl.float32)
-    recalled = tl.sum(old_state * decay * normalized_key, axis=1, keep_dims=True)
+    decayed_state = old_state * decay
+    recalled = tl.sum(decayed_state * normalized_key, axis=1, keep_dims=True)
     target = tl.load(qkv + 2 * KEY_TOTAL + global_values, mask=active, other=0.0).to(tl.float32)
     delta = (target - recalled) * beta
-    new_state = old_state * decay + normalized_key * delta
+    new_state = decayed_state + normalized_key * delta
     core = tl.sum(new_state * normalized_query, axis=1, keep_dims=True)
     if ROUND_CORE:
         core = core.to(tl.bfloat16).to(tl.float32)

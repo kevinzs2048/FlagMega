@@ -108,7 +108,7 @@ def _call(definition, id, inputs, attrs, metadata):
                 call.result_type, effect=call.effect, attrs=call.attrs, metadata=metadata)
 
 
-def fuse_routed_bank_down(module: IRModule, *, admit=None) -> IRModule:
+def fuse_routed_bank_down(module: IRModule, *, admit=None, cooperative: bool = False) -> IRModule:
     """Reuse a common routed activation or concatenate the independent routes."""
     nodes = module.node_map
     replacements = {}
@@ -129,10 +129,11 @@ def fuse_routed_bank_down(module: IRModule, *, admit=None) -> IRModule:
             else:
                 value = _call(Concat, f"{node.id}.routed_activations", values, {"axis": 0}, {})
                 inserted = (value,)
+            meta = dict(node.metadata) if cooperative else {**node.metadata, "execution_mesh": "*", "kernel_program_kind": "ordinary"}
             down = _call(
                 RoutedBankDown, node.id, (value, ids, bank, scores),
                 {"weight_encoding": encoding, "activation_quantization": ACTIVATION_QUANTIZATION[encoding]},
-                {**node.metadata, "execution_mesh": "*", "kernel_program_kind": "ordinary"},
+                meta,
             )
             replacements[node.id] = (*inserted, down)
     if not replacements:

@@ -159,13 +159,17 @@ class RoutedBankGateUpCandidateProvider:
 
     def propose(self, node, context):
         mesh = effective_execution_mesh(context.module, node)
-        if mesh is None or mesh.kind is not ExecutionMeshKind.DYNAMIC:
+        is_dynamic = mesh is not None and mesh.kind is ExecutionMeshKind.DYNAMIC
+        if not is_dynamic and context.target.codegen_platform != "amd":
             return None
         routes, rows = (dim.fixed_value for dim in tensor_of(node.type).shape)
         width = tensor_of(context.module.node_map[node.inputs[0]].type).shape[1].fixed_value
         architecture = context.target.codegen_architecture
         candidates = tuple(
-            context.configure_implementation(implementation, semantic_parameters=parameters)
+            context.configure_implementation(
+                implementation,
+                semantic_parameters=(parameters if is_dynamic else {}),
+            )
             for implementation in context.implementations(FAMILY)
             if implementation.contract.get("architecture", architecture) == architecture
             and supports_routed_bank_gate_up(implementation, node.attrs["weight_encoding"], routes, width, rows)

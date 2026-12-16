@@ -217,9 +217,14 @@ def _execution_policy(module, node, default):
     from flagmega.ir.tir.kernel_dispatch import kernel_dispatch_for_call
     dispatch = kernel_dispatch_for_call(module, node)
     parameters = dispatch.parameters if dispatch is not None else node.attrs.get('parameters', {})
-    standalone_geometry = parameters.get('family') in (
-        'routed_bank_gate_up', 'swiglu_block_scaled_matmul', 'gated_residual_inject',
-    ) or parameters.get('persistent_grid', False)
+    standalone_geometry = (
+        (
+            parameters.get('family') == 'routed_bank_gate_up'
+            and mesh.kind is ExecutionMeshKind.DYNAMIC
+        )
+        or parameters.get('family') in ('swiglu_block_scaled_matmul', 'gated_residual_inject')
+        or parameters.get('persistent_grid', False)
+    )
     phased_qsa = dispatch is not None and dispatch.facts.get('phased_qsa') is True
     default_warps = parameters.get('compute_num_warps') if standalone_geometry or phased_qsa else None
     warps = node.metadata.get('kernel_num_warps', default_warps)

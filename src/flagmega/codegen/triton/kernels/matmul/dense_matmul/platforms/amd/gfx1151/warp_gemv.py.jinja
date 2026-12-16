@@ -1,0 +1,25 @@
+# flagmega-kernel: dense_matmul/warp_gemv platform=amd
+{% for call in render_calls %}
+{% if call.family == "dense_matmul" and call.variant == "warp_gemv" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    row = tl.program_id(0) * {{ call.tile_n }} + tl.arange(0, {{ call.tile_n }})
+    row_mask = row < {{ call.local_n_capacity }}
+{% set bk = 512 if call.k >= 512 else call.block_k %}
+    acc = tl.zeros(({{ call.tile_n }}, {{ bk }}), tl.float32)
+    for k0 in tl.range(0, {{ call.k }}, {{ bk }}):
+        col = k0 + tl.arange(0, {{ bk }})
+{% if call.k % bk != 0 %}
+        col_mask = col < {{ call.k }}
+        x = tl.load({{ call.source }} + col, mask=col_mask, other=0.0).to(tl.float32)
+        w = tl.load({{ call.weight }} + row[:, None].to(tl.int64) * {{ call.k }} + col[None, :],
+                    mask=row_mask[:, None] & col_mask[None, :], other=0.0).to(tl.float32)
+{% else %}
+        x = tl.load({{ call.source }} + col).to(tl.float32)
+        w = tl.load({{ call.weight }} + row[:, None].to(tl.int64) * {{ call.k }} + col[None, :],
+                    mask=row_mask[:, None], other=0.0).to(tl.float32)
+{% endif %}
+        acc += (x[None, :] * w).to({{ call.product_dtype }}).to(tl.float32)
+    tl.store({{ call.result }} + row, tl.sum(acc, axis=1), mask=row_mask)
+{% endif %}
+{% endfor %}

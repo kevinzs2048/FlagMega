@@ -13,7 +13,13 @@ from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 from flagmega.ir.type_pattern import has_rank, is_tensor
 
 
-ACTIVATION_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q5_K": "ggml_q8_1_ds4", "Q4_0": "none"}
+ACTIVATION_QUANTIZATION = {
+    "IQ4_XS": "ggml_q8_1_fp32",
+    "Q5_K": "ggml_q8_1_ds4",
+    "Q4_0": "none",
+    "Q4_K": "ggml_q8_1",
+    "Q6_K": "ggml_q8_1",
+}
 
 
 @op_definition("nn.routed_bank_down", namespace="nn", functional_name="routed_bank_down")

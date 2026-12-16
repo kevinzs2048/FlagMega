@@ -26,6 +26,7 @@ from flagmega.rules.ftt.decompose_paged_attention import (
 from flagmega.targets.amd.capability import (
     AmdCapability,
     Gfx1100Capability,
+    Gfx1151Capability,
     Gfx1201Capability,
 )
 from flagmega.targets.selection import CapabilitySelectionPolicy
@@ -82,6 +83,8 @@ class _AmdRdnaMachine:
         # The device-specific DRAM model uses reference board rates.
         if self.codegen_architecture == "gfx1100":
             return DeviceTopologyProfile("amd-rdna3-reference", 48, 96 << 20, 960, 2500)
+        if self.codegen_architecture == "gfx1151":
+            return DeviceTopologyProfile("amd-rdna3.5-strix-halo", 20, 32 << 20, 220, 2900)
         return DeviceTopologyProfile("amd-rdna4-reference", 32, 64 << 20, 640, 2970)
 
     def default_ftt_options(self) -> FttTargetOptions:
@@ -89,8 +92,9 @@ class _AmdRdnaMachine:
         # a megakernel across the block grid of a single GPU -- not a device mesh.
         # It must stay non-degenerate (at least one block axis extent > 1) or the
         # paged-attention decomposition has no block axis to split across.
+        mesh = (8, 8) if self.codegen_architecture == "gfx1151" else (8, 16)
         return FttTargetOptions(
-            placements=(Placement((8, 16), "yx", "bb"),),
+            placements=(Placement(mesh, "yx", "bb"),),
             vector_lane_bytes=16,
             vector_max_axes=1,
             packing_vector_bytes=16,
@@ -283,9 +287,284 @@ class AmdGfx1100Machine(_AmdRdnaMachine):
         super().__init__(capability or Gfx1100Capability(), implementation_model=implementation_model)
 
 
+class AmdGfx1151Machine(_AmdRdnaMachine):
+    def __init__(self, capability: AmdCapability | None = None, *, implementation_model=None) -> None:
+        super().__init__(capability or Gfx1151Capability(), implementation_model=implementation_model)
+
+    def triton_implementation_model(self, supplied=None):
+        from flagmega.codegen.triton.implementation import TritonImplementation
+
+        model = super().triton_implementation_model(supplied=supplied)
+        if supplied is not None or self._implementation_model is not None:
+            return model
+        extra = (
+            TritonImplementation(
+                "tir.dense_matmul.scalar_gemv_tn16",
+                "dense_matmul",
+                "gemv",
+                {"block_k": 64, "tile_n": 16},
+                contract={
+                    "supports_local_row_loop": True,
+                    "input_kind": "logical",
+                    "epilogue": "none",
+                    "vectorization_kind": "scalar",
+                    "distribution_kind": "canonical",
+                },
+                facts={"portable_triton": True},
+            ),
+            TritonImplementation(
+                "tir.dense_matmul.scalar_split_k_gemv",
+                "dense_matmul",
+                "split_k_gemv",
+                {"block_k": 64, "split_k_block_k": 64, "tile_n": 16},
+                contract={
+                    "supports_local_row_loop": True,
+                    "input_kind": "logical",
+                    "epilogue": "none",
+                    "vectorization_kind": "scalar",
+                    "distribution_kind": "reduction_split",
+                },
+                facts={"chip_visible_partial_owners": True, "portable_triton": True},
+            ),
+            TritonImplementation(
+                "tir.dense_matmul.scalar_split_k_n_gemv",
+                "dense_matmul",
+                "split_k_gemv",
+                {"block_k": 64, "split_k_block_k": 64, "tile_n": 16},
+                contract={
+                    "supports_local_row_loop": True,
+                    "input_kind": "logical",
+                    "epilogue": "none",
+                    "vectorization_kind": "scalar",
+                    "distribution_kind": "output_reduction_split",
+                },
+                facts={"chip_visible_partial_owners": True, "portable_triton": True},
+            ),
+            TritonImplementation(
+                "tir.dense_matmul.warp_gemv",
+                "dense_matmul",
+                "warp_gemv",
+                {"tile_n": 4, "compute_num_warps": 4},
+                facts={"internal_grid_barriers": 0, "required_codegen_backend": "triton"},
+            ),
+            TritonImplementation(
+                "tir.dense_matmul.warp_gemv_t64",
+                "dense_matmul",
+                "warp_gemv",
+                {"tile_n": 64, "compute_num_warps": 4},
+                facts={"internal_grid_barriers": 0, "required_codegen_backend": "triton"},
+            ),
+            TritonImplementation(
+                "tir.routed_bank_gate_up.amd_dp4a_q4_k",
+                "routed_bank_gate_up",
+                "amd_dp4a_q4_k",
+                {"tile_n": 16, "compute_num_warps": 4},
+                {"weight_encoding": "Q4_K"},
+                facts={
+                    "required_codegen_backend": "triton",
+                    "portable_triton": False,
+                    "source_memory_scope": "chip",
+                    "result_memory_scope": "chip",
+                    "internal_grid_barriers": 0,
+                },
+            ),
+            TritonImplementation(
+                "tir.routed_bank_down.amd_dp4a_q4_k",
+                "routed_bank_down",
+                "amd_dp4a_q4_k",
+                {"tile_n": 8, "compute_num_warps": 4},
+                {"weight_encoding": "Q4_K", "k_alignment": 256},
+                facts={
+                    "required_codegen_backend": "triton",
+                    "portable_triton": False,
+                    "source_memory_scope": "chip",
+                    "result_memory_scope": "chip",
+                    "internal_grid_barriers": 0,
+                },
+            ),
+            TritonImplementation(
+                "tir.greedy_sample.local_argmax",
+                "greedy_sample",
+                "distributed_argmax",
+                {"vocab_tile": 1024, "single_owner": True},
+                {"tie_break": "lowest_index", "single_owner": True},
+                facts={"portable_triton": True, "internal_grid_barriers": 0},
+            ),
+            # Ordinary split-N GEMV for FP32 x BF16 -> FP32 (HC down/up, router, QSA indexer).
+            TritonImplementation(
+                "tir.dense_matmul.amd_split_n_f32_bf16_k256",
+                "dense_matmul",
+                "split_n_gemv",
+                {"tile_n": 32, "block_k": 256, "compute_num_warps": 4},
+                {
+                    "supports_local_row_loop": True,
+                    "input_kind": "logical",
+                    "epilogue": "none",
+                    "vectorization_kind": "scalar",
+                    "distribution_kind": "canonical",
+                    "required_input_dtype": "float32",
+                    "required_weight_dtype": "bfloat16",
+                    "required_output_dtype": "float32",
+                    "transpose_b": True,
+                    "supports_task_launch_recipe": True,
+                    "requires_dynamic_mesh": True,
+                    "max_k": 256,
+                },
+                facts={"portable_triton": True, "required_codegen_backend": "triton", "internal_grid_barriers": 0},
+            ),
+            TritonImplementation(
+                "tir.dense_matmul.amd_split_n_f32_f32_k2048",
+                "dense_matmul",
+                "split_n_gemv",
+                {"tile_n": 4, "block_k": 512, "compute_num_warps": 4},
+                {
+                    "supports_local_row_loop": True,
+                    "input_kind": "logical",
+                    "epilogue": "none",
+                    "vectorization_kind": "scalar",
+                    "distribution_kind": "canonical",
+                    "required_input_dtype": "float32",
+                    "required_weight_dtype": "float32",
+                    "required_output_dtype": "float32",
+                    "transpose_b": True,
+                    "supports_task_launch_recipe": True,
+                    "requires_dynamic_mesh": True,
+                },
+                facts={"portable_triton": True, "required_codegen_backend": "triton", "internal_grid_barriers": 0},
+            ),
+            TritonImplementation(
+                "tir.dense_matmul.amd_split_n_f32_bf16_k2048",
+                "dense_matmul",
+                "split_n_gemv",
+                {"tile_n": 4, "block_k": 512, "compute_num_warps": 4},
+                {
+                    "supports_local_row_loop": True,
+                    "input_kind": "logical",
+                    "epilogue": "none",
+                    "vectorization_kind": "scalar",
+                    "distribution_kind": "canonical",
+                    "required_input_dtype": "float32",
+                    "required_weight_dtype": "bfloat16",
+                    "required_output_dtype": "float32",
+                    "transpose_b": True,
+                    "supports_task_launch_recipe": True,
+                    "requires_dynamic_mesh": True,
+                    "min_k": 512,
+                    "max_k": 4096,
+                },
+                facts={"portable_triton": True, "required_codegen_backend": "triton", "internal_grid_barriers": 0},
+            ),
+            TritonImplementation(
+                "tir.dense_matmul.amd_split_n_f32_bf16_k8192",
+                "dense_matmul",
+                "split_n_gemv",
+                {"tile_n": 2, "block_k": 1024, "compute_num_warps": 4},
+                {
+                    "supports_local_row_loop": True,
+                    "input_kind": "logical",
+                    "epilogue": "none",
+                    "vectorization_kind": "scalar",
+                    "distribution_kind": "canonical",
+                    "required_input_dtype": "float32",
+                    "required_weight_dtype": "bfloat16",
+                    "required_output_dtype": "float32",
+                    "transpose_b": True,
+                    "supports_task_launch_recipe": True,
+                    "requires_dynamic_mesh": True,
+                    "min_k": 4097,
+                },
+                facts={"portable_triton": True, "required_codegen_backend": "triton", "internal_grid_barriers": 0},
+            ),
+            # Ordinary row-task Q4_K / Q6_K x ggml_q8_1 DP4A projections (zero grid sync, low VGPRs).
+            TritonImplementation(
+                "tir.block_fp8.amd_q4_k_dp4a_t64",
+                "block_fp8",
+                "simt",
+                {"tile_n": 16, "amd_q4_k_dp4a": True, "dp4a_tile_n": 64, "compute_num_warps": 4},
+                {"weight_encoding": "Q4_K", "min_n": 8192},
+                facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0},
+            ),
+            TritonImplementation(
+                "tir.block_fp8.amd_q4_k_dp4a_t8",
+                "block_fp8",
+                "simt",
+                {"tile_n": 16, "amd_q4_k_dp4a": True, "dp4a_tile_n": 8, "compute_num_warps": 4},
+                {"weight_encoding": "Q4_K", "max_n": 4096},
+                facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0},
+            ),
+            TritonImplementation(
+                "tir.block_fp8.amd_q6_k_dp4a_t64",
+                "block_fp8",
+                "simt",
+                {"tile_n": 16, "amd_q6_k_dp4a": True, "dp4a_tile_n": 64, "compute_num_warps": 4},
+                {"weight_encoding": "Q6_K", "min_n": 8192},
+                facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0},
+            ),
+            TritonImplementation(
+                "tir.block_fp8.amd_q6_k_dp4a_t8",
+                "block_fp8",
+                "simt",
+                {"tile_n": 16, "amd_q6_k_dp4a": True, "dp4a_tile_n": 8, "compute_num_warps": 4},
+                {"weight_encoding": "Q6_K", "max_n": 4096},
+                facts={"required_codegen_backend": "triton", "internal_grid_barriers": 0},
+            ),
+            TritonImplementation(
+                "tir.routed_bank_down.amd_dp4a_q6_k",
+                "routed_bank_down",
+                "amd_dp4a_q6_k",
+                {"tile_n": 8, "compute_num_warps": 4},
+                {"weight_encoding": "Q6_K", "k_alignment": 256},
+                facts={
+                    "required_codegen_backend": "triton",
+                    "portable_triton": False,
+                    "source_memory_scope": "chip",
+                    "result_memory_scope": "chip",
+                    "internal_grid_barriers": 0,
+                },
+            ),
+            *(
+                TritonImplementation(
+                    f"tir.{family}.amd_chip_local",
+                    family,
+                    "local",
+                    {"elements_per_program": 256 if family == "hc_pre_collapse" else 512},
+                    facts={
+                        "portable_triton": True,
+                        "source_memory_scope": "chip",
+                        "result_memory_scope": "chip",
+                        "internal_grid_barriers": 0,
+                    },
+                )
+                for family in ("hc_pre_norm", "hc_pre_down_gate", "hc_pre_collapse")
+            ),
+        )
+        preferences = {
+            **model.preferences,
+            "hc_pre_norm": ("tir.hc_pre_norm.amd_chip_local", *model.preferences.get("hc_pre_norm", ())),
+            "hc_pre_down_gate": ("tir.hc_pre_down_gate.amd_chip_local", *model.preferences.get("hc_pre_down_gate", ())),
+            "hc_pre_collapse": ("tir.hc_pre_collapse.amd_chip_local", *model.preferences.get("hc_pre_collapse", ())),
+            "greedy_sample": ("tir.greedy_sample.local_argmax", *model.preferences.get("greedy_sample", ())),
+            "dense_matmul": (
+                "tir.dense_matmul.amd_split_n_f32_bf16_k256",
+                "tir.dense_matmul.amd_split_n_f32_f32_k2048",
+                "tir.dense_matmul.amd_split_n_f32_bf16_k2048",
+                "tir.dense_matmul.amd_split_n_f32_bf16_k8192",
+                *model.preferences.get("dense_matmul", ()),
+            ),
+            "block_fp8": (
+                "tir.block_fp8.amd_q4_k_dp4a_t64",
+                "tir.block_fp8.amd_q4_k_dp4a_t8",
+                "tir.block_fp8.amd_q6_k_dp4a_t64",
+                "tir.block_fp8.amd_q6_k_dp4a_t8",
+                *model.preferences.get("block_fp8", ()),
+            ),
+        }
+        return replace(model, implementations=(*model.implementations, *extra), preferences=preferences)
+
+
 class AmdGfx1201Machine(_AmdRdnaMachine):
     def __init__(self, capability: AmdCapability | None = None, *, implementation_model=None) -> None:
         super().__init__(capability or Gfx1201Capability(), implementation_model=implementation_model)
 
 
-__all__ = ["AmdGfx1100Machine", "AmdGfx1201Machine"]
+__all__ = ["AmdGfx1100Machine", "AmdGfx1151Machine", "AmdGfx1201Machine"]

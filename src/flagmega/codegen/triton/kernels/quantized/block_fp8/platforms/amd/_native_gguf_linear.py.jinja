@@ -17,3 +17,24 @@ def _flagmega_amd_q4_k_linear_local_tile(
     result = _flagmega_amd_native_rows(source, weight, weight_row_offsets, n_mask, K, "Q4_K", {{ tn }})
     tl.store(destination + destination_offsets, result.to(destination.dtype.element_ty), mask=n_mask)
 
+{% set _needs_amd_q8_dp4a = render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | selectattr("activation_quantization", "defined") | selectattr("activation_quantization", "equalto", "ggml_q8_1") | selectattr("weight_encoding", "in", ("Q4_K", "Q6_K")) | list %}
+{% if _needs_amd_q8_dp4a %}
+@triton.jit
+def _flagmega_amd_q4_k_q8_linear_local_tile(
+    words_lds, d_lds, s_lds, weight, destination, weight_row_offsets, destination_offsets,
+    n_mask, K: tl.constexpr, TN: tl.constexpr = {{ tn }},
+):
+    """Q4_K x ggml_q8_1 GEMV over 144-byte GGML super-blocks via v_dot4_i32_iu8."""
+    result = _flagmega_amd_q8_native_rows(words_lds, d_lds, s_lds, weight, weight_row_offsets, n_mask, K, False, TN)
+    tl.store(destination + destination_offsets, result.to(destination.dtype.element_ty), mask=n_mask)
+
+@triton.jit
+def _flagmega_amd_q6_k_q8_linear_local_tile(
+    words_lds, d_lds, sum16_lds, weight, destination, weight_row_offsets, destination_offsets,
+    n_mask, K: tl.constexpr, TN: tl.constexpr = {{ tn }},
+):
+    """Q6_K x ggml_q8_1 GEMV over 210-byte GGML super-blocks via v_dot4_i32_iu8."""
+    result = _flagmega_amd_q8_native_rows(words_lds, d_lds, sum16_lds, weight, weight_row_offsets, n_mask, K, True, TN)
+    tl.store(destination + destination_offsets, result.to(destination.dtype.element_ty), mask=n_mask)
+{% endif %}
+

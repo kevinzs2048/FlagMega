@@ -5,14 +5,17 @@
 from flagmega.targets.amd.capability import (
     AmdCapability,
     Gfx1100Capability,
+    Gfx1151Capability,
     Gfx1201Capability,
 )
-from flagmega.targets.amd.machine import AmdGfx1100Machine, AmdGfx1201Machine
+from flagmega.targets.amd.machine import AmdGfx1100Machine, AmdGfx1151Machine, AmdGfx1201Machine
 
 __all__ = [
     "AmdCapability",
     "Gfx1100Capability",
+    "Gfx1151Capability",
     "Gfx1201Capability",
     "AmdGfx1100Machine",
+    "AmdGfx1151Machine",
     "AmdGfx1201Machine",
 ]

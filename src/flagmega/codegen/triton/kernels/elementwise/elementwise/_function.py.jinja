@@ -4,6 +4,21 @@
 {{ entry.kernel_decorator(call) }}
 def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
+{% if call.amd_fused_shared_gate_add is defined %}
+{% set fsg = call.amd_fused_shared_gate_add %}
+    tl.debug_barrier()
+    _sg_k = tl.arange(0, 1024)
+    _sg_dot = tl.sum(
+        tl.load({{ fsg.x_src }} + _sg_k) * tl.load({{ fsg.gate_w }} + _sg_k)
+        + tl.load({{ fsg.x_src }} + 1024 + _sg_k) * tl.load({{ fsg.gate_w }} + 1024 + _sg_k),
+        axis=0,
+    )
+    _sg_g = 1.0 / (1.0 + tl.exp(-_sg_dot))
+    _sg_r = tl.arange(0, 32)
+    _sg_gr = shard_index * 32 + _sg_r
+    _sg_val = tl.load({{ fsg.routed_down }} + _sg_gr) + tl.load({{ fsg.shared_down }} + _sg_r) * _sg_g
+    tl.store({{ fsg.out_result }} + _sg_gr, _sg_val)
+{% else %}
 {% if call.task_partition is defined and tasks_per_owner | default(1) > 1 %}
     for local_start in tl.range(_flagmega_task_index * {{ call.tile }}, {{ call.local_capacity }}, {{ tasks_per_owner * call.tile }}):
 {% elif call.task_launch_recipe | default(none) %}
@@ -65,6 +80,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
             mask=local_mask,
         )
+{% endif %}
 
 
 {% endif %}

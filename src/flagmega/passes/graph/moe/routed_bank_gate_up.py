@@ -13,7 +13,7 @@ from flagmega.passes.functions.graph import function_nodes
 from flagmega.rules.rewriter import DataflowRewriter
 
 
-_SOURCE_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "dynamic_fp8"}
+_SOURCE_QUANTIZATION = {"IQ4_XS": "ggml_q8_1_fp32", "Q4_0": "dynamic_fp8", "Q4_K": "ggml_q8_1"}
 
 
 def _unary(node, op, nodes):
@@ -76,7 +76,7 @@ def _call(definition, id, operands, attrs, metadata):
                 call.result_type, effect=call.effect, attrs=call.attrs, metadata=metadata)
 
 
-def fuse_routed_bank_gate_up(module: IRModule, *, admit=None) -> IRModule:
+def fuse_routed_bank_gate_up(module: IRModule, *, admit=None, cooperative: bool = False) -> IRModule:
     """Fuse only complete route groups with the same activation, IDs and banks."""
     nodes = module.node_map
     insertions = {}
@@ -112,8 +112,9 @@ def fuse_routed_bank_gate_up(module: IRModule, *, admit=None) -> IRModule:
             fused_id = concat.id if concat is not None else f"{first.id}.routed_bank_gate_up"
             attrs = {"weight_encoding": encoding, "activation_quantization": TARGET_QUANTIZATION[encoding]}
             metadata = {} if concat is None else dict(concat.metadata)
-            fused = _call(RoutedBankGateUp, fused_id, operands, attrs,
-                          {**metadata, "execution_mesh": "*", "kernel_program_kind": "ordinary"})
+            if not cooperative:
+                metadata = {**metadata, "execution_mesh": "*", "kernel_program_kind": "ordinary"}
+            fused = _call(RoutedBankGateUp, fused_id, operands, attrs, metadata)
             insertions[first.id] = fused
             if concat is not None:
                 removed.add(concat.id)

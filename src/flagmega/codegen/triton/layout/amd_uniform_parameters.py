@@ -22,7 +22,7 @@ SKIPPED_FAMILIES = frozenset({"block_fp8", "matmul_glu"})
 
 
 def amd_uniform_parameters(platform: str | None, architecture: str | None) -> bool:
-    return platform == "amd" and architecture == "gfx1100"
+    return platform == "amd" and architecture in {"gfx1100", "gfx1151"}
 
 
 def _is_noinline_jit(decorator: ast.expr) -> bool:

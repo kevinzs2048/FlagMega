@@ -3,8 +3,8 @@
 {% macro load_operands(call, indent) %}
 {{ indent }}_fm_x = tl.load({{ call.source }} + ({{ call.source_offset }}), mask={{ call.source_active }}, other=0.0{% if call.eviction_policy %}, eviction_policy="evict_last"{% endif %}).to(tl.float32)
 {% for col in range(call.tile_n) %}
-{{ indent }}_fm_n = _fm_base_n + {{ col }}
-{{ indent }}_fm_w{{ col }} = tl.load({{ call.weight }} + ({{ call.weight_offset }}), mask=(_fm_n < {{ call.n }}) & (_fm_k < {{ call.k }}), other=0.0{% if call.eviction_policy %}, eviction_policy="{{ call.eviction_policy }}"{% endif %}).to(tl.float32)
+{{ indent }}_fm_n = (_fm_base_n + {{ col }}).to(tl.int64)
+{{ indent }}_fm_w{{ col }} = tl.load({{ call.weight }} + ({{ call.weight_offset }}), mask=(_fm_n < {{ call.n }}) & (_fm_k < {{ call.k }}), other=0.0{% if platform | default("") == "amd" %}, cache_modifier=".cg"{% elif call.eviction_policy %}, eviction_policy="{{ call.eviction_policy }}"{% endif %}).to(tl.float32)
 {% if call.family == "dense_matmul_glu" %}
 {{ indent }}_fm_up{{ col }} = tl.load({{ call.up_weight }} + ({{ call.up_offset }}), mask=(_fm_n < {{ call.n }}) & (_fm_k < {{ call.k }}), other=0.0).to(tl.float32)
 {% endif %}
@@ -17,6 +17,17 @@ def {{ call.symbol }}({{ call.signature }}):
 {{ entry.mesh_coordinates() }}
 {% if call.low_precision %}
 {% include "kernels/matmul/dense_matmul/_split_n_lowp.py.jinja" %}
+{% elif platform | default("") == "amd" and call.family == "dense_matmul" and call.k <= call.block_k and call.tile_n >= 16 %}
+    _fm_base_n = tl.program_id(0).to(tl.int64) * {{ call.tile_n }}
+    _fm_k = tl.arange(0, {{ call.block_k }})
+    _fm_x_1d = tl.load({{ call.source }} + ({{ call.source_offset }}), mask={{ call.source_active }}, other=0.0).to(tl.float32)
+    _fm_k = _fm_k[None, :]
+    for _fm_sub in tl.range(0, {{ call.tile_n }}, 16):
+        _fm_n = (_fm_base_n + _fm_sub + tl.arange(0, 16))[:, None]
+        _fm_w = tl.load({{ call.weight }} + ({{ call.weight_offset }}), mask=(_fm_n < {{ call.n }}) & (_fm_k < {{ call.k }}), other=0.0, cache_modifier=".cg").to(tl.float32)
+        _fm_res = tl.sum(_fm_w * _fm_x_1d[None, :], axis=1)
+        _fm_n = _fm_base_n + _fm_sub + tl.arange(0, 16)
+        tl.store({{ call.result }} + ({{ call.result_offset }}), _fm_res.to({{ call.output_type }}), mask=({{ call.result_active }}) & ({{ call.writer_active }}))
 {% else %}
     _fm_base_n = tl.program_id(0) * {{ call.tile_n }}
 {% if call.k <= call.block_k %}

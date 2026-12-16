@@ -254,8 +254,14 @@ def nvfp4_gemv_task_geometry(rows, width, k):
 def native_gemv_task_geometry(
     encoding, rows, width, serial_tile, *, q8_k=None, q5_tile=None, q5_warps=None,
     prepared_warps=None, iq4_tile=None, iq4_warps=None, iq4_gated=False, iq4_scheduled=False,
+    amd_tile=None,
 ):
     """Return the CTA count and warps for a complete native GEMV partition."""
+    if amd_tile is not None:
+        if (encoding in ("Q4_K", "Q6_K") and rows == 1 and amd_tile >= 8 and amd_tile % 8 == 0
+                and width > amd_tile and width % amd_tile == 0):
+            return width // amd_tile, 4
+        return None
     if prepared_warps is not None:
         if (encoding == "Q6_K" and rows == 1 and serial_tile == 8
                 and width > 8 and width % 8 == 0 and prepared_warps in (2, 4, 8)):
@@ -567,7 +573,9 @@ def _task_owner_partition(request, descriptor, selected, *, events=(), target_ca
                                                  iq4_gated=call["family"] == "gated_block_fp8",
                                                  iq4_scheduled=bool(call.get('iq4_schedule')),
                                                  prepared_warps=request["num_warps"]
-                                                 if call.get("q6_k_dp4a_prequantized") else None)
+                                                 if call.get("q6_k_dp4a_prequantized") else None,
+                                                 amd_tile=call.get("dp4a_tile_n")
+                                                 if (call.get("amd_q4_k_dp4a") or call.get("amd_q6_k_dp4a")) else None)
         mesh = request.get('execution_mesh', {})
         if (call["variant"] != "simt" or not (int8 or nvfp4) and logical != [1, 1, 1]
                 or geometry != (tasks, request["num_warps"])

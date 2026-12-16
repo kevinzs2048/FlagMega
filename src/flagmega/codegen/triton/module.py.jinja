@@ -20,6 +20,14 @@ _FLAGMEGA_GRID_MESH_VALUE = tle.device_mesh({{ mesh_topology_repr }})
 _FLAGMEGA_GRID_MESH_VALUE = tle.device_mesh(dict({{ mesh_topology_repr }}, block={{ mesh_axes_repr }} + [('block_task', {{ tasks_per_owner }})]))
 {% endif %}
 FLAGMEGA_GRID_MESH = tl.constexpr(_FLAGMEGA_GRID_MESH_VALUE)
+{% if platform | default("") == "amd" and mesh_hierarchy is defined and mesh_hierarchy | length == 2 and mesh_hierarchy[1] == 8 and tasks_per_owner | default(1) == 1 %}
+FLAGMEGA_AMD_ROW_GROUP_1x8 = tl.constexpr(
+    _FLAGMEGA_GRID_MESH_VALUE.axis_group(('block_y', 'block_x'), group_shape=(1, 8))
+)
+FLAGMEGA_AMD_PAIR_GROUP_1x2 = tl.constexpr(
+    _FLAGMEGA_GRID_MESH_VALUE.axis_group(('block_y', 'block_x'), group_shape=(1, 2))
+)
+{% endif %}
 {% for group in grid_barrier_axis_groups | default(()) %}
 FLAGMEGA_GRID_AXIS_GROUP_{{ group.key }} = tl.constexpr(
     _FLAGMEGA_GRID_MESH_VALUE.axis_group(

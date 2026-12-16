@@ -14,6 +14,14 @@ def _is_dynamic_task(raw):
     return isinstance(mapping, Mapping) and "work_size" in mapping
 
 
+def _is_chip_shared(*bindings):
+    return all(
+        b["abi"].get("memory_sharing_scope") != "block"
+        and str(b["abi"].get("storage_kind")) in {"canonical_global", "compact_per_chip"}
+        for b in bindings
+    )
+
+
 def hc_pre_norm_call(raw):
     if raw["variant"] == "norm_down_gate":
         return _hc_pre_norm_call(raw)
@@ -42,10 +50,12 @@ def hc_pre_norm_call(raw):
         if any(dense_row_abi(binding["abi"], "float32") != (tokens, packed) for binding in (delta, updated)):
             raise CodegenError("HcPreNorm requires full residual and updated stream rows.")
         optional = {"residual": _pointer(delta), "updated": _pointer(updated)}
+    chip_shared = _is_chip_shared(result, updated) if residual else _is_chip_shared(result)
     return {
         **attrs, **optional, "streams": _pointer(streams), "weight": _pointer(weight), "result": _pointer(result),
         "tokens": tokens, "packed": packed, "width": width,
         "block_width": 1 << (width - 1).bit_length(), "dynamic_grid": _is_dynamic_task(raw),
+        "chip_shared": chip_shared,
         "weight_stride": 0 if weight_elements == packed else packed, "tile": raw["parameters"]["elements_per_program"],
     }
 
@@ -65,8 +75,10 @@ def hc_pre_down_gate_call(raw):
         if dense_row_abi(inject["abi"], "float32") != (tokens, rank - head):
             raise CodegenError("HcPreDownGate requires a dense injection output.")
         optional["inject"] = _pointer(inject)
+    chip_shared = _is_chip_shared(up, inject) if has_injection else _is_chip_shared(up)
     return {
         **attrs, **optional, "down": _pointer(down), "result": _pointer(up), "tokens": tokens, "rank": rank,
+        "chip_shared": chip_shared,
         "tile": raw["parameters"]["elements_per_program"],
     }
 
@@ -96,6 +108,7 @@ def hc_pre_collapse_call(raw):
     return {
         **attrs, **optional, "norm": _pointer(norm), "up": _pointer(up), "result": _pointer(result),
         "tokens": tokens, "packed": packed, "width": width, "tile": tile,
+        "chip_shared": _is_chip_shared(result),
         "tiles_per_token": (width + tile - 1) // tile, "dynamic_grid": _is_dynamic_task(raw),
     }
 

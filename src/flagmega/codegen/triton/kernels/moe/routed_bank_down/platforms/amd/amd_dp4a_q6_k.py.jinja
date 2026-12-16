@@ -1,0 +1,19 @@
+{# Copyright 2026 FlagOS Contributors; SPDX-License-Identifier: Apache-2.0 #}
+# flagmega-kernel: routed_bank_down/amd_dp4a_q6_k platform=amd
+{% import "entrypoints/_common.py.jinja" as entry with context %}
+from flagmega.codegen.triton.renderers.moe.amd_routed_bank import (
+    routed_down_amd as _flagmega_routed_down_amd,
+    routed_down_amd_coop as _flagmega_routed_down_amd_coop,
+)
+
+{% for call in render_calls if call.family == "routed_bank_down" and call.variant == "amd_dp4a_q6_k" %}
+{{ entry.kernel_decorator(call, prefer_inline=False) }}
+def {{ call.symbol }}({{ call.signature }}):
+{% if call.cooperative | default(false) %}
+{{ entry.mesh_coordinates() }}
+    _moe_grid = tl.num_programs(0) * tl.num_programs(1) * tl.num_programs(2)
+    _flagmega_routed_down_amd_coop({{ call.pointers | join(", ") }}, {{ call.hidden_size }}, {{ call.expert_rows }}, {{ call.routes }}, True, shard_index, _moe_grid)
+{% else %}
+    _flagmega_routed_down_amd({{ call.pointers | join(", ") }}, {{ call.hidden_size }}, {{ call.expert_rows }}, {{ call.tile_n }}, {{ call.routes }}, True)
+{% endif %}
+{% endfor %}

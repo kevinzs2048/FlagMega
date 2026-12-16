@@ -54,6 +54,17 @@ def _flagmega_iq4_xs_embedding(weight, token_id, feature, mask, H: tl.constexpr,
 
 {% endif %}
 @triton.jit
+def _flagmega_q5_0_embedding(weight_row, feature, mask, DTYPE: tl.constexpr = tl.bfloat16):
+    base = feature // 32 * 22
+    lane = feature % 32
+    d = tl.load(weight_row.to(tl.pointer_type(tl.float16)) + base // 2, mask=mask, other=0.0).to(tl.float32)
+    qh_b = tl.load(weight_row + base + 2 + lane // 8, mask=mask, other=0).to(tl.int32)
+    hi = ((qh_b >> (lane % 8)) & 1) << 4
+    packed = tl.load(weight_row + base + 6 + lane % 16, mask=mask, other=0).to(tl.int32)
+    lo = tl.where(lane < 16, packed & 0xF, packed >> 4)
+    return (d * ((lo | hi) - 16).to(tl.float32)).to(DTYPE)
+
+@triton.jit
 def _flagmega_q4_k_embedding(weight, token_id, feature, mask, H: tl.constexpr, DTYPE: tl.constexpr = tl.bfloat16):
     u8 = weight.to(tl.pointer_type(tl.uint8))
     f16 = weight.to(tl.pointer_type(tl.float16))

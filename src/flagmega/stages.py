@@ -422,6 +422,7 @@ def _fuse_routed_expert_banks(module: IRModule, target: Target) -> IRModule:
         return module
     catalog = catalog() if callable(catalog) else catalog
     arch = target.codegen_architecture
+    coop = arch == "gfx1151"
     gate_impls = catalog.find("routed_bank_gate_up")
     down_impls = catalog.find("routed_bank_down")
 
@@ -432,14 +433,14 @@ def _fuse_routed_expert_banks(module: IRModule, target: Target) -> IRModule:
                        and supports_routed_bank_gate_up(impl, encoding, routes, width, rows)
                        for impl in gate_impls)
 
-        module = fuse_routed_bank_gate_up(module, admit=admit_gate)
+        module = fuse_routed_bank_gate_up(module, admit=admit_gate, cooperative=coop)
     if down_impls:
         def admit_down(encoding, routes, width, rows):
             return any(impl.contract.get("architecture", arch) == arch
                        and supports_routed_bank_down(impl, encoding, routes, width, rows)
                        for impl in down_impls)
 
-        module = fuse_routed_bank_down(module, admit=admit_down)
+        module = fuse_routed_bank_down(module, admit=admit_down, cooperative=coop)
     return module
 
 

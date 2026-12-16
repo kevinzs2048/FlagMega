@@ -7,14 +7,18 @@
 {% if dense_matmul_weight_k_hint is defined and dense_matmul_weight_k_hint and call.weight_k_contiguity > 1 %}
 {% set dense_weight_offset = "tl.max_contiguous(tl.multiple_of(" ~ call.weight_offset ~ ", [1, " ~ call.weight_k_contiguity ~ "]), [1, " ~ call.weight_k_contiguity ~ "])" %}
 {% endif %}
+{% if dense_matmul_amd_tile_override | default(false) and not dense_matmul_uses_descriptor %}
+{% set dense_weight_pointer = call.weight ~ " + (" ~ dense_weight_offset ~ ").to(tl.int64)" %}
+{% else %}
 {% set dense_weight_pointer = call.weight ~ " + (" ~ dense_weight_offset ~ ")" %}
+{% endif %}
 {% if dense_preserve_reduction %}
 {# Anchor loads as well as the accumulator. Coalescing otherwise widens K
    and requires a shared exchange into the numerical reduction layout. #}
 {% set dense_source_pointer = "tle.gpu.set_layout(" ~ dense_source_pointer ~ ", tle.gpu.SlicedEncoding(0, dense_layout))" %}
 {% set dense_weight_pointer = "tle.gpu.set_layout(" ~ dense_weight_pointer ~ ", dense_layout)" %}
 {% endif %}
-{{ entry.kernel_decorator(call, prefer_inline=true) }}  {#- prefer_inline=true. Trials 13-15 measured this backend losing a
+{{ entry.kernel_decorator(call, prefer_inline=(platform | default("") != "amd")) }}  {#- prefer_inline=true on NVIDIA; on AMD RDNA3.5 keep noinline so HC/router do not collide VGPRs in the megakernel entry. Trials 13-15 measured this backend losing a
    deferred-upcast micro-optimization across a `noinline` boundary (0.119 ->
    0.098 ms on one operator, bitwise-identical output). Trial 55 re-tested
    and REVERTED it: projection_wide regressed 6.6% under the conditions of
@@ -38,49 +42,207 @@ def {{ call.symbol }}({{ call.signature }}):
     for dense_local_m in tl.range(0, {{ call.local_m_capacity }}):
 {% endif %}
 {% filter indent(4 if call.local_m_capacity != 1 else 0, first=True) %}
+{% set amd_grid_size = (mesh_hierarchy[0] * mesh_hierarchy[1]) if (mesh_hierarchy is defined and mesh_hierarchy | length == 2) else 0 %}
+{% set amd_hc_down_260 = dense_matmul_amd_tile_override | default(false) and not dense_matmul_uses_descriptor and call.local_m_capacity == 1 and call.local_k_capacity == 8192 and (amd_grid_size in (64, 80)) and ("* 260" in call.result_offset) and not (call.fusion_post_lines | default(())) %}
+{% if amd_hc_down_260 %}
+{% if amd_grid_size == 80 %}
+    for _hc_ri in tl.range(0, 3):
+        _hc_r = shard_index * 3 + _hc_ri
+        _hc_acc = tl.zeros((512,), tl.float32)
+        for _hc_k0 in tl.range(0, 8192, 512):
+            _hc_k = _hc_k0 + tl.arange(0, 512)
+            _hc_x = tl.load({{ call.source }} + _hc_k).to(tl.float32)
+            _hc_w = tl.load({{ call.weight }} + (_hc_r * 8192 + _hc_k).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+            _hc_acc += _hc_w * _hc_x
+        tl.store({{ call.result }} + _hc_r, tl.sum(_hc_acc, axis=0).to({{ call.output_type }}))
+    if shard_index < 20:
+        _hc_tr = 240 + shard_index
+        _hc_tacc = tl.zeros((512,), tl.float32)
+        for _hc_k0 in tl.range(0, 8192, 512):
+            _hc_k = _hc_k0 + tl.arange(0, 512)
+            _hc_x = tl.load({{ call.source }} + _hc_k).to(tl.float32)
+            _hc_w = tl.load({{ call.weight }} + (_hc_tr * 8192 + _hc_k).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+            _hc_tacc += _hc_w * _hc_x
+        tl.store({{ call.result }} + _hc_tr, tl.sum(_hc_tacc, axis=0).to({{ call.output_type }}))
+{% else %}
+    _hc_p = shard_index.to(tl.int64)
+    _hc_sb = (_hc_p // 20) * 4 + tl.minimum(_hc_p % 20, 4)
+    _hc_fb = _hc_p - _hc_sb
+    _hc_r0 = _hc_sb * 3 + _hc_fb * 4 + tl.minimum(_hc_fb, 20)
+    _hc_nr = tl.where((_hc_p % 20) < 4, 3, 4 + (_hc_fb < 20).to(tl.int64))
+    _hc_k = tl.arange(0, 1024)
+    for _hc_ri in tl.range(0, _hc_nr, num_stages=1, loop_unroll_factor=1):
+        _hc_r = _hc_r0 + _hc_ri
+        _hc_acc = tl.zeros((1024,), tl.float32)
+        _hc_x = tl.load({{ call.source }} + _hc_k)
+        _hc_w = tl.load({{ call.weight }} + (_hc_r * 8192 + _hc_k).to(tl.int64), cache_modifier=".cg")
+        for _hc_k0 in tl.range(1024, 8192, 1024, num_stages=1, loop_unroll_factor=1):
+            _hc_xn = tl.load({{ call.source }} + _hc_k0 + _hc_k)
+            _hc_wn = tl.load({{ call.weight }} + (_hc_r * 8192 + _hc_k0 + _hc_k).to(tl.int64), cache_modifier=".cg")
+            _hc_acc += _hc_w.to(tl.float32) * _hc_x.to(tl.float32)
+            _hc_x = _hc_xn
+            _hc_w = _hc_wn
+        _hc_acc += _hc_w.to(tl.float32) * _hc_x.to(tl.float32)
+        tl.store({{ call.result }} + _hc_r, tl.sum(_hc_acc, axis=0).to({{ call.output_type }}))
+{% endif %}
+{% elif call.amd_fused_hc_collapse is defined and amd_grid_size == 64 %}
+{% set fhc = call.amd_fused_hc_collapse %}
+    _hu_k = tl.arange(0, 256)
+    _hu_xraw = tl.load({{ fhc.down }} + _hu_k).to(tl.float32) * {{ fhc.down_scale }}
+    _hu_x = _hu_xraw * (1.0 / (1.0 + tl.exp(-_hu_xraw)))
+{% if fhc.inject is not none %}
+    if shard_index == 0:
+        _inj_c = tl.arange(0, 4)
+        _inj_x = tl.load({{ fhc.down }} + {{ fhc.up_rank }} + _inj_c).to(tl.float32)
+        tl.store({{ fhc.inject }} + _inj_c, (1.0 / (1.0 + tl.exp(-(_inj_x * {{ fhc.inject_in_scale }})))) * {{ fhc.inject_out_scale }})
+{% endif %}
+    _hu_p = shard_index.to(tl.int64)
+    _hu_sb = (_hu_p // 20) * 4 + tl.minimum(_hu_p % 20, 4)
+    _hu_fb = _hu_p - _hu_sb
+    _hu_c0 = _hu_sb * 24 + _hu_fb * 32 + tl.minimum(_hu_fb, 16) * 8
+    _hu_nc = tl.where((_hu_p % 20) < 4, 24, tl.where(_hu_fb < 16, 40, 32))
+    _hu_acc_lds = tle.gpu.alloc([64], tl.float32, nv_mma_shared_layout=False)
+    _hu_j8 = tl.arange(0, 8)
+    for _hu_s in tl.static_range(4):
+        _hu_sbase = _hu_s * 2048 + _hu_c0
+        _hu_rn = _hu_sbase + _hu_j8
+        _hu_w = tl.load({{ call.weight }} + (_hu_rn[:, None] * 256 + _hu_k[None, :]).to(tl.int64), cache_modifier=".cg")
+        for _hu_ci in tl.range(8, _hu_nc, 8, num_stages=1, loop_unroll_factor=1):
+            _hu_rn_n = _hu_sbase + _hu_ci + _hu_j8
+            _hu_wn = tl.load({{ call.weight }} + (_hu_rn_n[:, None] * 256 + _hu_k[None, :]).to(tl.int64), cache_modifier=".cg")
+            _hu_logit = tl.sum(_hu_w.to(tl.float32) * _hu_x[None, :], axis=1)
+            _hu_nv = tl.load({{ fhc.norm }} + _hu_rn)
+            _hu_term = _hu_nv * (1.0 / (1.0 + tl.exp(-_hu_logit)))
+            _hu_slot = (_hu_ci - 8) + _hu_j8
+            if _hu_s == 0:
+                tl.store(tle.gpu.local_ptr(_hu_acc_lds, (_hu_slot,)), _hu_term)
+            elif _hu_s == 3:
+                _hu_prev = tl.load(tle.gpu.local_ptr(_hu_acc_lds, (_hu_slot,)))
+                tl.store({{ fhc.mixed_result }} + _hu_c0 + _hu_slot, (_hu_prev + _hu_term) * {{ fhc.stream_scale }})
+            else:
+                _hu_prev = tl.load(tle.gpu.local_ptr(_hu_acc_lds, (_hu_slot,)))
+                tl.store(tle.gpu.local_ptr(_hu_acc_lds, (_hu_slot,)), _hu_prev + _hu_term)
+            _hu_rn = _hu_rn_n
+            _hu_w = _hu_wn
+        _hu_logit = tl.sum(_hu_w.to(tl.float32) * _hu_x[None, :], axis=1)
+        _hu_nv = tl.load({{ fhc.norm }} + _hu_rn)
+        _hu_term = _hu_nv * (1.0 / (1.0 + tl.exp(-_hu_logit)))
+        _hu_slot = (_hu_nc - 8) + _hu_j8
+        if _hu_s == 0:
+            tl.store(tle.gpu.local_ptr(_hu_acc_lds, (_hu_slot,)), _hu_term)
+        elif _hu_s == 3:
+            _hu_prev = tl.load(tle.gpu.local_ptr(_hu_acc_lds, (_hu_slot,)))
+            tl.store({{ fhc.mixed_result }} + _hu_c0 + _hu_slot, (_hu_prev + _hu_term) * {{ fhc.stream_scale }})
+        else:
+            _hu_prev = tl.load(tle.gpu.local_ptr(_hu_acc_lds, (_hu_slot,)))
+            tl.store(tle.gpu.local_ptr(_hu_acc_lds, (_hu_slot,)), _hu_prev + _hu_term)
+        tl.debug_barrier()
+{% elif dense_matmul_amd_tile_override | default(false) and not dense_matmul_uses_descriptor and call.local_m_capacity == 1 and call.local_k_capacity == 256 and call.local_n_capacity == 128 and amd_grid_size == 64 and ("* 8192" in call.result_offset) and not (call.fusion_post_lines | default(())) %}
+    _hu_k = tl.arange(0, 256)
+    _hu_x = tl.load({{ call.source }} + _hu_k).to(tl.float32)
+    _hu_p = shard_index.to(tl.int64)
+    _hu_sb = (_hu_p // 20) * 4 + tl.minimum(_hu_p % 20, 4)
+    _hu_fb = _hu_p - _hu_sb
+    _hu_r0 = _hu_sb * 96 + _hu_fb * 128 + tl.minimum(_hu_fb, 32) * 16
+    _hu_nr = tl.where((_hu_p % 20) < 4, 96, tl.where(_hu_fb < 32, 144, 128))
+    _hu_rn = _hu_r0 + tl.arange(0, 16)
+    _hu_w = tl.load({{ call.weight }} + (_hu_rn[:, None] * 256 + _hu_k[None, :]).to(tl.int64), cache_modifier=".cg")
+    for _hu_n0 in tl.range(16, _hu_nr, 16, num_stages=1, loop_unroll_factor=1):
+        _hu_rn_n = _hu_r0 + _hu_n0 + tl.arange(0, 16)
+        _hu_wn = tl.load({{ call.weight }} + (_hu_rn_n[:, None] * 256 + _hu_k[None, :]).to(tl.int64), cache_modifier=".cg")
+        tl.store({{ call.result }} + _hu_rn, tl.sum(_hu_w.to(tl.float32) * _hu_x[None, :], axis=1).to({{ call.output_type }}))
+        _hu_rn = _hu_rn_n
+        _hu_w = _hu_wn
+    tl.store({{ call.result }} + _hu_rn, tl.sum(_hu_w.to(tl.float32) * _hu_x[None, :], axis=1).to({{ call.output_type }}))
+{% elif dense_matmul_amd_tile_override | default(false) and not dense_matmul_uses_descriptor and call.local_m_capacity == 1 and call.local_k_capacity == 2048 and call.local_n_capacity == 4 and amd_grid_size == 64 and ("* 256" in call.result_offset) and not (call.fusion_post_lines | default(())) %}
+    _rt_p = shard_index.to(tl.int64)
+    _rt_sb = (_rt_p // 20) * 4 + tl.minimum(_rt_p % 20, 4)
+    _rt_fb = _rt_p - _rt_sb
+    _rt_r0 = _rt_sb * 3 + _rt_fb * 4 + tl.minimum(_rt_fb, 16)
+    _rt_nr = tl.where((_rt_p % 20) < 4, 3, 4 + (_rt_fb < 16).to(tl.int64))
+    _rt_k = tl.arange(0, 1024)
+    for _rt_ri in tl.range(0, _rt_nr, num_stages=1, loop_unroll_factor=1):
+        _rt_r = _rt_r0 + _rt_ri
+        _rt_x0 = tl.load({{ call.source }} + _rt_k).to(tl.float32)
+        _rt_w0 = tl.load({{ call.weight }} + (_rt_r * 2048 + _rt_k).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+        _rt_x1 = tl.load({{ call.source }} + 1024 + _rt_k).to(tl.float32)
+        _rt_w1 = tl.load({{ call.weight }} + (_rt_r * 2048 + 1024 + _rt_k).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+        _rt_acc = _rt_w0 * _rt_x0 + _rt_w1 * _rt_x1
+        tl.store({{ call.result }} + _rt_r, tl.sum(_rt_acc, axis=0).to({{ call.output_type }}))
+{% else %}
+{% set eff_tile_n = call.tile_n %}
+{% set eff_block_k = call.block_k %}
+{% if dense_matmul_amd_tile_override | default(false) and not dense_matmul_uses_descriptor and call.local_m_capacity == 1 %}
+{% if call.local_k_capacity == 128 and call.local_n_capacity >= 16 %}
+{% set eff_tile_n = 16 %}
+{% set eff_block_k = 128 %}
+{% elif call.local_k_capacity == 256 and call.local_n_capacity >= 16 %}
+{% set eff_tile_n = 16 %}
+{% set eff_block_k = 256 %}
+{% elif call.local_k_capacity >= 512 and call.local_n_capacity in (2, 4, 5, 8) %}
+{% set eff_tile_n = 1 %}
+{% set eff_block_k = 512 if (call.local_k_capacity % 512 == 0) else 256 %}
+{% endif %}
+{% endif %}
+{% set single_k_step = dense_matmul_amd_tile_override | default(false) and not dense_matmul_uses_descriptor and call.local_m_capacity == 1 and call.local_k_capacity == eff_block_k %}
+{% if single_k_step %}
+    dense_local_k_offsets = tl.arange(0, {{ eff_block_k }})
+    dense_global_k = {{ call.global_k }}
+    dense_source_hoisted = tl.load({{ dense_source_pointer }}, mask=({{ call.source_active }}), other=0.0).to(tl.float32)
+{% endif %}
     for dense_local_n_start in tl.range(
-        0, {{ call.local_n_capacity }}, {{ call.tile_n }}
+        0, {{ call.local_n_capacity }}, {{ eff_tile_n }}
     ):
-        dense_local_n_offsets = dense_local_n_start + tl.arange(0, {{ call.tile_n }})
+        dense_local_n_offsets = dense_local_n_start + tl.arange(0, {{ eff_tile_n }})
         dense_global_n = {{ call.global_n }}
         {# Mask elision when bounds divide exactly and the active
            predicate folded to literal True -- see the matching note in
            qkv_parallel_linear/packed_fused_gemv.py.jinja (Trial 65). #}
-        {% set dense_n_masked = (call.local_n_capacity % call.tile_n != 0) or (call.result_active != "True") %}
+        {% set dense_n_masked = (call.local_n_capacity % eff_tile_n != 0) or (call.result_active != "True") %}
         {% if dense_n_masked %}
         dense_n_mask = (
             (dense_local_n_offsets < {{ call.local_n_capacity }})
             & ({{ call.result_active }})
         )
         {% endif %}
-{% if dense_matmul_uses_descriptor %}
-        dense_accumulator = tl.zeros(({{ call.tile_n }},), tl.float32)
+{% if single_k_step %}
+        {% if dense_n_masked %}
+        dense_weight_value = tl.load(
+            {{ dense_weight_pointer }},
+            mask=dense_n_mask[:, None],
+            other=0.0,
+            cache_modifier=".cg",
+        )
+        {% else %}
+        dense_weight_value = tl.load({{ dense_weight_pointer }}, cache_modifier=".cg")
+        {% endif %}
+        dense_result = tl.sum(
+            (dense_weight_value.to(tl.float32) * dense_source_hoisted[None, :]).to(tl.float32),
+            axis=1,
+        )
+{% elif dense_matmul_uses_descriptor %}
+        dense_accumulator = tl.zeros(({{ eff_tile_n }},), tl.float32)
 {% else %}
-        {# 2D accumulator with the k-axis reduce deferred to loop exit:
-           see qkv_parallel_linear/packed_fused_gemv.py.jinja (Trial 60)
-           -- deferring broke the per-iteration reduce->add->reload
-           serial chain and measured -25.7% on BI-V150. The descriptor
-           path keeps the 1D form because its accumulate helper already
-           returns per-k-block reduced vectors. #}
         dense_accumulator = tl.zeros(
-            ({{ call.tile_n }}, {{ call.block_k }}), tl.float32
+            ({{ eff_tile_n }}, {{ eff_block_k }}), tl.float32
         )
 {% if dense_preserve_reduction %}
         dense_layout: tl.constexpr = tle.gpu.BlockEncoding([1, 4], [4, 16], [16, 1], [1, 0])
         dense_accumulator = tle.gpu.set_layout(dense_accumulator, dense_layout)
 {% endif %}
 {% endif %}
+{% if not single_k_step %}
         for dense_local_k_start in tl.range(
-            0, {{ call.local_k_capacity }}, {{ call.block_k }}{% if dense_preserve_reduction %}, loop_unroll_factor=8{% endif %}
+            0, {{ call.local_k_capacity }}, {{ eff_block_k }}{% if dense_preserve_reduction %}, loop_unroll_factor=8{% endif %}
         ):
-            dense_local_k_offsets = dense_local_k_start + tl.arange(0, {{ call.block_k }})
+            dense_local_k_offsets = dense_local_k_start + tl.arange(0, {{ eff_block_k }})
             dense_global_k = {{ call.global_k }}
             {% if dense_prefetch %}
-            dense_prefetch_tile = (dense_local_n_start // {{ call.tile_n }}) * {{ dense_prefetch.k_tiles }} + dense_local_k_start // {{ call.block_k }} + {{ dense_prefetch.distance }}
+            dense_prefetch_tile = (dense_local_n_start // {{ eff_tile_n }}) * {{ dense_prefetch.k_tiles }} + dense_local_k_start // {{ eff_block_k }} + {{ dense_prefetch.distance }}
             if dense_prefetch_tile < {{ dense_prefetch.tiles }}:
                 _flagmega_amd_prefetch_slab({{ call.weight }} + ({{ dense_prefetch.base }} + (dense_prefetch_tile % {{ dense_prefetch.k_tiles }}) * {{ dense_prefetch.k_tile_stride }} + (dense_prefetch_tile // {{ dense_prefetch.k_tiles }}) * {{ dense_prefetch.n_tile_stride }}), {{ dense_prefetch.chunks }})
             {% endif %}
-            {% set dense_k_masked = (call.local_k_capacity % call.block_k != 0) or (call.source_active != "True") %}
+            {% set dense_k_masked = (call.local_k_capacity % eff_block_k != 0) or (call.source_active != "True") %}
             {% if dense_k_masked or dense_matmul_uses_descriptor %}
             dense_k_mask = (
                 (dense_local_k_offsets < {{ call.local_k_capacity }})
@@ -108,22 +270,22 @@ def {{ call.symbol }}({{ call.signature }}):
             dense_weight_value = tl.load(
                 {{ dense_weight_pointer }},
                 mask=dense_n_mask[:, None] & dense_k_mask[None, :],
-                other=0.0,
+                other=0.0{% if dense_matmul_amd_tile_override | default(false) %}, cache_modifier=".cg"{% endif %},
             )
             {% elif dense_n_masked %}
             dense_weight_value = tl.load(
                 {{ dense_weight_pointer }},
                 mask=dense_n_mask[:, None],
-                other=0.0,
+                other=0.0{% if dense_matmul_amd_tile_override | default(false) %}, cache_modifier=".cg"{% endif %},
             )
             {% elif dense_k_masked %}
             dense_weight_value = tl.load(
                 {{ dense_weight_pointer }},
                 mask=dense_k_mask[None, :],
-                other=0.0,
+                other=0.0{% if dense_matmul_amd_tile_override | default(false) %}, cache_modifier=".cg"{% endif %},
             )
             {% else %}
-            dense_weight_value = tl.load({{ dense_weight_pointer }})
+            dense_weight_value = tl.load({{ dense_weight_pointer }}{% if dense_matmul_amd_tile_override | default(false) %}, cache_modifier=".cg"{% endif %})
             {% endif %}
             dense_accumulator += (
                 dense_weight_value.to(tl.float32) * dense_source_value[None, :].to(tl.float32)
@@ -141,6 +303,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
         dense_result = tl.sum(dense_accumulator, axis=1)
 {% endif %}
+{% endif %}
 {% for line in call.fusion_post_lines | default(()) %}
         {{ line }}
 {% endfor %}
@@ -156,6 +319,7 @@ def {{ call.symbol }}({{ call.signature }}):
             {% if call.fusion_post_lines | default(()) %}{{ call.fusion_post_value }}{% else %}dense_result.to({{ call.output_type }}){% endif %},
         )
         {% endif %}
+{% endif %}
 {% endfilter %}
 
 

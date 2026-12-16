@@ -15,7 +15,7 @@ from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 
 def packed_ple_row_bytes(info, row_width):
     encoding = info.quant_type
-    if encoding not in {"IQ4_NL", "Q4_0", "Q8_0"}:
+    if encoding not in {"IQ4_NL", "Q4_0", "Q5_0", "Q8_0"}:
         raise ImporterError(f"Unsupported Qwen4 PLE table storage {encoding!r} for {info.key!r}.")
     block = block_elements(encoding)
     row_bytes = row_width // block * BLOCK_BYTES[encoding]

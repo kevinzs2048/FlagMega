@@ -48,6 +48,8 @@ def {{ call.symbol }}__prefetch({{ call.signature }}):
 
 {% macro scoped_barrier(scope, axis_group_key=none, census=none) -%}
 {% if scope == "device" %}{{ entry.device_barrier() }}
+{% elif scope == "amd_row0" %}    if shard_y == 0:
+        tle.distributed_barrier(FLAGMEGA_AMD_ROW_GROUP_1x8)
 {% elif scope == "grid" %}{{ stage_barrier(axis_group_key, census) }}
 {% else %}    tl.debug_barrier()
 {% endif %}{%- endmacro %}

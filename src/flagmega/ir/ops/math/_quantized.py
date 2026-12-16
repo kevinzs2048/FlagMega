@@ -6,11 +6,11 @@ from flagmega.errors import IRSchemaError
 from flagmega.ir.types import DType
 from flagmega.ir.model import tensor_type
 
-BLOCK_BYTES = {"IQ4_NL": 18, "IQ4_XS": 136, "Q4_0": 18, "Q4_K": 144, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34}
+BLOCK_BYTES = {"IQ4_NL": 18, "IQ4_XS": 136, "Q4_0": 18, "Q4_K": 144, "Q5_0": 22, "Q5_K": 176, "Q6_K": 210, "Q8_0": 34}
 
 
 def block_elements(encoding):
-    return 32 if encoding in {"IQ4_NL", "Q4_0", "Q8_0"} else 256
+    return 32 if encoding in {"IQ4_NL", "Q4_0", "Q5_0", "Q8_0"} else 256
 
 
 def matrix_width(weight, encoding):
@@ -82,6 +82,15 @@ def decode_native_rows(weight, encoding, *, logical_k=None, return_group_minima=
     d = blocks[..., :2].contiguous().view(torch.float16).float()
     if encoding == "Q8_0":
         return (d * blocks[..., 2:].view(torch.int8).float()).reshape(weight.shape[0], k)
+    if encoding == "Q5_0":
+        qh = (blocks[..., 2].long() | (blocks[..., 3].long() << 8)
+              | (blocks[..., 4].long() << 16) | (blocks[..., 5].long() << 24))
+        qs = blocks[..., 6:22].long()
+        j = torch.arange(16, device=weight.device)
+        lo = (qs & 15) | (((qh[..., None] >> j) & 1) << 4)
+        hi = (qs >> 4) | (((qh[..., None] >> (j + 16)) & 1) << 4)
+        codes = torch.cat((lo, hi), dim=-1) - 16
+        return (d * codes.float()).reshape(weight.shape[0], k)
     if encoding in ("IQ4_NL", "IQ4_XS"):
         values = torch.tensor([-127, -104, -83, -65, -49, -35, -22, -10,
                                1, 13, 25, 38, 53, 69, 89, 113], device=weight.device, dtype=torch.float32)

@@ -136,9 +136,10 @@ def _split_n_gemv_call(raw):
     recipe = TaskLaunchRecipe.from_data(params.get("task_mapping"))
     attrs = raw["semantic_attrs"]
     transpose_b = glu or attrs.get("transpose_b", False)
+    mixed_f32_bf16 = lhs_abi["scalar_dtype"] == "float32" and rhs_abi["scalar_dtype"] == "bfloat16"
     if (attrs.get("transpose_a") or not transpose_b and lhs_abi["scalar_dtype"] == "float32"
             or lhs_abi["scalar_dtype"] not in ("float32", "bfloat16", "float16")
-            or lhs_abi["scalar_dtype"] != rhs_abi["scalar_dtype"]
+            or (lhs_abi["scalar_dtype"] != rhs_abi["scalar_dtype"] and not mixed_f32_bf16)
             or result_abi["scalar_dtype"] not in (lhs_abi["scalar_dtype"], "float32")
             or any(abi.get("scalar_lane_count", 1) != 1 for abi in (lhs_abi, rhs_abi, result_abi))
             or _static_shape(lhs_abi, "logical_shape") != (1, k)

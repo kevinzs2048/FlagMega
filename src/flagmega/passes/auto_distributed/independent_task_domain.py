@@ -43,6 +43,7 @@ _ROW_TASK_FAMILIES = {
 }
 _ROW_TASK_MODES = {
     "IQ4_XS": "ggml_q8_1_fp32",
+    "Q4_K": "ggml_q8_1",
     "Q5_K": "ggml_q8_1_ds4",
     "Q6_K": "ggml_q8_1",
 }
@@ -108,10 +109,20 @@ def _row_task_tile(implementation, node, rows, k):
             return None
         if params.get("q5_k_dp4a_v4") and not q5_v4_geometry_supports_k(params, k):
             return None
+    elif encoding == "Q4_K":
+        if not params.get("amd_q4_k_dp4a") or k % 256:
+            return None
+    elif encoding == "Q6_K" and params.get("amd_q6_k_dp4a"):
+        if k % 256:
+            return None
     elif not params.get("q6_k_dp4a") or k % 512:
         return None
 
     tile = params.get("dp4a_tile_n", 8)
+    min_n = implementation.contract.get("min_n")
+    max_n = implementation.contract.get("max_n")
+    if (min_n is not None and rows < min_n) or (max_n is not None and rows > max_n):
+        return None
     if rows <= tile or rows % tile:
         return None
     if node.op == "nn.interleaved_projection" and (k != 2048 or attrs["feature_shape"][-1] % tile):
@@ -256,8 +267,10 @@ def _dense_task_legal(node, module, implementations):
 
 def _dense_task_geometry_legal(lhs, rhs, result, transpose_b, tokens, implementations, *, logical_kn=False):
     dtypes = _ORDINARY_DECODE_DTYPES | {DType.FLOAT32}
+    mixed_f32_bf16 = lhs.dtype == DType.FLOAT32 and rhs.dtype == DType.BFLOAT16 and result.dtype == DType.FLOAT32
     if (not all(isinstance(value, TensorType) and value.dtype in dtypes for value in (lhs, rhs, result))
-            or lhs.dtype != rhs.dtype or result.dtype not in (lhs.dtype, DType.FLOAT32)):
+            or (lhs.dtype != rhs.dtype and not mixed_f32_bf16)
+            or result.dtype not in (lhs.dtype, DType.FLOAT32)):
         return False
     source = _matrix_extents(lhs, known_rows=tokens)
     weight = _matrix_extents(rhs)
@@ -273,8 +286,11 @@ def _dense_task_geometry_legal(lhs, rhs, result, transpose_b, tokens, implementa
         _zero_barrier(impl)
         and impl.contract.get("transpose_b", transpose_b) == transpose_b
         and impl.contract.get("required_input_dtype", lhs.dtype.value) == lhs.dtype.value
+        and impl.contract.get("required_weight_dtype", lhs.dtype.value) == rhs.dtype.value
         and impl.contract.get("required_output_dtype", result.dtype.value) == result.dtype.value
         and (not impl.contract.get("requires_full_reduction_tiles") or k % impl.parameters["block_k"] == 0)
+        and (impl.contract.get("min_k") is None or k >= impl.contract["min_k"])
+        and (impl.contract.get("max_k") is None or k <= impl.contract["max_k"])
         and n >= impl.parameters["tile_n"]
         for impl in implementations
     )

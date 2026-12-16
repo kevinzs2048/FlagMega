@@ -203,3 +203,892 @@ def _flagmega_amd_native_rows(source, weight, row_offsets, n_mask, K: tl.constex
                 second = _flagmega_amd_q4_k_rows8(source, weight, second_rows, K)
         result = tl.reshape(tl.permute(tl.join(first, second), (1, 0)), (16, ))
     return result
+
+
+{% set _needs_amd_q8_dp4a = render_calls | default(()) | selectattr("family", "equalto", "block_fp8") | selectattr("activation_quantization", "defined") | selectattr("activation_quantization", "equalto", "ggml_q8_1") | selectattr("weight_encoding", "in", ("Q4_K", "Q6_K")) | list %}
+{% if _needs_amd_q8_dp4a %}
+@triton.jit
+def _flagmega_amd_dot4(codes, words, acc):
+    """RDNA3/4 signed int8x4 dot product accumulated in int32 (v_dot4_i32_iu8)."""
+    return tl.inline_asm_elementwise(
+        "v_dot4_i32_iu8 $0, $1, $2, $3 neg_lo:[1,1,0]", "=v,v,v,v",
+        [codes.to(tl.int32, bitcast=True), words, acc],
+        dtype=tl.int32, is_pure=True, pack=1,
+    )
+
+
+@triton.jit
+def _flagmega_amd_q8_quantize_q4_lds(source, words_lds, d_lds, s_lds, K: tl.constexpr):
+    """Quantize K FP32 activations into exact ggml_q8_1 (words, d_x, s_x) in LDS."""
+    GROUPS: tl.constexpr = K // 32
+    CHUNK: tl.constexpr = 16 if GROUPS >= 16 else GROUPS
+    for g0 in tl.range(0, GROUPS, CHUNK, loop_unroll_factor=1):
+        g = g0 + tl.arange(0, CHUNK)
+        x = tl.load(source + g[:, None] * 32 + tl.arange(0, 32)[None, :]).to(tl.float32)
+        maximum = tl.max(tl.abs(x), axis=1)
+        scale_raw = maximum * (1.0 / 127.0)
+        q = libdevice.round(x / tl.where(scale_raw > 0.0, scale_raw, 1.0)[:, None]).to(tl.int32)
+        d_x = scale_raw.to(tl.float16).to(tl.float32)
+        sum32 = tl.sum(q, axis=1)
+        q_u32 = (q & 0xFF).to(tl.uint32)
+        shift = (tl.arange(0, 4)[None, None, :] * 8).to(tl.uint32)
+        packed = tl.sum(tl.reshape(q_u32, (CHUNK, 8, 4)) << shift, axis=2).to(tl.int32, bitcast=True)
+        tl.store(tle.gpu.local_ptr(words_lds, (g[:, None] * 8 + tl.arange(0, 8)[None, :],)), packed)
+        tl.store(tle.gpu.local_ptr(d_lds, (g,)), d_x)
+        tl.store(tle.gpu.local_ptr(s_lds, (g,)), sum32.to(tl.float32) * d_x)
+    tl.debug_barrier()
+
+
+@triton.jit
+def _flagmega_amd_q8_quantize_q6_lds(source, words_lds, d_lds, sum16_lds, K: tl.constexpr):
+    """Quantize K FP32 activations into exact ggml_q8_1 (words, d_x, sum16) in LDS."""
+    GROUPS: tl.constexpr = K // 32
+    CHUNK: tl.constexpr = 16 if GROUPS >= 16 else GROUPS
+    for g0 in tl.range(0, GROUPS, CHUNK, loop_unroll_factor=1):
+        g = g0 + tl.arange(0, CHUNK)
+        x = tl.load(source + g[:, None] * 32 + tl.arange(0, 32)[None, :]).to(tl.float32)
+        maximum = tl.max(tl.abs(x), axis=1)
+        scale_raw = maximum * (1.0 / 127.0)
+        q = libdevice.round(x / tl.where(scale_raw > 0.0, scale_raw, 1.0)[:, None]).to(tl.int32)
+        d_x = scale_raw.to(tl.float16).to(tl.float32)
+        sum16 = tl.sum(tl.reshape(q, (CHUNK, 2, 16)), axis=2)
+        q_u32 = (q & 0xFF).to(tl.uint32)
+        shift = (tl.arange(0, 4)[None, None, :] * 8).to(tl.uint32)
+        packed = tl.sum(tl.reshape(q_u32, (CHUNK, 8, 4)) << shift, axis=2).to(tl.int32, bitcast=True)
+        tl.store(tle.gpu.local_ptr(words_lds, (g[:, None] * 8 + tl.arange(0, 8)[None, :],)), packed)
+        tl.store(tle.gpu.local_ptr(d_lds, (g,)), d_x)
+        tl.store(tle.gpu.local_ptr(sum16_lds, (g[:, None] * 2 + tl.arange(0, 2)[None, :],)), sum16)
+    tl.debug_barrier()
+
+
+@triton.jit
+def _flagmega_amd_q4_k_q8_rows8(words_lds, d_lds, s_lds, weight, rows8, K: tl.constexpr):
+    """Q4_K x ggml_q8_1 dot of 8 rows via v_dot4_i32_iu8 (in-wave reduction)."""
+    PAIRS: tl.constexpr = K // 64
+    G: tl.constexpr = 16 if PAIRS >= 16 else PAIRS
+    rows = rows8[:, None]
+    pair = tl.arange(0, G)[None, :]
+    q64 = weight.to(tl.pointer_type(tl.uint64))
+    w32 = weight.to(tl.pointer_type(tl.uint32))
+    acc = tl.zeros((8, G), tl.float32)
+    for pair0 in tl.range(0, PAIRS, G):
+        p = pair0 + pair
+        block = p // 4
+        in_block = p % 4
+        h_idx = (rows // 4 + block * 36).to(tl.int64)
+        h0 = tl.load(w32 + h_idx, cache_modifier=".cg")
+        h1 = tl.load(w32 + h_idx + 1, cache_modifier=".cg")
+        h2 = tl.load(w32 + h_idx + 2, cache_modifier=".cg")
+        h3 = tl.load(w32 + h_idx + 3, cache_modifier=".cg")
+        delta = (h0 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        dmin = (h0 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        shift_pair = (in_block % 2) * 16
+        s0p = h1 >> shift_pair
+        s1p = h2 >> shift_pair
+        s2p = h3 >> shift_pair
+        s0e = s0p & 0xFF
+        s1e = s1p & 0xFF
+        s2e = s2p & 0xFF
+        s0o = (s0p >> 8) & 0xFF
+        s1o = (s1p >> 8) & 0xFF
+        s2o = (s2p >> 8) & 0xFF
+        low_pair = in_block < 2
+        sc_e = tl.where(low_pair, s0e & 0x3F, (s2e & 0xF) | ((s0e >> 2) & 0x30)).to(tl.float32)
+        mn_e = tl.where(low_pair, s1e & 0x3F, (s2e >> 4) | ((s1e >> 2) & 0x30)).to(tl.float32)
+        sc_o = tl.where(low_pair, s0o & 0x3F, (s2o & 0xF) | ((s0o >> 2) & 0x30)).to(tl.float32)
+        mn_o = tl.where(low_pair, s1o & 0x3F, (s2o >> 4) | ((s1o >> 2) & 0x30)).to(tl.float32)
+        q_idx = (rows // 8 + block * 18 + 2 + in_block * 4).to(tl.int64)
+        ge = p * 2
+        go = ge + 1
+        d_xe = tl.load(tle.gpu.local_ptr(d_lds, (ge,)))
+        s_xe = tl.load(tle.gpu.local_ptr(s_lds, (ge,)))
+        d_xo = tl.load(tle.gpu.local_ptr(d_lds, (go,)))
+        s_xo = tl.load(tle.gpu.local_ptr(s_lds, (go,)))
+        x_base_e = ge * 8
+        x_base_o = go * 8
+        dot_e = tl.zeros((8, G), tl.int32)
+        dot_o = tl.zeros((8, G), tl.int32)
+        for half in tl.static_range(4):
+            qw = tl.load(q64 + q_idx + half, cache_modifier=".cg")
+            w0 = (qw & 0xFFFFFFFF).to(tl.uint32)
+            w1 = (qw >> 32).to(tl.uint32)
+            xe0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2 * half,))), (8, G))
+            xe1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2 * half + 1,))), (8, G))
+            xo0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2 * half,))), (8, G))
+            xo1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2 * half + 1,))), (8, G))
+            dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, xe0, dot_e)
+            dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, xe1, dot_e)
+            dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, xo0, dot_o)
+            dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, xo1, dot_o)
+        acc += (delta * sc_e * (dot_e.to(tl.float32) * d_xe) - dmin * mn_e * s_xe
+                + delta * sc_o * (dot_o.to(tl.float32) * d_xo) - dmin * mn_o * s_xo)
+    return tl.sum(acc, axis=1)
+
+
+@triton.jit
+def _flagmega_amd_load_u64_cg(base_ptr, byte_off):
+    addr = base_ptr.to(tl.int64) + byte_off.to(tl.int64)
+    return tl.load(addr.to(tl.pointer_type(tl.uint64)), cache_modifier=".cg")
+
+
+@triton.jit
+def _flagmega_amd_q6_k_q8_rows8(words_lds, d_lds, sum16_lds, weight, rows8, K: tl.constexpr):
+    """Q6_K x ggml_q8_1 dot of 8 rows via v_dot4_i32_iu8 (exact 16-elem integer subgroups)."""
+    PAIRS: tl.constexpr = K // 64
+    G: tl.constexpr = 16 if PAIRS >= 16 else PAIRS
+    rows = rows8[:, None]
+    pair = tl.arange(0, G)[None, :]
+    u16 = weight.to(tl.pointer_type(tl.uint16))
+    i8 = weight.to(tl.pointer_type(tl.int8))
+    f16 = weight.to(tl.pointer_type(tl.float16))
+    acc = tl.zeros((8, G), tl.float32)
+    for pair0 in tl.range(0, PAIRS, G):
+        p = pair0 + pair
+        block = p // 4
+        in_block = p % 4
+        half = in_block // 2
+        part = in_block % 2
+        base = rows + block * 210
+        g_lo = block * 8 + half * 4 + part
+        qh_sh_lo = part * 2
+        dot_lo = tl.zeros((8, G), tl.int32)
+        dot_hi = tl.zeros((8, G), tl.int32)
+        for w2 in tl.static_range(2):
+            ql_pair = _flagmega_amd_load_u64_cg(weight, base + half * 64 + part * 32 + w2 * 8)
+            qh_pair = _flagmega_amd_load_u64_cg(weight, base + 128 + half * 32 + w2 * 8)
+            for sub in tl.static_range(2):
+                w = w2 * 2 + sub
+                ql0 = ((ql_pair >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+                qh0 = ((qh_pair >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+                c_lo0 = (ql0 & 0x0F0F0F0F) | (((qh0 >> qh_sh_lo) & 0x03030303) << 4)
+                c_hi0 = ((ql0 >> 4) & 0x0F0F0F0F) | (((qh0 >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+                x_lo0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + w,))), (8, G))
+                x_hi0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + w,))), (8, G))
+                dot_lo = _flagmega_amd_dot4(c_lo0, x_lo0, dot_lo)
+                dot_hi = _flagmega_amd_dot4(c_hi0, x_hi0, dot_hi)
+        sc_u16_base = ((base + 192 + half * 8 + part * 2) // 2).to(tl.int64)
+        sc_lo_pair = tl.load(u16 + sc_u16_base, cache_modifier=".cg").to(tl.int32)
+        sc_hi_pair = tl.load(u16 + sc_u16_base + 2, cache_modifier=".cg").to(tl.int32)
+        sc_lo0 = (sc_lo_pair << 24) >> 24
+        sc_hi0 = (sc_hi_pair << 24) >> 24
+        s16_lo0 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2,)))
+        s16_hi0 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2,)))
+        part_lo = (dot_lo - 32 * s16_lo0) * sc_lo0
+        part_hi = (dot_hi - 32 * s16_hi0) * sc_hi0
+        dot_lo = tl.zeros((8, G), tl.int32)
+        dot_hi = tl.zeros((8, G), tl.int32)
+        for w2 in tl.static_range(2):
+            ql_pair = _flagmega_amd_load_u64_cg(weight, base + half * 64 + part * 32 + 16 + w2 * 8)
+            qh_pair = _flagmega_amd_load_u64_cg(weight, base + 128 + half * 32 + 16 + w2 * 8)
+            for sub in tl.static_range(2):
+                w = w2 * 2 + sub
+                ql1 = ((ql_pair >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+                qh1 = ((qh_pair >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+                c_lo1 = (ql1 & 0x0F0F0F0F) | (((qh1 >> qh_sh_lo) & 0x03030303) << 4)
+                c_hi1 = ((ql1 >> 4) & 0x0F0F0F0F) | (((qh1 >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+                x_lo1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 4 + w,))), (8, G))
+                x_hi1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 4 + w,))), (8, G))
+                dot_lo = _flagmega_amd_dot4(c_lo1, x_lo1, dot_lo)
+                dot_hi = _flagmega_amd_dot4(c_hi1, x_hi1, dot_hi)
+        sc_lo1 = (sc_lo_pair << 16) >> 24
+        sc_hi1 = (sc_hi_pair << 16) >> 24
+        s16_lo1 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2 + 1,)))
+        s16_hi1 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2 + 1,)))
+        d = tl.load(f16 + ((base + 208) // 2).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+        d_lo = tl.load(tle.gpu.local_ptr(d_lds, (g_lo,)))
+        d_hi = tl.load(tle.gpu.local_ptr(d_lds, (g_lo + 2,)))
+        val_lo = (part_lo + (dot_lo - 32 * s16_lo1) * sc_lo1).to(tl.float32) * d_lo
+        val_hi = (part_hi + (dot_hi - 32 * s16_hi1) * sc_hi1).to(tl.float32) * d_hi
+        acc += d * (val_lo + val_hi)
+    return tl.sum(acc, axis=1)
+
+
+@triton.jit
+def _flagmega_amd_q4_k_q8_rows4(words_lds, d_lds, s_lds, weight, rows4, K: tl.constexpr):
+    """Q4_K x ggml_q8_1 dot of 4 rows with G=32 (1 full RDNA wave32 per row; zero K-loop at K=2048)."""
+    PAIRS: tl.constexpr = K // 64
+    G: tl.constexpr = 32 if PAIRS >= 32 else PAIRS
+    rows = rows4[:, None]
+    pair = tl.arange(0, G)[None, :]
+    q64 = weight.to(tl.pointer_type(tl.uint64))
+    w32 = weight.to(tl.pointer_type(tl.uint32))
+    acc = tl.zeros((4, G), tl.float32)
+    for pair0 in tl.range(0, PAIRS, G):
+        p = pair0 + pair
+        block = p // 4
+        in_block = p % 4
+        q_idx = (rows // 8 + block * 18 + 2 + in_block * 4).to(tl.int64)
+        ge = p * 2
+        go = ge + 1
+        x_base_e = ge * 8
+        x_base_o = go * 8
+        dot_e = tl.zeros((4, G), tl.int32)
+        dot_o = tl.zeros((4, G), tl.int32)
+        for half in tl.static_range(4):
+            qw = tl.load(q64 + q_idx + half, cache_modifier=".cg")
+            w0 = (qw & 0xFFFFFFFF).to(tl.uint32)
+            w1 = (qw >> 32).to(tl.uint32)
+            xe0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2 * half,))), (4, G))
+            xe1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2 * half + 1,))), (4, G))
+            xo0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2 * half,))), (4, G))
+            xo1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2 * half + 1,))), (4, G))
+            dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, xe0, dot_e)
+            dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, xe1, dot_e)
+            dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, xo0, dot_o)
+            dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, xo1, dot_o)
+        h_idx = (rows // 4 + block * 36).to(tl.int64)
+        h0 = tl.load(w32 + h_idx, cache_modifier=".cg")
+        h1 = tl.load(w32 + h_idx + 1, cache_modifier=".cg")
+        h2 = tl.load(w32 + h_idx + 2, cache_modifier=".cg")
+        h3 = tl.load(w32 + h_idx + 3, cache_modifier=".cg")
+        delta = (h0 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        dmin = (h0 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        shift_pair = (in_block % 2) * 16
+        s0p = h1 >> shift_pair
+        s1p = h2 >> shift_pair
+        s2p = h3 >> shift_pair
+        s0e = s0p & 0xFF
+        s1e = s1p & 0xFF
+        s2e = s2p & 0xFF
+        s0o = (s0p >> 8) & 0xFF
+        s1o = (s1p >> 8) & 0xFF
+        s2o = (s2p >> 8) & 0xFF
+        low_pair = in_block < 2
+        sc_e = tl.where(low_pair, s0e & 0x3F, (s2e & 0xF) | ((s0e >> 2) & 0x30)).to(tl.float32)
+        mn_e = tl.where(low_pair, s1e & 0x3F, (s2e >> 4) | ((s1e >> 2) & 0x30)).to(tl.float32)
+        sc_o = tl.where(low_pair, s0o & 0x3F, (s2o & 0xF) | ((s0o >> 2) & 0x30)).to(tl.float32)
+        mn_o = tl.where(low_pair, s1o & 0x3F, (s2o >> 4) | ((s1o >> 2) & 0x30)).to(tl.float32)
+        d_xe = tl.load(tle.gpu.local_ptr(d_lds, (ge,)))
+        s_xe = tl.load(tle.gpu.local_ptr(s_lds, (ge,)))
+        d_xo = tl.load(tle.gpu.local_ptr(d_lds, (go,)))
+        s_xo = tl.load(tle.gpu.local_ptr(s_lds, (go,)))
+        acc += (delta * sc_e * (dot_e.to(tl.float32) * d_xe) - dmin * mn_e * s_xe
+                + delta * sc_o * (dot_o.to(tl.float32) * d_xo) - dmin * mn_o * s_xo)
+    return tl.sum(acc, axis=1)
+
+
+@triton.jit
+def _flagmega_amd_q6_k_q8_rows4(words_lds, d_lds, sum16_lds, weight, rows4, K: tl.constexpr):
+    """Q6_K x ggml_q8_1 dot of 4 rows with G=32 (1 full RDNA wave32 per row; zero K-loop at K=2048)."""
+    PAIRS: tl.constexpr = K // 64
+    G: tl.constexpr = 32 if PAIRS >= 32 else PAIRS
+    rows = rows4[:, None]
+    pair = tl.arange(0, G)[None, :]
+    u16 = weight.to(tl.pointer_type(tl.uint16))
+    i8 = weight.to(tl.pointer_type(tl.int8))
+    f16 = weight.to(tl.pointer_type(tl.float16))
+    acc = tl.zeros((4, G), tl.float32)
+    for pair0 in tl.range(0, PAIRS, G):
+        p = pair0 + pair
+        block = p // 4
+        in_block = p % 4
+        half = in_block // 2
+        part = in_block % 2
+        base = rows + block * 210
+        g_lo = block * 8 + half * 4 + part
+        qh_sh_lo = part * 2
+        dot_lo = tl.zeros((4, G), tl.int32)
+        dot_hi = tl.zeros((4, G), tl.int32)
+        for w2 in tl.static_range(2):
+            ql_pair = _flagmega_amd_load_u64_cg(weight, base + half * 64 + part * 32 + w2 * 8)
+            qh_pair = _flagmega_amd_load_u64_cg(weight, base + 128 + half * 32 + w2 * 8)
+            for sub in tl.static_range(2):
+                w = w2 * 2 + sub
+                ql0 = ((ql_pair >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+                qh0 = ((qh_pair >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+                c_lo0 = (ql0 & 0x0F0F0F0F) | (((qh0 >> qh_sh_lo) & 0x03030303) << 4)
+                c_hi0 = ((ql0 >> 4) & 0x0F0F0F0F) | (((qh0 >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+                x_lo0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + w,))), (4, G))
+                x_hi0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + w,))), (4, G))
+                dot_lo = _flagmega_amd_dot4(c_lo0, x_lo0, dot_lo)
+                dot_hi = _flagmega_amd_dot4(c_hi0, x_hi0, dot_hi)
+        sc_u16_base = ((base + 192 + half * 8 + part * 2) // 2).to(tl.int64)
+        sc_lo_pair = tl.load(u16 + sc_u16_base, cache_modifier=".cg").to(tl.int32)
+        sc_hi_pair = tl.load(u16 + sc_u16_base + 2, cache_modifier=".cg").to(tl.int32)
+        sc_lo0 = (sc_lo_pair << 24) >> 24
+        sc_hi0 = (sc_hi_pair << 24) >> 24
+        s16_lo0 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2,)))
+        s16_hi0 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2,)))
+        part_lo = (dot_lo - 32 * s16_lo0) * sc_lo0
+        part_hi = (dot_hi - 32 * s16_hi0) * sc_hi0
+        dot_lo = tl.zeros((4, G), tl.int32)
+        dot_hi = tl.zeros((4, G), tl.int32)
+        for w2 in tl.static_range(2):
+            ql_pair = _flagmega_amd_load_u64_cg(weight, base + half * 64 + part * 32 + 16 + w2 * 8)
+            qh_pair = _flagmega_amd_load_u64_cg(weight, base + 128 + half * 32 + 16 + w2 * 8)
+            for sub in tl.static_range(2):
+                w = w2 * 2 + sub
+                ql1 = ((ql_pair >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+                qh1 = ((qh_pair >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+                c_lo1 = (ql1 & 0x0F0F0F0F) | (((qh1 >> qh_sh_lo) & 0x03030303) << 4)
+                c_hi1 = ((ql1 >> 4) & 0x0F0F0F0F) | (((qh1 >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+                x_lo1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 4 + w,))), (4, G))
+                x_hi1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 4 + w,))), (4, G))
+                dot_lo = _flagmega_amd_dot4(c_lo1, x_lo1, dot_lo)
+                dot_hi = _flagmega_amd_dot4(c_hi1, x_hi1, dot_hi)
+        sc_lo1 = (sc_lo_pair << 16) >> 24
+        sc_hi1 = (sc_hi_pair << 16) >> 24
+        s16_lo1 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2 + 1,)))
+        s16_hi1 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2 + 1,)))
+        d = tl.load(f16 + ((base + 208) // 2).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+        d_lo = tl.load(tle.gpu.local_ptr(d_lds, (g_lo,)))
+        d_hi = tl.load(tle.gpu.local_ptr(d_lds, (g_lo + 2,)))
+        val_lo = (part_lo + (dot_lo - 32 * s16_lo1) * sc_lo1).to(tl.float32) * d_lo
+        val_hi = (part_hi + (dot_hi - 32 * s16_hi1) * sc_hi1).to(tl.float32) * d_hi
+        acc += d * (val_lo + val_hi)
+    return tl.sum(acc, axis=1)
+
+
+@triton.jit
+def _flagmega_amd_q4_k_q8_loop_k2048(words_lds, d_lds, s_lds, weight, result, r0, n_rows):
+    """Q4_K x ggml_q8_1 loop for K=2048 with loop-invariant LDS scales hoisted (zero extra VMEM pressure)."""
+    q64 = weight.to(tl.pointer_type(tl.uint64))
+    w32 = weight.to(tl.pointer_type(tl.uint32))
+    pair = tl.arange(0, 32)[None, :]
+    block = pair // 4
+    in_block = pair % 4
+    ge = pair * 2
+    go = ge + 1
+    x_base_e = ge * 8
+    x_base_o = go * 8
+    d_xe = tl.load(tle.gpu.local_ptr(d_lds, (ge,)))
+    s_xe = tl.load(tle.gpu.local_ptr(s_lds, (ge,)))
+    d_xo = tl.load(tle.gpu.local_ptr(d_lds, (go,)))
+    s_xo = tl.load(tle.gpu.local_ptr(s_lds, (go,)))
+    shift_pair = (in_block % 2) * 16
+    low_pair = in_block < 2
+    r_loc = tl.arange(0, 4)
+    q_off = block * 18 + 2 + in_block * 4
+    h_off = block * 36
+    for n_start in tl.range(0, n_rows, 4, num_stages=1, loop_unroll_factor=1):
+        grow = r0 + n_start + r_loc
+        rows = (grow * 1152)[:, None]
+        q_idx = (rows // 8 + q_off).to(tl.int64)
+        dot_e = tl.zeros((4, 32), tl.int32)
+        dot_o = tl.zeros((4, 32), tl.int32)
+        for half in tl.static_range(4):
+            qw = tl.load(q64 + q_idx + half, cache_modifier=".cg")
+            w0 = (qw & 0xFFFFFFFF).to(tl.uint32)
+            w1 = (qw >> 32).to(tl.uint32)
+            xe0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2 * half,))), (4, 32))
+            xe1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2 * half + 1,))), (4, 32))
+            xo0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2 * half,))), (4, 32))
+            xo1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2 * half + 1,))), (4, 32))
+            dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, xe0, dot_e)
+            dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, xe1, dot_e)
+            dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, xo0, dot_o)
+            dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, xo1, dot_o)
+        h_idx = (rows // 4 + h_off).to(tl.int64)
+        h0 = tl.load(w32 + h_idx, cache_modifier=".cg")
+        h1 = tl.load(w32 + h_idx + 1, cache_modifier=".cg")
+        h2 = tl.load(w32 + h_idx + 2, cache_modifier=".cg")
+        h3 = tl.load(w32 + h_idx + 3, cache_modifier=".cg")
+        delta = (h0 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        dmin = (h0 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        s0p, s1p, s2p = h1 >> shift_pair, h2 >> shift_pair, h3 >> shift_pair
+        s0e, s1e, s2e = s0p & 0xFF, s1p & 0xFF, s2p & 0xFF
+        s0o, s1o, s2o = (s0p >> 8) & 0xFF, (s1p >> 8) & 0xFF, (s2p >> 8) & 0xFF
+        sc_e = tl.where(low_pair, s0e & 0x3F, (s2e & 0xF) | ((s0e >> 2) & 0x30)).to(tl.float32)
+        mn_e = tl.where(low_pair, s1e & 0x3F, (s2e >> 4) | ((s1e >> 2) & 0x30)).to(tl.float32)
+        sc_o = tl.where(low_pair, s0o & 0x3F, (s2o & 0xF) | ((s0o >> 2) & 0x30)).to(tl.float32)
+        mn_o = tl.where(low_pair, s1o & 0x3F, (s2o >> 4) | ((s1o >> 2) & 0x30)).to(tl.float32)
+        acc = (delta * sc_e * (dot_e.to(tl.float32) * d_xe) - dmin * mn_e * s_xe
+               + delta * sc_o * (dot_o.to(tl.float32) * d_xo) - dmin * mn_o * s_xo)
+        tl.store(result + grow, tl.sum(acc, axis=1).to(result.dtype.element_ty))
+
+
+@triton.jit
+def _flagmega_amd_q6_k_q8_loop_k2048(words_lds, d_lds, sum16_lds, weight, result, r0, n_rows):
+    """Q6_K x ggml_q8_1 loop for K=2048 with loop-invariant LDS scales hoisted and b128 slc dlc loads."""
+    u16 = weight.to(tl.pointer_type(tl.uint16))
+    f16 = weight.to(tl.pointer_type(tl.float16))
+    pair = tl.arange(0, 32)[None, :]
+    block = pair // 4
+    in_block = pair % 4
+    half = in_block // 2
+    part = in_block % 2
+    g_lo = block * 8 + half * 4 + part
+    qh_sh_lo = part * 2
+    d_lo = tl.load(tle.gpu.local_ptr(d_lds, (g_lo,)))
+    d_hi = tl.load(tle.gpu.local_ptr(d_lds, (g_lo + 2,)))
+    s16_lo0 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2,)))
+    s16_hi0 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2,)))
+    s16_lo1 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2 + 1,)))
+    s16_hi1 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2 + 1,)))
+    ql_off = block * 210 + half * 64 + part * 32
+    qh_off = block * 210 + 128 + half * 32
+    sc_off = (block * 210 + 192 + half * 8 + part * 2) // 2
+    d_off = (block * 210 + 208) // 2
+    r_loc = tl.arange(0, 4)
+    for n_start in tl.range(0, n_rows, 4, num_stages=1, loop_unroll_factor=1):
+        grow = r0 + n_start + r_loc
+        rows = (grow * 1680)[:, None]
+        ql_p = (weight.to(tl.int64) + (rows + ql_off).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+        qh_p = (weight.to(tl.int64) + (rows + qh_off).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+        ql0 = tl.load(ql_p, cache_modifier=".cg")
+        ql1 = tl.load(ql_p + 1, cache_modifier=".cg")
+        qh0 = tl.load(qh_p, cache_modifier=".cg")
+        qh1 = tl.load(qh_p + 1, cache_modifier=".cg")
+        dot_lo = tl.zeros((4, 32), tl.int32)
+        dot_hi = tl.zeros((4, 32), tl.int32)
+        for sub in tl.static_range(2):
+            ql_w = ((ql0 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            qh_w = ((qh0 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+            c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+            dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + sub,))), (4, 32)), dot_lo)
+            dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + sub,))), (4, 32)), dot_hi)
+        for sub in tl.static_range(2):
+            ql_w = ((ql1 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            qh_w = ((qh1 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+            c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+            dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 2 + sub,))), (4, 32)), dot_lo)
+            dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 2 + sub,))), (4, 32)), dot_hi)
+        sc_u16_base = (rows // 2 + sc_off).to(tl.int64)
+        sc_lo_pair = tl.load(u16 + sc_u16_base, cache_modifier=".cg").to(tl.int32)
+        sc_hi_pair = tl.load(u16 + sc_u16_base + 2, cache_modifier=".cg").to(tl.int32)
+        sc_lo0 = (sc_lo_pair << 24) >> 24
+        sc_hi0 = (sc_hi_pair << 24) >> 24
+        part_lo = (dot_lo - 32 * s16_lo0) * sc_lo0
+        part_hi = (dot_hi - 32 * s16_hi0) * sc_hi0
+        ql2 = tl.load(ql_p + 2, cache_modifier=".cg")
+        ql3 = tl.load(ql_p + 3, cache_modifier=".cg")
+        qh2 = tl.load(qh_p + 2, cache_modifier=".cg")
+        qh3 = tl.load(qh_p + 3, cache_modifier=".cg")
+        dot_lo = tl.zeros((4, 32), tl.int32)
+        dot_hi = tl.zeros((4, 32), tl.int32)
+        for sub in tl.static_range(2):
+            ql_w = ((ql2 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            qh_w = ((qh2 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+            c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+            dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 4 + sub,))), (4, 32)), dot_lo)
+            dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 4 + sub,))), (4, 32)), dot_hi)
+        for sub in tl.static_range(2):
+            ql_w = ((ql3 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            qh_w = ((qh3 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+            c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+            dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 6 + sub,))), (4, 32)), dot_lo)
+            dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 6 + sub,))), (4, 32)), dot_hi)
+        sc_lo1 = (sc_lo_pair << 16) >> 24
+        sc_hi1 = (sc_hi_pair << 16) >> 24
+        d = tl.load(f16 + (rows // 2 + d_off).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+        val_lo = (part_lo + (dot_lo - 32 * s16_lo1) * sc_lo1).to(tl.float32) * d_lo
+        val_hi = (part_hi + (dot_hi - 32 * s16_hi1) * sc_hi1).to(tl.float32) * d_hi
+        tl.store(result + grow, tl.sum(d * (val_lo + val_hi), axis=1).to(result.dtype.element_ty))
+
+
+@triton.jit
+def _flagmega_amd_q4_k_q8_loop_k4096(words_lds, d_lds, s_lds, weight, result, r0, n_rows):
+    """Unmasked 2-pass Q4_K x ggml_q8_1 loop for K=4096 (out_proj, RN=4, G=32)."""
+    q64 = weight.to(tl.pointer_type(tl.uint64))
+    w32 = weight.to(tl.pointer_type(tl.uint32))
+    pair = tl.arange(0, 32)[None, :]
+    in_block = pair % 4
+    shift_pair = (in_block % 2) * 16
+    low_pair = in_block < 2
+    r_loc = tl.arange(0, 4)
+    for n_start in tl.range(0, n_rows, 4, num_stages=1, loop_unroll_factor=1):
+        grow = r0 + n_start + r_loc
+        rows = (grow * 2304)[:, None]
+        acc = tl.zeros((4, 32), tl.float32)
+        for pair0 in tl.static_range(0, 64, 32):
+            p = pair0 + pair
+            block = p // 4
+            q_idx = (rows // 8 + block * 18 + 2 + in_block * 4).to(tl.int64)
+            ge = p * 2
+            go = ge + 1
+            x_base_e = ge * 8
+            x_base_o = go * 8
+            dot_e = tl.zeros((4, 32), tl.int32)
+            dot_o = tl.zeros((4, 32), tl.int32)
+            for half in tl.static_range(4):
+                qw = tl.load(q64 + q_idx + half, cache_modifier=".cg")
+                w0 = (qw & 0xFFFFFFFF).to(tl.uint32)
+                w1 = (qw >> 32).to(tl.uint32)
+                xe0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2 * half,))), (4, 32))
+                xe1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2 * half + 1,))), (4, 32))
+                xo0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2 * half,))), (4, 32))
+                xo1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2 * half + 1,))), (4, 32))
+                dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, xe0, dot_e)
+                dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, xe1, dot_e)
+                dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, xo0, dot_o)
+                dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, xo1, dot_o)
+            h_idx = (rows // 4 + block * 36).to(tl.int64)
+            h0 = tl.load(w32 + h_idx, cache_modifier=".cg")
+            h1 = tl.load(w32 + h_idx + 1, cache_modifier=".cg")
+            h2 = tl.load(w32 + h_idx + 2, cache_modifier=".cg")
+            h3 = tl.load(w32 + h_idx + 3, cache_modifier=".cg")
+            delta = (h0 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+            dmin = (h0 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+            s0p, s1p, s2p = h1 >> shift_pair, h2 >> shift_pair, h3 >> shift_pair
+            s0e, s1e, s2e = s0p & 0xFF, s1p & 0xFF, s2p & 0xFF
+            s0o, s1o, s2o = (s0p >> 8) & 0xFF, (s1p >> 8) & 0xFF, (s2p >> 8) & 0xFF
+            sc_e = tl.where(low_pair, s0e & 0x3F, (s2e & 0xF) | ((s0e >> 2) & 0x30)).to(tl.float32)
+            mn_e = tl.where(low_pair, s1e & 0x3F, (s2e >> 4) | ((s1e >> 2) & 0x30)).to(tl.float32)
+            sc_o = tl.where(low_pair, s0o & 0x3F, (s2o & 0xF) | ((s0o >> 2) & 0x30)).to(tl.float32)
+            mn_o = tl.where(low_pair, s1o & 0x3F, (s2o >> 4) | ((s1o >> 2) & 0x30)).to(tl.float32)
+            d_xe = tl.load(tle.gpu.local_ptr(d_lds, (ge,)))
+            s_xe = tl.load(tle.gpu.local_ptr(s_lds, (ge,)))
+            d_xo = tl.load(tle.gpu.local_ptr(d_lds, (go,)))
+            s_xo = tl.load(tle.gpu.local_ptr(s_lds, (go,)))
+            acc += (delta * sc_e * (dot_e.to(tl.float32) * d_xe) - dmin * mn_e * s_xe
+                    + delta * sc_o * (dot_o.to(tl.float32) * d_xo) - dmin * mn_o * s_xo)
+        tl.store(result + grow, tl.sum(acc, axis=1).to(result.dtype.element_ty))
+
+
+@triton.jit
+def _flagmega_amd_q4_k_q8_pipe_k2048(words_lds, d_lds, s_lds, weight, result, r0, n_rows):
+    """1-step inter-tile pipelined Q4_K x ggml_q8_1 GEMV for K=2048 (RN=4, G=32, zero vmcnt(0) drains)."""
+    q64 = weight.to(tl.pointer_type(tl.uint64))
+    w32 = weight.to(tl.pointer_type(tl.uint32))
+    pair = tl.arange(0, 32)[None, :]
+    block = pair // 4
+    in_block = pair % 4
+    ge = pair * 2
+    go = ge + 1
+    x_base_e = ge * 8
+    x_base_o = go * 8
+    d_xe = tl.load(tle.gpu.local_ptr(d_lds, (ge,)))
+    s_xe = tl.load(tle.gpu.local_ptr(s_lds, (ge,)))
+    d_xo = tl.load(tle.gpu.local_ptr(d_lds, (go,)))
+    s_xo = tl.load(tle.gpu.local_ptr(s_lds, (go,)))
+    shift_pair = (in_block % 2) * 16
+    low_pair = in_block < 2
+    r_loc = tl.arange(0, 4)
+    # Prologue: issue tile 0 loads
+    g0 = r0 + r_loc
+    rows0 = (g0 * 1152)[:, None]
+    q_idx0 = (rows0 // 8 + block * 18 + 2 + in_block * 4).to(tl.int64)
+    h_idx0 = (rows0 // 4 + block * 36).to(tl.int64)
+    qw0 = tl.load(q64 + q_idx0 + 0, cache_modifier=".cg")
+    qw1 = tl.load(q64 + q_idx0 + 1, cache_modifier=".cg")
+    qw2 = tl.load(q64 + q_idx0 + 2, cache_modifier=".cg")
+    qw3 = tl.load(q64 + q_idx0 + 3, cache_modifier=".cg")
+    h0 = tl.load(w32 + h_idx0 + 0, cache_modifier=".cg")
+    h1 = tl.load(w32 + h_idx0 + 1, cache_modifier=".cg")
+    h2 = tl.load(w32 + h_idx0 + 2, cache_modifier=".cg")
+    h3 = tl.load(w32 + h_idx0 + 3, cache_modifier=".cg")
+    for n_start in tl.range(0, n_rows, 4, num_stages=1, loop_unroll_factor=1):
+        nxt_start = tl.minimum(n_start + 4, n_rows - 4)
+        rows_n = ((r0 + nxt_start + r_loc) * 1152)[:, None]
+        q_idx_n = (rows_n // 8 + block * 18 + 2 + in_block * 4).to(tl.int64)
+        h_idx_n = (rows_n // 4 + block * 36).to(tl.int64)
+        nqw0 = tl.load(q64 + q_idx_n + 0, cache_modifier=".cg")
+        nqw1 = tl.load(q64 + q_idx_n + 1, cache_modifier=".cg")
+        nqw2 = tl.load(q64 + q_idx_n + 2, cache_modifier=".cg")
+        nqw3 = tl.load(q64 + q_idx_n + 3, cache_modifier=".cg")
+        nh0 = tl.load(w32 + h_idx_n + 0, cache_modifier=".cg")
+        nh1 = tl.load(w32 + h_idx_n + 1, cache_modifier=".cg")
+        nh2 = tl.load(w32 + h_idx_n + 2, cache_modifier=".cg")
+        nh3 = tl.load(w32 + h_idx_n + 3, cache_modifier=".cg")
+        dot_e = tl.zeros((4, 32), tl.int32)
+        dot_o = tl.zeros((4, 32), tl.int32)
+        # half 0
+        w0 = (qw0 & 0xFFFFFFFF).to(tl.uint32); w1 = (qw0 >> 32).to(tl.uint32)
+        dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 0,))), (4, 32)), dot_e)
+        dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 1,))), (4, 32)), dot_e)
+        dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 0,))), (4, 32)), dot_o)
+        dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 1,))), (4, 32)), dot_o)
+        # half 1
+        w0 = (qw1 & 0xFFFFFFFF).to(tl.uint32); w1 = (qw1 >> 32).to(tl.uint32)
+        dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 2,))), (4, 32)), dot_e)
+        dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 3,))), (4, 32)), dot_e)
+        dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 2,))), (4, 32)), dot_o)
+        dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 3,))), (4, 32)), dot_o)
+        # half 2
+        w0 = (qw2 & 0xFFFFFFFF).to(tl.uint32); w1 = (qw2 >> 32).to(tl.uint32)
+        dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 4,))), (4, 32)), dot_e)
+        dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 5,))), (4, 32)), dot_e)
+        dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 4,))), (4, 32)), dot_o)
+        dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 5,))), (4, 32)), dot_o)
+        # half 3
+        w0 = (qw3 & 0xFFFFFFFF).to(tl.uint32); w1 = (qw3 >> 32).to(tl.uint32)
+        dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 6,))), (4, 32)), dot_e)
+        dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_e + 7,))), (4, 32)), dot_e)
+        dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 6,))), (4, 32)), dot_o)
+        dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (x_base_o + 7,))), (4, 32)), dot_o)
+        delta = (h0 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        dmin = (h0 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+        s0p, s1p, s2p = h1 >> shift_pair, h2 >> shift_pair, h3 >> shift_pair
+        s0e, s1e, s2e = s0p & 0xFF, s1p & 0xFF, s2p & 0xFF
+        s0o, s1o, s2o = (s0p >> 8) & 0xFF, (s1p >> 8) & 0xFF, (s2p >> 8) & 0xFF
+        sc_e = tl.where(low_pair, s0e & 0x3F, (s2e & 0xF) | ((s0e >> 2) & 0x30)).to(tl.float32)
+        mn_e = tl.where(low_pair, s1e & 0x3F, (s2e >> 4) | ((s1e >> 2) & 0x30)).to(tl.float32)
+        sc_o = tl.where(low_pair, s0o & 0x3F, (s2o & 0xF) | ((s0o >> 2) & 0x30)).to(tl.float32)
+        mn_o = tl.where(low_pair, s1o & 0x3F, (s2o >> 4) | ((s1o >> 2) & 0x30)).to(tl.float32)
+        acc = (delta * sc_e * (dot_e.to(tl.float32) * d_xe) - dmin * mn_e * s_xe
+               + delta * sc_o * (dot_o.to(tl.float32) * d_xo) - dmin * mn_o * s_xo)
+        tl.store(result + r0 + n_start + r_loc, tl.sum(acc, axis=1).to(result.dtype.element_ty))
+        qw0, qw1, qw2, qw3 = nqw0, nqw1, nqw2, nqw3
+        h0, h1, h2, h3 = nh0, nh1, nh2, nh3
+
+
+@triton.jit
+def _flagmega_amd_q6_k_q8_pipe_k2048(words_lds, d_lds, sum16_lds, weight, result, r0, n_rows):
+    """2-half ping-pong inter-tile pipelined Q6_K x ggml_q8_1 GEMV for K=2048 (RN=4, G=32)."""
+    u16 = weight.to(tl.pointer_type(tl.uint16))
+    f16 = weight.to(tl.pointer_type(tl.float16))
+    pair = tl.arange(0, 32)[None, :]
+    block = pair // 4
+    in_block = pair % 4
+    half = in_block // 2
+    part = in_block % 2
+    g_lo = block * 8 + half * 4 + part
+    qh_sh_lo = part * 2
+    d_lo = tl.load(tle.gpu.local_ptr(d_lds, (g_lo,)))
+    d_hi = tl.load(tle.gpu.local_ptr(d_lds, (g_lo + 2,)))
+    s16_lo0 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2,)))
+    s16_hi0 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2,)))
+    s16_lo1 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2 + 1,)))
+    s16_hi1 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2 + 1,)))
+    ql_off = block * 210 + half * 64 + part * 32
+    qh_off = block * 210 + 128 + half * 32
+    sc_off = (block * 210 + 192 + half * 8 + part * 2) // 2
+    d_off = (block * 210 + 208) // 2
+    r_loc = tl.arange(0, 4)
+    # Prologue: load part0 of tile 0 (group ql0/ql1 and qh0/qh1 so LLVM vectorizes to b128 slc dlc)
+    rows0 = ((r0 + r_loc) * 1680)[:, None]
+    ql0_p = (weight.to(tl.int64) + (rows0 + ql_off).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+    qh0_p = (weight.to(tl.int64) + (rows0 + qh_off).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+    ql0 = tl.load(ql0_p, cache_modifier=".cg")
+    ql1 = tl.load(ql0_p + 1, cache_modifier=".cg")
+    qh0 = tl.load(qh0_p, cache_modifier=".cg")
+    qh1 = tl.load(qh0_p + 1, cache_modifier=".cg")
+    for n_start in tl.range(0, n_rows, 4, num_stages=1, loop_unroll_factor=1):
+        rows_c = ((r0 + n_start + r_loc) * 1680)[:, None]
+        # Issue part1 + scales + d for current tile BEFORE part0 compute
+        qlc_p = (weight.to(tl.int64) + (rows_c + ql_off + 16).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+        qhc_p = (weight.to(tl.int64) + (rows_c + qh_off + 16).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+        ql2 = tl.load(qlc_p, cache_modifier=".cg")
+        ql3 = tl.load(qlc_p + 1, cache_modifier=".cg")
+        qh2 = tl.load(qhc_p, cache_modifier=".cg")
+        qh3 = tl.load(qhc_p + 1, cache_modifier=".cg")
+        sc_u16_base = (rows_c // 2 + sc_off).to(tl.int64)
+        sc_lo_pair = tl.load(u16 + sc_u16_base, cache_modifier=".cg").to(tl.int32)
+        sc_hi_pair = tl.load(u16 + sc_u16_base + 2, cache_modifier=".cg").to(tl.int32)
+        d = tl.load(f16 + (rows_c // 2 + d_off).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+        # Compute part0 while part1 loads fly
+        dot_lo = tl.zeros((4, 32), tl.int32)
+        dot_hi = tl.zeros((4, 32), tl.int32)
+        for sub in tl.static_range(2):
+            ql_w = ((ql0 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            qh_w = ((qh0 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+            c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+            dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + sub,))), (4, 32)), dot_lo)
+            dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + sub,))), (4, 32)), dot_hi)
+        for sub in tl.static_range(2):
+            ql_w = ((ql1 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            qh_w = ((qh1 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+            c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+            dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 2 + sub,))), (4, 32)), dot_lo)
+            dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 2 + sub,))), (4, 32)), dot_hi)
+        # Issue NEXT tile's part0 BEFORE part1 compute
+        nxt_start = tl.minimum(n_start + 4, n_rows - 4)
+        rows_n = ((r0 + nxt_start + r_loc) * 1680)[:, None]
+        qln_p = (weight.to(tl.int64) + (rows_n + ql_off).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+        qhn_p = (weight.to(tl.int64) + (rows_n + qh_off).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+        ql0 = tl.load(qln_p, cache_modifier=".cg")
+        ql1 = tl.load(qln_p + 1, cache_modifier=".cg")
+        qh0 = tl.load(qhn_p, cache_modifier=".cg")
+        qh1 = tl.load(qhn_p + 1, cache_modifier=".cg")
+        sc_lo0 = (sc_lo_pair << 24) >> 24
+        sc_hi0 = (sc_hi_pair << 24) >> 24
+        part_lo = (dot_lo - 32 * s16_lo0) * sc_lo0
+        part_hi = (dot_hi - 32 * s16_hi0) * sc_hi0
+        dot_lo = tl.zeros((4, 32), tl.int32)
+        dot_hi = tl.zeros((4, 32), tl.int32)
+        for sub in tl.static_range(2):
+            ql_w = ((ql2 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            qh_w = ((qh2 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+            c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+            dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 4 + sub,))), (4, 32)), dot_lo)
+            dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 4 + sub,))), (4, 32)), dot_hi)
+        for sub in tl.static_range(2):
+            ql_w = ((ql3 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            qh_w = ((qh3 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+            c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+            c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+            dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 6 + sub,))), (4, 32)), dot_lo)
+            dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 6 + sub,))), (4, 32)), dot_hi)
+        sc_lo1 = (sc_lo_pair << 16) >> 24
+        sc_hi1 = (sc_hi_pair << 16) >> 24
+        val_lo = (part_lo + (dot_lo - 32 * s16_lo1) * sc_lo1).to(tl.float32) * d_lo
+        val_hi = (part_hi + (dot_hi - 32 * s16_hi1) * sc_hi1).to(tl.float32) * d_hi
+        tl.store(result + r0 + n_start + r_loc, tl.sum(d * (val_lo + val_hi), axis=1).to(result.dtype.element_ty))
+
+
+@triton.jit
+def _flagmega_amd_q4_k_q8_rows16_k512(words_lds, d_lds, s_lds, weight, rows16, K: tl.constexpr):
+    """Q4_K x ggml_q8_1 dot of 16 rows x 8 pairs = 128 threads (100% SIMD for K=512)."""
+    PAIRS: tl.constexpr = K // 64
+    rows = rows16[:, None]
+    pair = tl.arange(0, PAIRS)[None, :]
+    q64 = weight.to(tl.pointer_type(tl.uint64))
+    w32 = weight.to(tl.pointer_type(tl.uint32))
+    block = pair // 4
+    in_block = pair % 4
+    q_idx = (rows // 8 + block * 18 + 2 + in_block * 4).to(tl.int64)
+    ge = pair * 2
+    go = ge + 1
+    dot_e = tl.zeros((16, PAIRS), tl.int32)
+    dot_o = tl.zeros((16, PAIRS), tl.int32)
+    for half in tl.static_range(4):
+        qw = tl.load(q64 + q_idx + half, cache_modifier=".cg")
+        w0 = (qw & 0xFFFFFFFF).to(tl.uint32)
+        w1 = (qw >> 32).to(tl.uint32)
+        xe0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (ge * 8 + 2 * half,))), (16, PAIRS))
+        xe1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (ge * 8 + 2 * half + 1,))), (16, PAIRS))
+        xo0 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (go * 8 + 2 * half,))), (16, PAIRS))
+        xo1 = tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (go * 8 + 2 * half + 1,))), (16, PAIRS))
+        dot_e = _flagmega_amd_dot4(w0 & 0x0F0F0F0F, xe0, dot_e)
+        dot_e = _flagmega_amd_dot4(w1 & 0x0F0F0F0F, xe1, dot_e)
+        dot_o = _flagmega_amd_dot4((w0 >> 4) & 0x0F0F0F0F, xo0, dot_o)
+        dot_o = _flagmega_amd_dot4((w1 >> 4) & 0x0F0F0F0F, xo1, dot_o)
+    h_idx = (rows // 4 + block * 36).to(tl.int64)
+    h0 = tl.load(w32 + h_idx, cache_modifier=".cg")
+    h1 = tl.load(w32 + h_idx + 1, cache_modifier=".cg")
+    h2 = tl.load(w32 + h_idx + 2, cache_modifier=".cg")
+    h3 = tl.load(w32 + h_idx + 3, cache_modifier=".cg")
+    delta = (h0 & 0xFFFF).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    dmin = (h0 >> 16).to(tl.uint16).to(tl.float16, bitcast=True).to(tl.float32)
+    shift_pair = (in_block % 2) * 16
+    s0p = h1 >> shift_pair
+    s1p = h2 >> shift_pair
+    s2p = h3 >> shift_pair
+    s0e, s1e, s2e = s0p & 0xFF, s1p & 0xFF, s2p & 0xFF
+    s0o, s1o, s2o = (s0p >> 8) & 0xFF, (s1p >> 8) & 0xFF, (s2p >> 8) & 0xFF
+    low_pair = in_block < 2
+    sc_e = tl.where(low_pair, s0e & 0x3F, (s2e & 0xF) | ((s0e >> 2) & 0x30)).to(tl.float32)
+    mn_e = tl.where(low_pair, s1e & 0x3F, (s2e >> 4) | ((s1e >> 2) & 0x30)).to(tl.float32)
+    sc_o = tl.where(low_pair, s0o & 0x3F, (s2o & 0xF) | ((s0o >> 2) & 0x30)).to(tl.float32)
+    mn_o = tl.where(low_pair, s1o & 0x3F, (s2o >> 4) | ((s1o >> 2) & 0x30)).to(tl.float32)
+    d_xe = tl.load(tle.gpu.local_ptr(d_lds, (ge,)))
+    s_xe = tl.load(tle.gpu.local_ptr(s_lds, (ge,)))
+    d_xo = tl.load(tle.gpu.local_ptr(d_lds, (go,)))
+    s_xo = tl.load(tle.gpu.local_ptr(s_lds, (go,)))
+    acc = (delta * sc_e * (dot_e.to(tl.float32) * d_xe) - dmin * mn_e * s_xe
+           + delta * sc_o * (dot_o.to(tl.float32) * d_xo) - dmin * mn_o * s_xo)
+    return tl.sum(acc, axis=1)
+
+
+@triton.jit
+def _flagmega_amd_q6_k_q8_rows16_k512(words_lds, d_lds, sum16_lds, weight, rows16, K: tl.constexpr):
+    """Q6_K x ggml_q8_1 dot of 16 rows x 8 pairs = 128 threads (100% SIMD, b128 slc dlc)."""
+    PAIRS: tl.constexpr = K // 64
+    rows = rows16[:, None]
+    pair = tl.arange(0, PAIRS)[None, :]
+    u16 = weight.to(tl.pointer_type(tl.uint16))
+    f16 = weight.to(tl.pointer_type(tl.float16))
+    block = pair // 4
+    in_block = pair % 4
+    half = in_block // 2
+    part = in_block % 2
+    base = rows + block * 210
+    g_lo = block * 8 + half * 4 + part
+    qh_sh_lo = part * 2
+    ql_p = (weight.to(tl.int64) + (base + half * 64 + part * 32).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+    qh_p = (weight.to(tl.int64) + (base + 128 + half * 32).to(tl.int64)).to(tl.pointer_type(tl.uint64))
+    ql0 = tl.load(ql_p, cache_modifier=".cg")
+    ql1 = tl.load(ql_p + 1, cache_modifier=".cg")
+    qh0 = tl.load(qh_p, cache_modifier=".cg")
+    qh1 = tl.load(qh_p + 1, cache_modifier=".cg")
+    sc_u16_base = ((base + 192 + half * 8 + part * 2) // 2).to(tl.int64)
+    sc_lo_pair = tl.load(u16 + sc_u16_base, cache_modifier=".cg").to(tl.int32)
+    sc_hi_pair = tl.load(u16 + sc_u16_base + 2, cache_modifier=".cg").to(tl.int32)
+    d = tl.load(f16 + ((base + 208) // 2).to(tl.int64), cache_modifier=".cg").to(tl.float32)
+    dot_lo = tl.zeros((16, PAIRS), tl.int32)
+    dot_hi = tl.zeros((16, PAIRS), tl.int32)
+    for sub in tl.static_range(2):
+        ql_w = ((ql0 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+        qh_w = ((qh0 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+        c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+        c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+        dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + sub,))), (16, PAIRS)), dot_lo)
+        dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + sub,))), (16, PAIRS)), dot_hi)
+    for sub in tl.static_range(2):
+        ql_w = ((ql1 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+        qh_w = ((qh1 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+        c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+        c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+        dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 2 + sub,))), (16, PAIRS)), dot_lo)
+        dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 2 + sub,))), (16, PAIRS)), dot_hi)
+    ql2 = tl.load(ql_p + 2, cache_modifier=".cg")
+    ql3 = tl.load(ql_p + 3, cache_modifier=".cg")
+    qh2 = tl.load(qh_p + 2, cache_modifier=".cg")
+    qh3 = tl.load(qh_p + 3, cache_modifier=".cg")
+    sc_lo0 = (sc_lo_pair << 24) >> 24
+    sc_hi0 = (sc_hi_pair << 24) >> 24
+    s16_lo0 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2,)))
+    s16_hi0 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2,)))
+    part_lo = (dot_lo - 32 * s16_lo0) * sc_lo0
+    part_hi = (dot_hi - 32 * s16_hi0) * sc_hi0
+    dot_lo = tl.zeros((16, PAIRS), tl.int32)
+    dot_hi = tl.zeros((16, PAIRS), tl.int32)
+    for sub in tl.static_range(2):
+        ql_w = ((ql2 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+        qh_w = ((qh2 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+        c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+        c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+        dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 4 + sub,))), (16, PAIRS)), dot_lo)
+        dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 4 + sub,))), (16, PAIRS)), dot_hi)
+    for sub in tl.static_range(2):
+        ql_w = ((ql3 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+        qh_w = ((qh3 >> (32 * sub)) & 0xFFFFFFFF).to(tl.uint32)
+        c_lo = (ql_w & 0x0F0F0F0F) | (((qh_w >> qh_sh_lo) & 0x03030303) << 4)
+        c_hi = ((ql_w >> 4) & 0x0F0F0F0F) | (((qh_w >> (qh_sh_lo + 4)) & 0x03030303) << 4)
+        dot_lo = _flagmega_amd_dot4(c_lo, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, (g_lo * 8 + 6 + sub,))), (16, PAIRS)), dot_lo)
+        dot_hi = _flagmega_amd_dot4(c_hi, tl.broadcast_to(tl.load(tle.gpu.local_ptr(words_lds, ((g_lo + 2) * 8 + 6 + sub,))), (16, PAIRS)), dot_hi)
+    sc_lo1 = (sc_lo_pair << 16) >> 24
+    sc_hi1 = (sc_hi_pair << 16) >> 24
+    s16_lo1 = tl.load(tle.gpu.local_ptr(sum16_lds, (g_lo * 2 + 1,)))
+    s16_hi1 = tl.load(tle.gpu.local_ptr(sum16_lds, ((g_lo + 2) * 2 + 1,)))
+    d_lo = tl.load(tle.gpu.local_ptr(d_lds, (g_lo,)))
+    d_hi = tl.load(tle.gpu.local_ptr(d_lds, (g_lo + 2,)))
+    val_lo = (part_lo + (dot_lo - 32 * s16_lo1) * sc_lo1).to(tl.float32) * d_lo
+    val_hi = (part_hi + (dot_hi - 32 * s16_hi1) * sc_hi1).to(tl.float32) * d_hi
+    return tl.sum(d * (val_lo + val_hi), axis=1)
+
+
+@triton.jit
+def _flagmega_amd_q8_native_rows(words_lds, d_lds, aux_lds, weight, row_offsets, n_mask,
+                                 K: tl.constexpr, IS_Q6: tl.constexpr, TN: tl.constexpr):
+    """Q4_K or Q6_K x ggml_q8_1 dot of TN rows (TN in {4, 8, 16})."""
+    tl.static_assert(TN == 4 or TN == 8 or TN == 16, "AMD native Q8_1 GGUF tiles hold 4, 8, or 16 rows")
+    safe = tl.where(n_mask, row_offsets, tl.max(tl.where(n_mask, row_offsets, 0), axis=0))
+    if TN == 4:
+        if IS_Q6:
+            result = _flagmega_amd_q6_k_q8_rows4(words_lds, d_lds, aux_lds, weight, safe, K)
+        else:
+            result = _flagmega_amd_q4_k_q8_rows4(words_lds, d_lds, aux_lds, weight, safe, K)
+    elif TN == 8:
+        if IS_Q6:
+            result = _flagmega_amd_q6_k_q8_rows8(words_lds, d_lds, aux_lds, weight, safe, K)
+        else:
+            result = _flagmega_amd_q4_k_q8_rows8(words_lds, d_lds, aux_lds, weight, safe, K)
+    elif K == 512:
+        if IS_Q6:
+            result = _flagmega_amd_q6_k_q8_rows16_k512(words_lds, d_lds, aux_lds, weight, safe, K)
+        else:
+            result = _flagmega_amd_q4_k_q8_rows16_k512(words_lds, d_lds, aux_lds, weight, safe, K)
+    else:
+        first_rows, second_rows = tl.split(tl.permute(tl.reshape(safe, (2, 8)), (1, 0)))
+        _, second_active = tl.split(tl.permute(tl.reshape(n_mask.to(tl.int32), (2, 8)), (1, 0)))
+        if IS_Q6:
+            first = _flagmega_amd_q6_k_q8_rows8(words_lds, d_lds, aux_lds, weight, first_rows, K)
+        else:
+            first = _flagmega_amd_q4_k_q8_rows8(words_lds, d_lds, aux_lds, weight, first_rows, K)
+        second = tl.zeros((8,), tl.float32)
+        if tl.max(second_active, axis=0) > 0:
+            if IS_Q6:
+                second = _flagmega_amd_q6_k_q8_rows8(words_lds, d_lds, aux_lds, weight, second_rows, K)
+            else:
+                second = _flagmega_amd_q4_k_q8_rows8(words_lds, d_lds, aux_lds, weight, second_rows, K)
+        result = tl.reshape(tl.permute(tl.join(first, second), (1, 0)), (16,))
+    return result
+{% endif %}

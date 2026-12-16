@@ -516,9 +516,10 @@ class TritonImplementation:
                     k = value.shape[1].fixed_value
                 if q8_k256_tile(width, k) is None:
                     return None
-            elif encoding not in ("Q6_K", "Q5_K", "IQ4_XS"):
+            elif encoding not in ("Q6_K", "Q5_K", "IQ4_XS", "Q4_K"):
                 return None
             prepared = params.get("prequantize_q8_1")
+            amd_dp4a = params.get("amd_q4_k_dp4a") or params.get("amd_q6_k_dp4a")
             geometry = native_gemv_task_geometry(
                 encoding, rows, width, params["tile_n"], q8_k=k,
                 q5_tile=params.get("dp4a_tile_n"), q5_warps=params.get("dp4a_warps"),
@@ -526,6 +527,7 @@ class TritonImplementation:
                 iq4_warps=params.get("dp4a_warps") if params.get("iq4_xs_dp4a") else None,
                 iq4_gated=self.family == "gated_block_fp8", iq4_scheduled=bool(params.get("iq4_schedule")),
                 prepared_warps=(requested_warps or 4) if prepared else None,
+                amd_tile=params.get("dp4a_tile_n") if amd_dp4a else None,
             )
             if prepared:
                 kind = "prepared_gemv"

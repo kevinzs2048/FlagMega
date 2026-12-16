@@ -1,6 +1,45 @@
 # flagmega-kernel: dense_matmul/warp_gemv
 {% for call in render_calls %}
 {% if call.family == "dense_matmul" and call.variant == "warp_gemv" %}
+{% if platform | default("") == "amd" %}
+@triton.jit
+def {{ call.symbol }}({{ call.signature }}):
+    pid = tl.program_id(0).to(tl.int64)
+{% if call.k <= 512 %}
+    col = tl.arange(0, {{ call.block_k }})
+    col_mask = col < {{ call.k }}
+    x = tl.load({{ call.source }} + col, mask=col_mask, other=0.0).to(tl.float32)
+{% set sub_n = 16 if call.tile_n >= 16 else call.tile_n %}
+{% if call.tile_n > sub_n %}
+    for _sub in tl.range(0, {{ call.tile_n }}, {{ sub_n }}):
+        row = pid * {{ call.tile_n }} + _sub + tl.arange(0, {{ sub_n }})
+        w = tl.load({{ call.weight }} + row[:, None] * {{ call.k }} + col[None, :],
+                    mask=col_mask[None, :], other=0.0, cache_modifier=".cg").to(tl.float32)
+        products = (x[None, :] * w).to({{ call.product_dtype }}).to(tl.float32)
+        tl.store({{ call.result }} + row, tl.sum(products, axis=1))
+{% else %}
+    row = pid * {{ call.tile_n }} + tl.arange(0, {{ call.tile_n }})
+    w = tl.load({{ call.weight }} + row[:, None] * {{ call.k }} + col[None, :],
+                mask=col_mask[None, :], other=0.0, cache_modifier=".cg").to(tl.float32)
+    products = (x[None, :] * w).to({{ call.product_dtype }}).to(tl.float32)
+    tl.store({{ call.result }} + row, tl.sum(products, axis=1))
+{% endif %}
+{% else %}
+{% set chunk_k = 512 %}
+    for _r in tl.range(0, {{ call.tile_n }}):
+        row = pid * {{ call.tile_n }} + _r
+        acc = tl.zeros(({{ chunk_k }},), tl.float32)
+        base = row * {{ call.k }}
+        for _k0 in tl.range(0, {{ call.k }}, {{ chunk_k }}):
+            col = _k0 + tl.arange(0, {{ chunk_k }})
+            col_mask = col < {{ call.k }}
+            x = tl.load({{ call.source }} + col, mask=col_mask, other=0.0).to(tl.float32)
+            w = tl.load({{ call.weight }} + base + col.to(tl.int64),
+                        mask=col_mask, other=0.0, cache_modifier=".cg").to(tl.float32)
+            acc += (x * w).to({{ call.product_dtype }}).to(tl.float32)
+        tl.store({{ call.result }} + row, tl.sum(acc, axis=0))
+{% endif %}
+{% else %}
 {{ call.symbol }}__layout = tl.constexpr(tle.gpu.BlockEncoding([1, 4], [1, 32], [4, 1], [1, 0]))
 {{ call.symbol }}__rows = tl.constexpr(tle.gpu.SlicedEncoding(1, {{ call.symbol }}__layout.value))
 {{ call.symbol }}__cols = tl.constexpr(tle.gpu.SlicedEncoding(0, {{ call.symbol }}__layout.value))
@@ -15,5 +54,6 @@ def {{ call.symbol }}({{ call.signature }}):
     products = (x[None, :] * w).to({{ call.product_dtype }}).to(tl.float32)
     products = tle.gpu.set_layout(products, {{ call.symbol }}__layout)
     tl.store({{ call.result }} + row, tl.sum(products, 1))
+{% endif %}
 {% endif %}
 {% endfor %}
