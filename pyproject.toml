@@ -46,6 +46,7 @@ flagmega = [
     "codegen/cpp/ftt/include/**/*.h",
     "codegen/cpp/ftt/THIRD-PARTY-LICENSE",
     "optimize/assets/**/*",
+    "runtime/*.cpp",
 ]
 
 [tool.pytest.ini_options]
