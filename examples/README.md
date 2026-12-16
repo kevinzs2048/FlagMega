@@ -16,6 +16,8 @@ The shared Qwen3 performance gate lives in `02-qwen3-1.7b/benchmark/`.
 | [04](04-qwen4-35b-a3b/nvidia-h800-iq4/README.md) | Qwen4 35B A3B IQ4_XS | NVIDIA H800 (SM90) | GGUF | Tuned MoE decode, CUDA Graph replay, and a perplexity gate |
 | [04](04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4/README.md) | Qwen4 35B A3B NVFP4 | NVIDIA RTX 5060 Ti 16 GB (SM120) | safetensors (ModelOpt NVFP4) | Tiered GPU/CPU/PCIe MoE + PLE offloading, hybrid Q6_K/hc8/Q8_0/NVFP4 kernels, two-phase CUDA Graph decode |
 | [04](04-qwen4-35b-a3b/ascend-910-q4_0/README.md) | Qwen4 35B A3B Q4_0 | Ascend 910 | GGUF | Native Q4_0 decode with a Q8_0 PLE companion and verified Triton artifacts |
+| [04](04-qwen4-35b-a3b/amd-gfx1151-q4_k_m/README.md) | Qwen4 35B A3B Q4_K_M | AMD Radeon 8060S (gfx1151) | GGUF | RDNA3.5 DP4A Q4_K/Q6_K decode, WMMA prefill, and MTP speculative decoding |
+| [04](04-qwen4-35b-a3b/amd-gfx1151-int4-gs32/README.md) | Qwen4 35B A3B INT4-gs32 | AMD Radeon 8060S (gfx1151) | ONNX | HIP-Graph INT4-gs32 decode, WMMA prefill, 32K Split-KV, MTP, and DFlash2 |
 
 ## Before you run
 

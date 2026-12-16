@@ -16,6 +16,7 @@ The target is selected once per compiler invocation with `--target`; the default
 | `nvidia-sm89` | Ada, SM89 | L40S / RTX 4090 | NVIDIA |
 | `nvidia-sm120` | Blackwell consumer, SM120 | RTX 50 series (e.g. 5060 Ti) | NVIDIA |
 | `amd-gfx1100` | RDNA3 | RX 7900 / W7900 | AMD |
+| `amd-gfx1151` | RDNA3.5 | Radeon 8060S (Ryzen AI Max+ 395 / Strix Halo) | AMD |
 | `amd-gfx1201` | RDNA4 | RX 9070 | AMD |
 | `iluvatar-bi-v150` | BI-V150 | Iluvatar BI-V150 | Iluvatar |
 | `ascend-910` | Ascend C220 | Ascend 910B / 910C | Ascend |
