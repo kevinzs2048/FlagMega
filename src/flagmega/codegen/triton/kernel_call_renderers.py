@@ -21,6 +21,7 @@ from flagmega.codegen.triton.renderers.recurrent import (
 from flagmega.codegen.triton.renderers.moe import (
     fp32_router_logits_call,
 )
+from flagmega.codegen.triton.renderers.moe.routed_experts_renderer import routed_experts_call
 from flagmega.codegen.triton.renderers.residual import (
     gated_residual_inject_call, hc_pre_collapse_call, hc_pre_down_gate_call, hc_pre_norm_call,
     hyper_inject_call, mhc_post_call, mhc_pre_call,
@@ -111,6 +112,7 @@ _FAMILY_ENCODERS.update({
     "fp32_router_logits": fp32_router_logits_call,
     "routed_bank_gate_up": routed_bank_gate_up_call,
     "routed_bank_down": routed_bank_down_call,
+    "routed_experts": routed_experts_call,
     "top_k": top_k_call,
     "staged_routing": routing_call,
     "kda_convolution": kda_convolution_call,
@@ -217,6 +219,8 @@ def prepare_kernel_calls(
         encoder_raw = _encoder_arguments(raw, family, owned_pool_origins, readonly_device_views)
         if platform == "ascend":
             encoder_raw = _ascend_encoder_arguments(encoder_raw)
+        elif platform == "hexagon":
+            encoder_raw = {**encoder_raw, "platform": platform}
         call.update(encoder(encoder_raw))
         _bind_explicit_task_recipe(call, raw)
         call["participation_active"] = _exclusive_participation_active(raw)

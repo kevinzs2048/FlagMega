@@ -1,0 +1,4 @@
+// flagmega-kernel: qkv_rope_with_cache/decode platform=hexagon
+{% if render_calls is defined %}
+{% include "kernels/attention/qkv_rope_with_cache/platforms/hexagon/_function.cpp.jinja" %}
+{% endif %}

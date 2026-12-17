@@ -36,6 +36,8 @@ from flagmega.ir.ops.math.mul import Mul
 from flagmega.ir.ops.math.packed_block_scaled_matmul import PackedBlockScaledMatMul
 from flagmega.ir.ops.math.packed_dense_matmul import PackedDenseMatMul
 from flagmega.ir.ops.math.reduce_sum import ReduceSum
+from flagmega.ir.ops.math.signed_root_sigmoid import SignedRootSigmoid
+from flagmega.ir.ops.math.scale import Scale
 from flagmega.ir.ops.math.sigmoid import Sigmoid
 from flagmega.ir.ops.math.silu import Silu
 from flagmega.ir.ops.math.vectorized_binary import VectorizedBinary
@@ -103,6 +105,7 @@ from flagmega.ir.ops.nn.attention.rotary_cache_table import RotaryCacheTable
 from flagmega.ir.ops.nn.elementwise.softmax import Softmax
 from flagmega.ir.ops.nn.moe import routed_experts
 from flagmega.ir.ops.nn.moe.fp32_router_logits import Fp32RouterLogits
+from flagmega.ir.ops.nn.moe.native_routed_experts import RoutedExperts
 from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
 from flagmega.ir.ops.nn.moe.sparse_experts_dispatch import SparseExpertsDispatch
@@ -204,6 +207,16 @@ class _math:
     @_op_function(Sigmoid)
     def sigmoid(value: Node, *, name: str | None = None, metadata: Metadata = None) -> Node:
         return Sigmoid.construct(value, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(SignedRootSigmoid)
+    def signed_root_sigmoid(value: Node, *, name: str | None = None, metadata: Metadata = None) -> Node:
+        return SignedRootSigmoid.construct(value, name=name, metadata=metadata)
+
+    @staticmethod
+    @_op_function(Scale)
+    def scale(value: Node, *, scale: float, name: str | None = None, metadata: Metadata = None) -> Node:
+        return Scale.construct(value, scale=float(scale), name=name, metadata=metadata)
 
     @staticmethod
     @_op_function(Exp)
@@ -1204,6 +1217,44 @@ class _nn:
         )
 
     @staticmethod
+    @_op_function(RoutedExperts)
+    def routed_experts(
+        value: Node,
+        router_weight: Node,
+        gate_weight: Node,
+        up_weight: Node,
+        down_weight: Node,
+        shared: Node,
+        shared_gate_weight: Node | None = None,
+        router_bias: Node | None = None,
+        *,
+        top_k: int,
+        intermediate_size: int,
+        gate_encoding: str,
+        up_encoding: str,
+        down_encoding: str,
+        activation_quantization: str | None = None,
+        normalize: bool = True,
+        scoring: str = "softmax",
+        scaling: float = 1.0,
+        name: str | None = None,
+        metadata: Metadata = None,
+    ) -> Node:
+        """Top-k routed SwiGLU experts over native GGUF expert stacks (FP32 result)."""
+
+        if shared_gate_weight is None:
+            shared_gate_weight = _builtin.none()
+        if router_bias is None:
+            router_bias = _builtin.none()
+        return RoutedExperts.construct(value, router_weight, gate_weight, up_weight, down_weight, shared,
+                                       shared_gate_weight, router_bias, top_k=top_k,
+                                       intermediate_size=intermediate_size, gate_encoding=gate_encoding,
+                                       up_encoding=up_encoding, down_encoding=down_encoding,
+                                       activation_quantization=activation_quantization, normalize=normalize,
+                                       scoring=scoring, scaling=scaling,
+                                       name=name, metadata=metadata)
+
+    @staticmethod
     @_op_function(GreedySample)
     def greedy_sample(
         logits: Node,
@@ -2066,6 +2117,7 @@ class _nn:
         output_gate: str = "silu",
         b_weight_encoding: str | None = None,
         a_weight_encoding: str | None = None,
+        projection_activation_quantization: str | None = None,
         value_head_order: str = "grouped",
         packed_projection_q8_1: bool = False,
         preprojected_gates: bool = False,
@@ -2102,6 +2154,7 @@ class _nn:
             b_weight_encoding=b_weight_encoding,
             a_weight_encoding=a_weight_encoding,
             value_head_order=value_head_order,
+            projection_activation_quantization=projection_activation_quantization,
             packed_projection_q8_1=packed_projection_q8_1,
             preprojected_gates=preprojected_gates,
             phase_plan=phase_plan,

@@ -4,6 +4,7 @@
 from __future__ import annotations
 from flagmega.codegen.triton.abi.vectorization import (
     ELEMENTWISE_OP_NAMES,
+    NATIVE_ELEMENTWISE_OP_NAMES,
     configured_vector_schedule,
     vectorization_contract,
 )
@@ -14,7 +15,7 @@ from flagmega.codegen.triton.candidates.core import _default_proposal
 
 
 class ElementwiseCandidateProvider:
-    op_names = ELEMENTWISE_OP_NAMES
+    op_names = ELEMENTWISE_OP_NAMES | NATIVE_ELEMENTWISE_OP_NAMES
 
     def propose(self, node: Node, context: TritonCandidateContext) -> TritonCandidateProposal | None:
         contract = vectorization_contract(node)

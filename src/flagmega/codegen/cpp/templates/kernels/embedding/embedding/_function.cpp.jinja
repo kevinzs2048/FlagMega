@@ -18,18 +18,18 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             __builtin_trap();
 #endif
         }
-{{ entry.strided_loop("local_offsets", call.local_capacity) }} {
+{{ entry.parallel_loop("local_offsets", call.local_capacity) }} {
             if (!(local_offsets < ({{ call.active | cppexpr }}))) continue;
             float value = 0.0f;
             if (token_id != {{ call.padding_idx }}LL) {
-{% if call.weight_encoding in ("IQ4_XS", "Q4_K") %}
+{% if call.weight_encoding in ("IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0") %}
                 const auto *row = reinterpret_cast<const unsigned char *>(ftt_weight)
 {% if call.native_weight_row_offset is defined and call.native_weight_row_offset is not none %}
                     + ({{ call.native_weight_row_offset | cppexpr }});
 {% else %}
-                    + token_id * {{ (call.weight_hidden // 256) * call.weight_block_bytes }}LL;
+                    + token_id * {{ (call.weight_hidden // call.get("weight_block_elements", 32 if call.weight_encoding == "Q8_0" else 256)) * call.weight_block_bytes }}LL;
 {% endif %}
-                value = ftt::quantized::decode<ftt::quantized::encoding::{{ "iq4_xs" if call.weight_encoding == "IQ4_XS" else "q4_k" }}>(
+                value = ftt::quantized::decode<{{ entry.native_encoding(call.weight_encoding) }}>(
                     row, {{ call.global_feature | cppexpr }});
 {% else %}
                 value = ftt::to_float(ftt_weight[{{ call.weight_offset | cppexpr }}]);
@@ -38,6 +38,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             if ({{ call.writer_active | cppexpr }})
                 ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, value);
         }
+{{ entry.parallel_loop_end() }}
     }
 }
 {% endif %}

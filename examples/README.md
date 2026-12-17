@@ -16,6 +16,8 @@ The shared Qwen3 performance gate lives in `02-qwen3-1.7b/benchmark/`.
 | [04](04-qwen4-35b-a3b/nvidia-h800-iq4/README.md) | Qwen4 35B A3B IQ4_XS | NVIDIA H800 (SM90) | GGUF | Tuned MoE decode, CUDA Graph replay, and a perplexity gate |
 | [04](04-qwen4-35b-a3b/nvidia-rtx5060ti-nvfp4/README.md) | Qwen4 35B A3B NVFP4 | NVIDIA RTX 5060 Ti 16 GB (SM120) | safetensors (ModelOpt NVFP4) | Tiered GPU/CPU/PCIe MoE + PLE offloading, hybrid Q6_K/hc8/Q8_0/NVFP4 kernels, two-phase CUDA Graph decode |
 | [04](04-qwen4-35b-a3b/ascend-910-q4_0/README.md) | Qwen4 35B A3B Q4_0 | Ascend 910 | GGUF | Native Q4_0 decode with a Q8_0 PLE companion and verified Triton artifacts |
+| [04](04-qwen4-35b-a3b/qualcomm-x2-elite-extreme-q4_k_m/README.md) | Qwen4 35B A3B Q4_K_M | Snapdragon X2 Elite Extreme (Hexagon v81 NPU) | GGUF | The Hexagon C++ backend under llama.cpp on Windows: all 40 decoder layers on the NPU, prefill and decode programs over one set of weights |
+| [06](06-qwen3.5-4b/qualcomm-qcs9075-gguf/README.md) | Qwen3.5 4B Q8_0 / Q4_K_M | Qualcomm QCS9075 (Hexagon v73 cDSP) | GGUF | The Hexagon C++ backend: a whole model on the DSP over FastRPC, prefill chunks, long-context decode on HMX |
 
 ## Before you run
 

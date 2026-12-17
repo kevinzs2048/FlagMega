@@ -52,6 +52,7 @@ nav:
       - Serving: guides/serving.md
       - Benchmarking: guides/benchmarking.md
       - Distributed: guides/distributed.md
+      - Hexagon: guides/hexagon.md
   - Agents:
       - Agent guide: agents/README.md
       - Prompt library: agents/prompts.md

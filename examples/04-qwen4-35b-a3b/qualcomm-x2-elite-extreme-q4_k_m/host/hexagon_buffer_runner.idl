@@ -1,0 +1,17 @@
+// Copyright 2026 FlagOS Contributors
+// SPDX-License-Identifier: Apache-2.0
+#include "AEEStdDef.idl"
+#include "remote.idl"
+interface hexagon_buffer_runner : remote_handle64 {
+  long load(in string library, in unsigned long stack_bytes, rout long loader_result);
+  long invoke(in string argument, rout long entry_result);
+  long unload(rout long loader_result);
+  long invoke_buffers(in sequence<uint8> input, rout sequence<uint8> output,
+                      rout unsigned long long kernel_us, rout long entry_result,
+                      rout unsigned long input_fnv1a32, rout unsigned long rpc_input_fnv1a32,
+                      rout unsigned long long rpc_checksum_us,
+                      rout unsigned long long worker_checksum_us,
+                      rout unsigned long long entry_total_us);
+  long get_loader_error(rout sequence<uint8> text);
+  long sync_buffer(in long fd, in unsigned long long offset, in sequence<uint8> in_buf, rout sequence<uint8> out_buf);
+};

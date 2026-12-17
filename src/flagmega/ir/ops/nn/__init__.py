@@ -69,6 +69,7 @@ from flagmega.ir.ops.nn.attention.rope import RoPE
 from flagmega.ir.ops.nn.attention.rotary_embedding import RotaryEmbedding
 from flagmega.ir.ops.nn.attention.rotary_cache_table import RotaryCacheTable
 from flagmega.ir.ops.nn.elementwise.softmax import Softmax
+from flagmega.ir.ops.nn.moe.native_routed_experts import RoutedExperts
 from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 from flagmega.ir.ops.nn.moe.sparse_experts_combine import SparseExpertsCombine, SparseExpertsWeightedSum
 from flagmega.ir.ops.nn.moe.sparse_experts_dispatch import SparseExpertsDispatch
@@ -213,6 +214,7 @@ __all__ = [
     "GdnFusedQ8",
     "GatedDeltaNetStateSlice",
     "GreedySample",
+    "RoutedExperts",
     "SparseExperts",
     "SparseExpertsGateUp",
     "SparseExpertsDown",

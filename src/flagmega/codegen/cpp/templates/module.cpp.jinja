@@ -6,6 +6,10 @@
 #include <ftt/ftt.h>
 #include <ftt/runtime.h>
 #include <cstdint>
+{% if platform == "hexagon" %}
+// The worker pool behind the kernels' parallel loops (entrypoints/_common.cpp.jinja).
+#include <ftt/arch/hexagon/pool.h>
+{% endif %}
 {% if distributed_entry and platform != "nvidia" %}
 
 // Grid-barrier arrival counters. Declared before the kernel templates because

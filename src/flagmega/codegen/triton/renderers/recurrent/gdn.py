@@ -23,6 +23,7 @@ from flagmega.codegen.triton.renderers.common import (
 from flagmega.codegen.triton.renderers.distributed.boxing import _distributed_unique_writer_active
 from flagmega.errors import CodegenError
 from flagmega.ir import DType, type_from_data
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 from math import prod
 
 
@@ -155,7 +156,7 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
             f"TIR GDN recurrent {raw.get('variant')!r} variant requires exactly "
             f"one owner-local row; got {local_m}."
         )
-    if local_m > _MAX_OWNER_LOCAL_ROWS:
+    if local_m > _MAX_OWNER_LOCAL_ROWS and raw.get("platform") != "hexagon":
         raise CodegenError(
             "TIR GDN recurrent supports at most "
             f"{_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {local_m}."
@@ -179,7 +180,8 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
     a_encoding = attrs.get("a_weight_encoding")
     preprojected_gates = attrs.get("preprojected_gates", False)
     for encoding in (b_encoding, a_encoding):
-        if encoding not in (None, "IQ4_XS", "Q4_0", "Q4_K", "Q8_0"):
+        if encoding is not None and encoding not in (
+                BLOCK_BYTES if raw.get("platform") == "hexagon" else {"IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}):
             raise CodegenError(f"Unsupported native GGUF recurrent encoding {encoding!r}.")
     distributed_data = result_abi.get("distributed_type")
     uniform_projection_rows = distributed_data is not None and tiles_stay_within_groups(
@@ -219,8 +221,10 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
     result_context = {
         "state": _pointer(state),
         "qkv": qkv_base,
+        "qkv_raw": _pointer(qkv),
         "z": _pointer(z),
         "projection_input": projection_base,
+        "projection_raw": _pointer(projection_input),
         "b_weight": _pointer(b_weight),
         "a_weight": _pointer(a_weight),
         **({
@@ -266,8 +270,23 @@ def _gdn_recurrent_call(raw) -> dict[str, object]:
         "b_weight_encoding": b_encoding,
         "a_weight_encoding": a_encoding,
         "packed_projection_q8_1": bool(attrs.get("packed_projection_q8_1", False)),
+        "projection_activation_quantization": attrs.get("projection_activation_quantization"),
+        **{f"{name}_weight_row_bytes": (
+            _static_shape(projection_input["abi"], "logical_shape")[-1] // block_elements(encoding)
+            * BLOCK_BYTES[encoding]) for name, encoding in (("b", b_encoding), ("a", a_encoding))
+           if encoding is not None},
         "tiled_value_heads": attrs.get("value_head_order", "grouped") == "tiled",
+        "tokens": local_m,
     }
+    if local_m > 1:
+        # A prefill chunk: the recurrence runs token by token (gdn_token), each
+        # token's rows located through the same local ABIs.
+        token = ("gdn_token", "0")
+        result_context.update({
+            "qkv_token_offset": emit_local_scalar_offset(qkv["abi"], token),
+            "projection_token_offset": emit_local_scalar_offset(projection_input["abi"], token),
+            "result_token_offset": emit_local_scalar_offset(result_abi, token),
+        })
     if contiguous:
         if (raw.get("platform") != "ascend" or result_abi.get("owner_count", 1) != 1
                 or local_shape != _static_shape(result_abi, "logical_shape")):

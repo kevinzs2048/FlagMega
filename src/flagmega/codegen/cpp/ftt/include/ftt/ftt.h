@@ -26,8 +26,11 @@
 #elif defined(FTT_ARCH_NVIDIA)
 #include "arch/nvidia/arch_types.h"
 #include "arch/nvidia/primitive_ops.h"
+#elif defined(FTT_ARCH_HEXAGON)
+#include "arch/hexagon/arch_types.h"
+#include "arch/hexagon/primitive_ops.h"
 #endif
 
-#if defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_NVIDIA)
+#if defined(FTT_ARCH_ILUVATAR) || defined(FTT_ARCH_NVIDIA) || defined(FTT_ARCH_HEXAGON)
 #include "primitive_ops.h"
 #endif

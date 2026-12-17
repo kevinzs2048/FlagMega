@@ -23,11 +23,15 @@ def form_interleaved_projection(module, *, allow_q8_fp32=False):
     exported = {n for f in module.functions for n in (*f.parameters, *f.outputs)}
     replacements, removed = {}, set()
     for projection in module.nodes:
+        quantization = projection.attrs.get("activation_quantization")
         q8 = (allow_q8_fp32 and projection.attrs.get("weight_encoding") == "IQ4_XS"
-              and projection.attrs.get("activation_quantization") == "ggml_q8_1_fp32"
+              and quantization == "ggml_q8_1_fp32"
               and projection.attrs.get("output_data_type") in (None, "float32"))
+        # W8A16 / FP16 matrix-unit projections keep their quantization and result type.
+        native = (quantization in ("int16_block32", "fp16_hmx") and isinstance(projection.type, TensorType)
+                  and projection.type.dtype in (DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32))
         if (projection.op != "math.block_scaled_matmul" or projection.attrs.get("weight_encoding") in (None, "NVFP4")
-                or (not q8 and (projection.attrs.get("output_data_type") not in (None, "bfloat16")
+                or (not q8 and not native and (projection.attrs.get("output_data_type") not in (None, "bfloat16")
                 or not isinstance(projection.type, TensorType) or projection.type.dtype != DType.BFLOAT16))
                 or (q8 and projection.type.dtype != DType.FLOAT32)
                 or projection.id in exported or len(users[projection.id]) != 1):
@@ -65,7 +69,8 @@ def form_interleaved_projection(module, *, allow_q8_fp32=False):
         inputs = tuple(module.node_map[n] for n in projection.inputs)
         formed = make_node("nn.interleaved_projection", projection.id, inputs,
                            {k: projection.attrs[k] for k in ("weight_block_n", "weight_block_k", "weight_encoding")}
-                           | {"feature_shape": (heads, width), **({"activation_quantization": "ggml_q8_1_fp32", "output_data_type": "float32"} if q8 else {})},
+                           | {"feature_shape": (heads, width), **({"activation_quantization": "ggml_q8_1_fp32", "output_data_type": "float32"} if q8 else {}),
+                              **({"activation_quantization": quantization, "output_data_type": projection.type.dtype.value} if native else {})},
                            {**projection.metadata, "formed_by": "FormInterleavedProjection"})
         replacements[projection.id] = formed
         for view, field in selected:

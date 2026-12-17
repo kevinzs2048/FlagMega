@@ -42,6 +42,7 @@ from flagmega.ir.ops.math.vectorized_matmul import VectorizedMatMul
 from flagmega.ir.ops.math.vectorized_unary import VectorizedUnary
 from flagmega.ir.ops.nn.embedding.token_embedding import Embedding
 from flagmega.ir.ops.nn.sampling.greedy_sample import GreedySample
+from flagmega.ir.ops.nn.moe.native_routed_experts import RoutedExperts
 from flagmega.ir.ops.nn.moe.sparse_experts import SparseExperts
 from flagmega.ir.ops.nn.moe.sparse_experts_gate_up import SparseExpertsGateUp
 from flagmega.ir.ops.nn.moe.sparse_experts_down import SparseExpertsDown
@@ -1035,6 +1036,30 @@ class _nn:
             (input, scale, bias),
             attributes={"axis": axis, "epsilon": epsilon, "use_mean": use_mean,
                         "round_before_scale": round_before_scale},
+            target_name=target_name,
+            call_name=call_name,
+            condition=condition,
+        )
+
+    @staticmethod
+    @_op_pattern_function(RoutedExperts)
+    def is_routed_experts(
+        value: PatternInput = None,
+        router_weight: PatternInput = None,
+        gate_weight: PatternInput = None,
+        up_weight: PatternInput = None,
+        down_weight: PatternInput = None,
+        shared: PatternInput = None,
+        shared_gate_weight: PatternInput = None,
+        router_bias: PatternInput = None,
+        *,
+        target_name: str | None = None,
+        call_name: str | None = None,
+        condition: Condition = None,
+    ) -> CallPattern:
+        return _call_pattern(
+            RoutedExperts,
+            (value, router_weight, gate_weight, up_weight, down_weight, shared, shared_gate_weight, router_bias),
             target_name=target_name,
             call_name=call_name,
             condition=condition,

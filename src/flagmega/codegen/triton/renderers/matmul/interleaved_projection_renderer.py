@@ -32,7 +32,7 @@ def interleaved_projection_call(raw):
     x, w, s, first, second = (bindings[n] for n in bindings)
     attrs = raw["semantic_attrs"]
     encoding = attrs.get("weight_encoding")
-    if encoding not in {"IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}:
+    if encoding not in (BLOCK_BYTES if raw.get("platform") == "hexagon" else {"IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}):
         raise CodegenError("InterleavedProjection requires supported native GGUF rows.")
     try:
         heads, width = tuple(attrs["feature_shape"])
@@ -51,7 +51,7 @@ def interleaved_projection_call(raw):
     if len(shape["value"]) != 2:
         raise CodegenError("InterleavedProjection requires rank-two scalar activations.")
     tokens, k = shape["value"]
-    if raw.get("variant") == "simt" and tokens > _MAX_OWNER_LOCAL_ROWS:
+    if raw.get("variant") == "simt" and tokens > _MAX_OWNER_LOCAL_ROWS and raw.get("platform") != "hexagon":
         raise CodegenError(
             f"TIR InterleavedProjection supports at most {_MAX_OWNER_LOCAL_ROWS} owner-local rows; got {tokens}."
         )
@@ -73,7 +73,7 @@ def interleaved_projection_call(raw):
         raise CodegenError("InterleavedProjection scales must retain the logical N/K placeholder shape.")
     output_dtype = attrs.get("output_data_type", "bfloat16")
     activation_quantization = attrs.get("activation_quantization", "none")
-    if encoding in {"Q4_0", "Q8_0"} and activation_quantization != "none":
+    if encoding in {"Q4_0", "Q8_0"} and activation_quantization != "none" and raw.get("platform") != "hexagon":
         raise CodegenError(f"Interleaved {encoding} requires unquantized activations.")
     for index, result in enumerate((first, second)):
         name = f"result_{index}"

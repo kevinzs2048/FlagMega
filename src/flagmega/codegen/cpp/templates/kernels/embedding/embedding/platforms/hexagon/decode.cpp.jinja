@@ -1,0 +1,4 @@
+// flagmega-kernel: embedding/decode platform=hexagon
+{% if render_calls is defined %}
+{% include "kernels/embedding/embedding/platforms/hexagon/_function.cpp.jinja" %}
+{% endif %}

@@ -1,0 +1,5 @@
+// flagmega-kernel: elementwise/signed_root_sigmoid platform=generic
+{% set elementwise_variant = "signed_root_sigmoid" %}
+{% if render_calls is defined %}
+{% include "kernels/elementwise/elementwise/_function.cpp.jinja" %}
+{% endif %}

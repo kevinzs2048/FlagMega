@@ -82,6 +82,7 @@ def write_artifact(
     codegen_backend: str = "triton",
     cpp_max_registers: int | None = None,
     cpp_operator_profile: str | None = None,
+    cpp_build_library: bool = True,
     triton_trace=None,
     readonly_layout_policy=None,
     dumper: Dumper | None = None,
@@ -96,7 +97,13 @@ def write_artifact(
 
     The explicit policy crosses the asset worker boundary. It does not prohibit
     ordinary checkpoint materialization or copying small metadata files.
+
+    ``cpp_build_library=False`` writes a C++ artifact without its library, for a
+    caller that links the sources of several artifacts into one. The runtime
+    cannot launch such an artifact by itself.
     """
+    if not cpp_build_library and (codegen_backend != "cpp" or not emit_executable):
+        raise ArtifactError("cpp_build_library=False requires an executable C++ artifact.")
     if type(require_reflink) is not bool:
         raise TypeError("require_reflink must be a bool")
     from flagmega.codegen.cpp.build import validate_cpp_max_registers
@@ -180,7 +187,7 @@ def write_artifact(
         codegen = (
             _render_codegen_package(module, destination, target=target, codegen_backend=codegen_backend,
                                     cpp_max_registers=cpp_max_registers, cpp_operator_profile=cpp_operator_profile,
-                                    triton_trace=triton_trace, readonly_layout_policy=readonly_layout_policy, dumper=dumper)
+                                    cpp_build_library=cpp_build_library, triton_trace=triton_trace, readonly_layout_policy=readonly_layout_policy, dumper=dumper)
             if emit_executable else None
         )
         rdata = rdata_future.result() if rdata_future is not None else None
@@ -213,6 +220,8 @@ def write_artifact(
             ),
         ))
         for index, source in enumerate(rdata.get("sources", [])):
+            if "external" in source:
+                continue  # referenced in place, not part of the artifact (verified against the index at load)
             sections.append(record_section(
                 destination, destination / "assets" / source["path"],
                 name=f"rdata.source.{index}", kind="rdata.source/v1",
@@ -241,7 +250,7 @@ def write_artifact(
         # A C++ package is only loadable through its built library, so the
         # library is a verified section too: a hand-edited or stale .so is
         # rejected at load time exactly as a stale generated source is.
-        if codegen_backend == "cpp":
+        if codegen_backend == "cpp" and codegen["library"] is not None:
             sections.append(record_section(
                 destination,
                 destination / str(codegen["library"]),
@@ -259,8 +268,8 @@ def write_artifact(
         "semantic_hash": module.semantic_hash,
         "abi": module_abi(module),
         "sections": [section.to_data() for section in (*sections, *bank_sections, *host_staging_sections)],
-        "final_ir": str(final_ir.relative_to(destination)),
-        "final_text": str(final_ir.with_suffix(companion_suffix(module)).relative_to(destination)),
+        "final_ir": final_ir.relative_to(destination).as_posix(),
+        "final_text": final_ir.with_suffix(companion_suffix(module)).relative_to(destination).as_posix(),
         "selections": [record.to_data() for record in module.selections],
         "metadata": _to_data(module.metadata),
         "rdata": None if rdata is None else {
@@ -290,6 +299,7 @@ def _render_codegen_package(
     codegen_backend: str,
     cpp_max_registers: int | None = None,
     cpp_operator_profile: str | None = None,
+    cpp_build_library: bool = True,
     triton_trace=None,
     readonly_layout_policy=None,
     dumper: Dumper | None,
@@ -300,7 +310,8 @@ def _render_codegen_package(
     from flagmega.codegen.cpp import render_cpp_package_artifact
 
     return render_cpp_package_artifact(
-        module, destination, target=target, cpp_max_registers=cpp_max_registers, cpp_operator_profile=cpp_operator_profile, dumper=dumper
+        module, destination, target=target, cpp_max_registers=cpp_max_registers, cpp_operator_profile=cpp_operator_profile, dumper=dumper,
+        build_library=cpp_build_library,
     )
 
 
@@ -495,12 +506,12 @@ def load_artifact(
         raise ArtifactError(f"Unsupported artifact status {status!r}.")
     if status == "executable":
         required["codegen.source"] = _CODEGEN_SECTION_KINDS[codegen_backend]
-        if codegen_backend == "cpp":
+        if codegen_backend == "cpp" and (manifest.get("codegen") or {}).get("library") is not None:
             required["codegen.library"] = "codegen.cpp-library/v1"
     require_sections(by_name, required)
-    if str(manifest.get("final_ir")) != by_name["ir.python"].path:
+    if str(manifest.get("final_ir")).replace("\\", "/") != by_name["ir.python"].path:
         raise ArtifactError("Artifact final_ir does not identify the ir.python section.")
-    if str(manifest.get("final_text")) != by_name["ir.text"].path:
+    if str(manifest.get("final_text")).replace("\\", "/") != by_name["ir.text"].path:
         raise ArtifactError("Artifact final_text does not identify the ir.text section.")
     module = _load_ir(resolve_artifact_path(artifact, by_name["ir.python"].path))
     _verify_manifest_module_contract(manifest, module)
@@ -552,7 +563,8 @@ def load_artifact(
         if index["sha256"] != image_section.sha256 or index["nbytes"] != image_section.nbytes:
             raise ArtifactError("FlagMega artifact rdata image section does not match its verified index.")
         source_sections = {name: section for name, section in by_name.items() if section.kind == "rdata.source/v1"}
-        expected_sources = {f"rdata.source.{i}": source for i, source in enumerate(index.get("sources", []))}
+        expected_sources = {f"rdata.source.{i}": source for i, source in enumerate(index.get("sources", []))
+                            if "external" not in source}
         if set(source_sections) != set(expected_sources):
             raise ArtifactError("FlagMega artifact source sections do not cover its rdata snapshots.")
         for name, source in expected_sources.items():
@@ -592,7 +604,10 @@ def load_artifact(
                 manifest, module, records,
                 read_source=lambda path: resolve_artifact_path(artifact, path).read_bytes(),
             )
-        if codegen_backend == "cpp":
+        if codegen_backend == "cpp" and codegen.get("library") is None:
+            if "codegen.library" in by_name or codegen.get("library_sha256") is not None:
+                raise ArtifactError("Source-only C++ artifact must not carry a library section.")
+        elif codegen_backend == "cpp":
             library = by_name["codegen.library"]
             if (
                 str(codegen.get("library")) != library.path

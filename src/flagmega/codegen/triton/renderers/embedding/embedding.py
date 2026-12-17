@@ -11,6 +11,7 @@ from flagmega.codegen.triton.layout.physical_access import (
 from flagmega.codegen.triton.renderers.common import _buffer, _pointer, _static_shape, _triton_dtype
 from flagmega.codegen.triton.renderers.distributed.boxing import _owner_local_operand_offset, _tensor_output_writer_active
 from flagmega.errors import CodegenError
+from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
 from math import prod
 
 
@@ -28,7 +29,8 @@ def _embedding_call(raw) -> dict[str, object]:
     encoding = raw.get("semantic_attrs", {}).get("weight_encoding")
     if encoding is not None:
         declared = tuple(raw.get("semantic_attrs", {}).get("output_lanes", ()))
-        if (encoding not in {"IQ4_NL", "IQ4_XS", "Q4_0", "Q4_K", "Q8_0"} or weight["abi"].get("scalar_dtype") != "uint8"
+        supported = BLOCK_BYTES if raw.get("platform") == "hexagon" else {"IQ4_NL", "IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}
+        if (encoding not in supported or weight["abi"].get("scalar_dtype") != "uint8"
                 or tuple(weight["abi"].get("scalar_lane_shape", ()))
                 or (result_abi.get("scalar_dtype") != raw.get("semantic_attrs", {}).get("output_data_type", "bfloat16")
                     and not raw.get("semantic_attrs", {}).get("post_ops"))
@@ -76,8 +78,6 @@ def _embedding_call(raw) -> dict[str, object]:
     hidden = _static_shape(weight_abi, "logical_shape")[1]
     block_bytes = 0
     if encoding is not None:
-        from flagmega.ir.ops.math._quantized import BLOCK_BYTES, block_elements
-
         block_bytes = BLOCK_BYTES[encoding]
         if hidden % block_bytes:
             raise CodegenError("Native GGUF embedding has an incomplete packed row.")
@@ -133,6 +133,8 @@ def _embedding_call(raw) -> dict[str, object]:
         "native_value_type": _triton_dtype(raw.get("semantic_attrs", {}).get("output_data_type", "bfloat16")),
         "weight_block_bytes":
         block_bytes,
+        "weight_block_elements":
+        256 if encoding is None else block_elements(encoding),
         "weight_hidden":
         hidden,
     }

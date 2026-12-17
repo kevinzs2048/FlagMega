@@ -63,6 +63,9 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
     output_gate = attribute_parameter(default="silu")
     b_weight_encoding = attribute_parameter(default=None)
     a_weight_encoding = attribute_parameter(default=None)
+    # Native activation quantization of the a/b projection input (see
+    # math._block_scaled.NATIVE_ACTIVATION_QUANTIZATIONS); None keeps it.
+    projection_activation_quantization = attribute_parameter(default=None)
     value_head_order = attribute_parameter(default="grouped")
     packed_projection_q8_1 = attribute_parameter(default=False)
     preprojected_gates = attribute_parameter(default=False)
@@ -114,6 +117,14 @@ class GatedDeltaNetRecurrentCore(OpDefinition):
                 raise IRSchemaError(f"GatedDeltaNetRecurrentCore {name} must be a string or None.")
             if value is not None:
                 values[name] = value
+        quantization = attrs.get("projection_activation_quantization")
+        if quantization is not None:
+            from flagmega.ir.ops.math._block_scaled import NATIVE_ACTIVATION_QUANTIZATIONS
+            if (quantization not in NATIVE_ACTIVATION_QUANTIZATIONS
+                    or values.get("b_weight_encoding") is None or values.get("a_weight_encoding") is None):
+                raise IRSchemaError("GatedDeltaNetRecurrentCore projection_activation_quantization requires "
+                                    "native a/b weights and a native activation quantization.")
+            values["projection_activation_quantization"] = quantization
         head_order = attrs.get("value_head_order", "grouped")
         if head_order not in ("grouped", "tiled"):
             raise IRSchemaError("GatedDeltaNetRecurrentCore value_head_order must be grouped or tiled.")
@@ -289,14 +300,15 @@ def gated_delta_net_recurrent_core(
     if int(qkv.shape[-1]) != conv_dim or int(z.shape[-1]) != value_dim:
         raise EvaluationError("GatedDeltaNet recurrent QKV/Z dimensions do not match attributes.")
     recurrent_state = state.recurrent_layer(0).float()
-    from flagmega.ir.ops.math._block_scaled import ggml_q8_1_dequantize
+    from flagmega.ir.ops.math._block_scaled import ggml_q8_1_dequantize, quantize_native_activation
     from flagmega.ir.ops.math._quantized import native_linear
     def project(weight, encoding):
         if encoding is not None:
             if attrs.get("packed_projection_q8_1", False):
                 return native_linear(ggml_q8_1_dequantize(projection_input), weight, encoding,
                                      output_dtype=torch.float32)
-            return native_linear(projection_input, weight, encoding, output_dtype=projection_input.dtype)
+            operand = quantize_native_activation(projection_input, attrs.get("projection_activation_quantization"))
+            return native_linear(operand, weight, encoding, output_dtype=projection_input.dtype)
         return torch.matmul(projection_input, weight.to(projection_input.dtype).transpose(0, 1))
     if attrs.get("preprojected_gates"):
         b_projection, a_projection = b_weight, a_weight

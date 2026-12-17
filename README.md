@@ -198,7 +198,8 @@ support is `safetensors` (directory) or `GGUF`, installed as extras.
 | DFlash | `dflash` | decode-1 |
 
 **Targets** — `nvidia-sm90`, `nvidia-sm89`, `nvidia-sm120`, `amd-gfx1100`,
-`amd-gfx1201`, `iluvatar-bi-v150`, `ascend-910`. See [Targets](docs/concepts/targets.md).
+`amd-gfx1201`, `iluvatar-bi-v150`, `ascend-910`, `hexagon-v73`,
+`hexagon-v81`. See [Targets](docs/concepts/targets.md).
 
 **Backends** — Triton Language Extensions (TLE) kernels by default; an ahead-of-time C++
 backend through FTT. Both consume the same buffer plan and call ABI.

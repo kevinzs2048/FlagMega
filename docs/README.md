@@ -37,6 +37,7 @@ prerequisites, what you will have at the end, and where to go next.
 - [Serving](guides/serving.md) — the standalone chat CLI, sampling, metrics, and CUDA Graph.
 - [Benchmarking](guides/benchmarking.md) — matched baselines, numerical gates, and honest reporting.
 - [Distributed](guides/distributed.md) — multi-GPU placement, FlagCX/NCCL, and the multi-gpu test markers.
+- [Hexagon](guides/hexagon.md) — Qualcomm NPUs under llama.cpp, and how to add a chip or a model.
 
 ### Agents
 

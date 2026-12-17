@@ -82,6 +82,8 @@ def _elementwise_call(raw) -> dict[str, object]:
         fusion_value,
         "math_mode":
         raw.get("semantic_attrs", {}).get("math_mode", "fast"),
+        "scale":
+        float(raw.get("semantic_attrs", {}).get("scale", 1.0)),
         "lhs":
         _scalar_expression(lhs) if lhs_is_scalar else _pointer(lhs),
         "lhs_scalar_type":

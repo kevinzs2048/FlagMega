@@ -65,6 +65,28 @@
 
 {# The strided walk described above.  `induction` is the Triton name the
    renderer's expressions use for this loop's index. #}
+{# A loop whose iterations are independent: on Hexagon (one participant) it
+   runs over the worker pool, close it with parallel_loop_end(); elsewhere it
+   is the strided loop. #}
+{% macro parallel_loop(induction, capacity, prologue="") -%}
+{% if (platform | default("")) == "hexagon" and not (cpp_task_loop | default(false)) %}
+    ftt::hexagon::parallel_for({{ capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+{% if prologue %}
+    {{ prologue }}
+{% endif %}
+    for (ftt::dim_t {{ induction }} = ftt_begin; {{ induction }} < ftt_end; ++{{ induction }})
+{%- else %}
+{% if prologue %}
+    {{ prologue }}
+{% endif %}
+{{ strided_loop(induction, capacity) }}
+{%- endif %}
+{%- endmacro %}
+{% macro parallel_loop_end() -%}
+{% if (platform | default("")) == "hexagon" and not (cpp_task_loop | default(false)) %}
+    });
+{% endif %}
+{%- endmacro %}
 {% macro strided_loop(induction, capacity) -%}
 {% if cpp_task_loop | default(false) %}
     for (ftt::dim_t {{ induction }} = ftt::arch::block_id() * {{ native_task_recipe.tile_size }}LL + ftt_thread;
@@ -163,4 +185,23 @@ static FTT_DEVICE void {{ call.symbol }}({{ device_signature(call) }}) {
     const ftt::dim_t FTT_BARRIER_GROUP_{{ group.key }}_SLOT = 0;
 {% endif %}
 {% endfor %}
+{%- endmacro %}
+
+{# Native GGUF projection dot product: FTT encoding tag from the IR encoding,
+   with the int16_block32 activation quantization when the call declares it. #}
+{% macro native_encoding(encoding) -%}
+ftt::quantized::encoding::{{ {"IQ4_XS": "iq4_xs", "Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k", "Q8_0": "q8_0"}[encoding] }}
+{%- endmacro %}
+{# Round the activation once for every row of the call (int16_block32), or
+   alias the source; the rows then use native_dot without a quantization. #}
+{% macro native_activation(quantization, name, source, k, skip=none) -%}
+{% if quantization == "int16_block32" -%}
+const ftt::quantized::int16_block32_activation<{{ k }}> {{ name }}_rounded({% if skip %}({{ skip }}) ? nullptr : {% endif %}{{ source }});
+    const float *const {{ name }} = {{ name }}_rounded.values;
+{%- else -%}
+const auto *const {{ name }} = {{ source }};
+{%- endif %}
+{%- endmacro %}
+{% macro native_dot(encoding, quantization, source, row, k) -%}
+ftt::quantized::{{ "dot_int16_block32" if quantization == "int16_block32" else ("dot_fp16_hmx" if quantization == "fp16_hmx" else "dot") }}<{{ native_encoding(encoding) }}>({{ source }}, {{ row }}, {{ k }})
 {%- endmacro %}

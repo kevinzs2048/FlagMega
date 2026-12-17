@@ -19,6 +19,8 @@ The target is selected once per compiler invocation with `--target`; the default
 | `amd-gfx1201` | RDNA4 | RX 9070 | AMD |
 | `iluvatar-bi-v150` | BI-V150 | Iluvatar BI-V150 | Iluvatar |
 | `ascend-910` | Ascend C220 | Ascend 910B / 910C | Ascend |
+| `hexagon-v73` | Hexagon v73 cDSP | QCS9075 | Hexagon (C++ only) |
+| `hexagon-v81` | Hexagon v81 cDSP | Snapdragon X2 Elite Extreme | Hexagon (C++ only) |
 
 ## Device topology
 

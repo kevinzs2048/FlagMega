@@ -10,7 +10,7 @@ from flagmega.ir.distributed_type import SBP, SBPBroadCast, SBPSplit, scale_spli
 from flagmega.ir.model import DistributedType, DType, TupleType, VectorType, tensor_type
 from flagmega.ir.ops.core import OpDefinition, OpCost, OpCostFactors, input_parameter, attribute_parameter, op_definition, tensor_elements, tensor_nbytes
 from flagmega.ir.ops.math._quantized import matrix_width
-from flagmega.ir.ops.math._block_scaled import normalize_output_lanes, block_scaled_linear
+from flagmega.ir.ops.math._block_scaled import NATIVE_ACTIVATION_QUANTIZATIONS, normalize_output_lanes, block_scaled_linear
 from flagmega.ir.type_pattern import is_tensor, has_rank
 
 
@@ -48,14 +48,14 @@ class InterleavedProjection(OpDefinition):
             raise IRSchemaError("InterleavedProjection feature_shape requires positive (heads, width).")
         if attrs["field_count"] != 2 or type(attrs["field_count"]) is not int:
             raise IRSchemaError("InterleavedProjection currently supports exactly two fields.")
-        if attrs["weight_encoding"] not in {"IQ4_XS", "Q4_0", "Q4_K", "Q8_0"}:
-            raise IRSchemaError("InterleavedProjection requires native IQ4_XS, Q4_0, Q4_K or Q8_0 storage.")
+        if attrs["weight_encoding"] not in {"IQ4_XS", "Q4_0", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}:
+            raise IRSchemaError("InterleavedProjection requires native IQ4_XS, Q4_0, Q4_K, Q5_K, Q6_K or Q8_0 storage.")
         for name in ("weight_block_n", "weight_block_k"):
             if type(attrs[name]) is not int or attrs[name] <= 0:
                 raise IRSchemaError(f"InterleavedProjection {name} must be positive.")
-        if attrs["output_data_type"] not in {"bfloat16", "float32"}:
-            raise IRSchemaError("InterleavedProjection output_data_type must be bfloat16 or float32.")
-        if attrs["activation_quantization"] not in {"none", "ggml_q8_1_fp32"}:
+        if attrs["output_data_type"] not in {"bfloat16", "float16", "float32"}:
+            raise IRSchemaError("InterleavedProjection output_data_type must be bfloat16, float16 or float32.")
+        if attrs["activation_quantization"] not in {"none", "ggml_q8_1_fp32", *NATIVE_ACTIVATION_QUANTIZATIONS}:
             raise IRSchemaError("InterleavedProjection activation quantization is unsupported.")
         if attrs["activation_quantization"] == "ggml_q8_1_fp32" and attrs["weight_encoding"] != "IQ4_XS":
             raise IRSchemaError("FP32 Q8_1 InterleavedProjection requires IQ4_XS weights.")
@@ -63,7 +63,7 @@ class InterleavedProjection(OpDefinition):
         if not isinstance(lanes, (tuple, list)) or len(lanes) != 2:
             raise IRSchemaError("InterleavedProjection output_lanes requires two lane shapes.")
         return {**attrs, "feature_shape": tuple(shape),
-                "output_lanes": tuple(normalize_output_lanes(x, "InterleavedProjection") for x in lanes)}
+                  "output_lanes": tuple(normalize_output_lanes(x, "InterleavedProjection") for x in lanes)}
 
     @classmethod
     def ir_attrs(cls, attrs):
@@ -89,7 +89,7 @@ class InterleavedProjection(OpDefinition):
             raise IRSchemaError("InterleavedProjection requires logical-N/K FP32 placeholder scales.")
         if attrs.get("activation_quantization") == "ggml_q8_1_fp32" and value.dtype != DType.FLOAT32:
             raise IRSchemaError("FP32 Q8_1 InterleavedProjection requires FP32 activations.")
-        elem = DType.FLOAT32 if attrs.get("output_data_type") == "float32" else DType.BFLOAT16
+        elem = DType(attrs.get("output_data_type", "bfloat16"))
         fields = []
         for lanes in attrs.get("output_lanes", ((), ())):
             if width % prod(lanes):
@@ -152,9 +152,10 @@ class InterleavedProjection(OpDefinition):
 
     @classmethod
     def evaluate(cls, node, arguments, context):
+        output = context.torch_dtype(DType(node.attrs.get("output_data_type", "bfloat16")))
         projected = block_scaled_linear(*arguments, block_n=node.attrs["weight_block_n"],
-            block_k=node.attrs["weight_block_k"], weight_encoding=node.attrs["weight_encoding"], activation_quantization=node.attrs.get("activation_quantization", "none"),
-            output_dtype=context.torch.float32 if node.attrs.get("output_data_type") == "float32" else context.torch.bfloat16)
+            block_k=node.attrs["weight_block_k"], weight_encoding=node.attrs["weight_encoding"],
+            activation_quantization=node.attrs.get("activation_quantization", "none"), output_dtype=output)
         heads, width = node.attrs["feature_shape"]
         projected = projected.reshape(projected.shape[0], heads, 2, width)
         return tuple(projected[:, :, index, :].contiguous().reshape(projected.shape[0], heads,

@@ -44,6 +44,7 @@ from .attention.qkv_rope_with_cache import QKVRoPEWithCacheSemanticTIRCandidateP
 from .elementwise.reduction import ReductionCandidateProvider
 from .moe.routed_bank_gate_up import RoutedBankGateUpCandidateProvider
 from .moe.routed_bank_down import RoutedBankDownCandidateProvider
+from .moe.routed_experts import RoutedExpertsCandidateProvider
 from flagmega.codegen.triton.candidates.recurrent.kda import KdaCandidateProvider
 from flagmega.codegen.triton.candidates.residual.mhc import MhcCandidateProvider
 from flagmega.codegen.triton.candidates.moe.staged_routing import StagedRoutingCandidateProvider
@@ -99,6 +100,7 @@ def default_triton_candidate_registry(
             SplitKDenseGluCandidateProvider(),
             EmbeddingCandidateProvider(),
             GreedySampleCandidateProvider(),
+            RoutedExpertsCandidateProvider(),
             RmsNormCandidateProvider(),
             norm_stats_provider or NormStatsCandidateProvider(),
             norm_apply_provider or NormApplyCandidateProvider(),
@@ -143,6 +145,7 @@ __all__ = [
     "EmbeddingCandidateProvider",
     "GdnCandidateProvider",
     "GreedySampleCandidateProvider",
+    "RoutedExpertsCandidateProvider",
     "MatmulGluCandidateProvider",
     "MhcCandidateProvider",
     "GatedNormApplyCandidateProvider",

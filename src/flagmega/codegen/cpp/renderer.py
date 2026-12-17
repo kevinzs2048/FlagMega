@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Callable
 
 from flagmega.codegen.safe_expr import SafeExpressionError, parse_arithmetic_expr
 
+from flagmega.codegen.cpp.hexagon_fusion import apply_hexagon_fusions, hexagon_launch_flags
 from flagmega.codegen.cpp.templates import (
     CppKernelTemplateSpec,
     CppTemplateRegistry,
@@ -268,6 +269,7 @@ def _cpp_block_threads(descriptor, capability, config: CppCodegenConfig) -> int:
     threads = config.block_threads
     if threads is None:
         threads = (CPP_BLOCK_THREADS if descriptor["platform"] == "corex"
+                   else 1 if descriptor["platform"] == "hexagon"
                    else int(descriptor["num_warps"]) * int(capability.warp_size))
     if threads <= 0 or threads % capability.warp_size or threads > capability.max_threads_per_block:
         raise CodegenError(
@@ -329,6 +331,8 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig):
     _reject_unsupported_constructs(descriptor, module)
     if descriptor.get("distributed_entry") and tuple(descriptor["grid"][1:]) != (1, 1):
         raise CodegenError("C++ distributed mesh addressing requires a one-dimensional physical launch grid.")
+    if platform == "hexagon":
+        apply_hexagon_fusions(descriptor)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)
@@ -393,8 +397,10 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig):
         # mis-sizing the buffers.
         "warp_size": warp_size,
         "warps": block_threads // warp_size,
-        "launch_admission": "cuda-occupancy-cooperative/v1" if platform == "nvidia" else "corex-sm-bound/v1",
+        "launch_admission": ("cuda-occupancy-cooperative/v1" if platform == "nvidia"
+                             else "hexagon-sequential/v1" if platform == "hexagon" else "corex-sm-bound/v1"),
         "launch_abi_version": 2 if platform == "nvidia" else 1,
+        **({"hexagon_launch_flags": hexagon_launch_flags(descriptor)} if platform == "hexagon" else {}),
         "launch_scratch": ({
             "kind": "grid-barrier-counters/v1",
             "count": _grid_barrier_counter_slots(descriptor),
@@ -1053,9 +1059,9 @@ def _reject_unsupported_constructs(
         str(call.get("call"))
         for call in descriptor.get("render_calls", ())
         if ((call.get("family") in {"block_fp8", "matmul_glu", "interleaved_projection"}
-             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K"})
+             and call.get("weight_encoding") not in {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"})
             or (call.get("family") == "embedding"
-                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K"}))
+                and call.get("weight_encoding") not in {None, "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"}))
     )
     if unsupported_encodings:
         raise CodegenError(
@@ -1128,7 +1134,7 @@ def render_cpp_source_package(
         descriptor = configure_descriptor(descriptor, cpp_operator_profile)
     source = render_cpp_package(descriptor, CPP_RENDERER_VERSION)
     source_path = destination / "generated_kernels.cpp"
-    source_path.write_text(source, encoding="utf-8")
+    source_path.write_text(source, encoding="utf-8", newline="\n")
     package = {
         "renderer": CPP_RENDERER_VERSION,
         "renderer_spec": "bufferized-tir-cpp",

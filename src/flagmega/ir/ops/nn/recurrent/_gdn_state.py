@@ -29,6 +29,9 @@ class GatedDeltaNetStateDimKind(str, Enum):
     VALUE_HEAD_DIM = "value_head_dim"
 
 
+GDN_ACTIVATION_DTYPES = frozenset({DType.BFLOAT16, DType.FLOAT16, DType.FLOAT32})
+
+
 @dataclass(frozen=True)
 class GatedDeltaNetStateConfig:
     """Logical layout and trailing-lane storage contract copied from nncase."""
@@ -78,8 +81,9 @@ class GatedDeltaNetStateConfig:
             raise IRSchemaError("GDN convolution kernel size must be at least two.")
         if self.num_value_heads % self.num_key_heads:
             raise IRSchemaError("GDN value heads must be divisible by key heads.")
-        if self.activation_dtype not in (DType.BFLOAT16, DType.FLOAT32):
-            raise IRSchemaError("GDN state requires BF16 or F32 activations.")
+        object.__setattr__(self, "activation_dtype", DType(self.activation_dtype))
+        if self.activation_dtype not in GDN_ACTIVATION_DTYPES:
+            raise IRSchemaError("GDN convolution state requires BF16, FP16 or FP32 activations.")
         self._validate_layout(
             GatedDeltaNetStateKind.CONVOLUTION,
             self.convolution_layout,
@@ -231,10 +235,10 @@ class GatedDeltaNetState:
         torch = _torch()
         expected_convolution = self.config.storage_shape(GatedDeltaNetStateKind.CONVOLUTION)
         expected_recurrent = self.config.storage_shape(GatedDeltaNetStateKind.RECURRENT)
-        expected_dtype = getattr(torch, self.config.activation_dtype.value)
-        if tuple(self.convolution.shape) != expected_convolution or self.convolution.dtype != expected_dtype:
+        if (tuple(self.convolution.shape) != expected_convolution
+                or self.convolution.dtype != _torch_activation_dtype(self.config)):
             raise EvaluationError(
-                f"Packed GDN convolution state must be {expected_dtype}{expected_convolution}, got "
+                f"Packed GDN convolution state must be {self.config.activation_dtype.value}{expected_convolution}, got "
                 f"{self.convolution.dtype}{tuple(self.convolution.shape)}.")
         if tuple(self.recurrent.shape) != expected_recurrent or self.recurrent.dtype != torch.float32:
             raise EvaluationError(
@@ -272,9 +276,10 @@ def gdn_state_config(config) -> GatedDeltaNetStateConfig:
 def create_gdn_state(config, *, device: str = "cpu", activation_dtype=None) -> GatedDeltaNetState:
     torch = _torch()
     state_config = config if isinstance(config, GatedDeltaNetStateConfig) else gdn_state_config(config)
-    activation_dtype = activation_dtype or getattr(torch, state_config.activation_dtype.value)
-    if activation_dtype != getattr(torch, state_config.activation_dtype.value):
-        raise EvaluationError("GDN convolution storage dtype must match its configuration.")
+    configured = _torch_activation_dtype(state_config)
+    activation_dtype = activation_dtype or configured
+    if activation_dtype != configured:
+        raise EvaluationError(f"Packed GDN state requires {configured} activation storage, as configured.")
     convolution = torch.zeros(
         state_config.storage_shape(GatedDeltaNetStateKind.CONVOLUTION),
         dtype=activation_dtype,
@@ -286,6 +291,12 @@ def create_gdn_state(config, *, device: str = "cpu", activation_dtype=None) -> G
         device=device,
     )
     return GatedDeltaNetState(convolution, recurrent, state_config)
+
+
+def _torch_activation_dtype(config):
+    torch = _torch()
+    return {DType.BFLOAT16: torch.bfloat16, DType.FLOAT16: torch.float16,
+            DType.FLOAT32: torch.float32}[config.activation_dtype]
 
 
 def _product(values) -> int:

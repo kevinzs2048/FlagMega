@@ -3,7 +3,11 @@
  */
 #pragma once
 #include "compiler_defs.h"
+#if !defined(FTT_ARCH_HEXAGON)
+// The multi-program ABI (NVIDIA program packages) is laid out for 64-bit
+// pointers; the Hexagon entry uses the single-entry ABI below.
 #include "program_abi.h"
+#endif
 
 // FlagMega runtime ABI for generated C++ packages.
 //

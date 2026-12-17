@@ -40,6 +40,9 @@ from flagmega.targets.amd_gfx1100 import AmdGfx1100Target
 from flagmega.targets.amd_gfx1201 import AmdGfx1201Target
 from flagmega.targets.ascend import Ascend910Capability, Ascend910Machine
 from flagmega.targets.ascend_910 import Ascend910Target
+from flagmega.targets.hexagon import HexagonCapability, HexagonMachine, HexagonTarget
+from flagmega.targets.hexagon_v73 import HexagonV73Target
+from flagmega.targets.hexagon_v81 import HexagonV81Target
 
 register_target(NvidiaSm90Target())
 register_target(NvidiaSm120Target())
@@ -48,6 +51,8 @@ register_target(NvidiaSm89Target())
 register_target(AmdGfx1100Target())
 register_target(AmdGfx1201Target())
 register_target(Ascend910Target())
+register_target(HexagonV73Target())
+register_target(HexagonV81Target())
 
 __all__ = [
     "ASCEND_910B_20AIC",
@@ -56,6 +61,11 @@ __all__ = [
     "Ascend910Capability",
     "Ascend910Machine",
     "Ascend910Target",
+    "HexagonCapability",
+    "HexagonMachine",
+    "HexagonTarget",
+    "HexagonV73Target",
+    "HexagonV81Target",
     "DEVICE_TOPOLOGY_SCHEMA",
     "DeviceTopologyProfile",
     "H800_SXM_132SM",

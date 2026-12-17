@@ -572,6 +572,37 @@ class GGUFCheckpoint:
     _QWEN_PREFIX = "model.language_model."
     _SPLIT_NAME = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf")
     _QUANT_SUFFIX = re.compile(r"-(?:[IT]?Q[0-9]+(?:_[A-Z0-9]+)*|(?:BF|F|MXFP|NVFP)[0-9]+)$", re.IGNORECASE)
+    _HYBRID_ARCHITECTURES = frozenset({"qwen35", "qwen3next"})
+    # GGUF tensor names below ``blk.<layer>.`` and their Hugging Face names below ``layers.<layer>.``.
+    _LAYER_TENSORS = {
+        "attn_norm.weight": "input_layernorm.weight",
+        "attn_qkv.weight": "linear_attn.in_proj_qkv.weight",
+        "attn_gate.weight": "linear_attn.in_proj_z.weight",
+        "attn_q.weight": "self_attn.q_proj.weight",
+        "attn_k.weight": "self_attn.k_proj.weight",
+        "attn_v.weight": "self_attn.v_proj.weight",
+        "attn_q_norm.weight": "self_attn.q_norm.weight",
+        "attn_k_norm.weight": "self_attn.k_norm.weight",
+        "attn_output.weight": "self_attn.o_proj.weight",
+        "ssm_beta.weight": "linear_attn.in_proj_b.weight",
+        "ssm_alpha.weight": "linear_attn.in_proj_a.weight",
+        "ssm_conv1d.weight": "linear_attn.conv1d.weight",
+        "ssm_a": "linear_attn.A_log",
+        "ssm_dt.bias": "linear_attn.dt_bias",
+        "ssm_norm.weight": "linear_attn.norm.weight",
+        "ssm_out.weight": "linear_attn.out_proj.weight",
+        "post_attention_norm.weight": "post_attention_layernorm.weight",
+        "ffn_norm.weight": "post_attention_layernorm.weight",
+        "ffn_gate.weight": "mlp.gate_proj.weight",
+        "ffn_up.weight": "mlp.up_proj.weight",
+        "ffn_down.weight": "mlp.down_proj.weight",
+        "nextn.eh_proj.weight": "nextn.eh_proj.weight",
+        "nextn.enorm.weight": "nextn.enorm.weight",
+        "nextn.hnorm.weight": "nextn.hnorm.weight",
+        "nextn.shared_head_norm.weight": "nextn.shared_head_norm.weight",
+        "nextn.embed_tokens.weight": "nextn.embed_tokens.weight",
+        "nextn.shared_head_head.weight": "nextn.shared_head_head.weight",
+    }
     _QUANTIZED = frozenset({
         "Q4_0",
         "Q4_1",
@@ -908,12 +939,14 @@ class GGUFCheckpoint:
         if arch == "qwen4exp":
             from flagmega.importer.qwen4_moe.gguf import config_from_gguf
             return config_from_gguf(self)
-        if arch not in {"qwen35", "qwen3next"}:
+        if arch not in self._HYBRID_ARCHITECTURES:
             raise ImporterError(
                 f"Unsupported GGUF checkpoint architecture {arch!r}; expected qwen3, qwen35, qwen3next, qwen4exp or dflash."
             )
         hidden = _gguf_positive_int(self._metadata(f"{arch}.embedding_length"), "embedding_length")
-        intermediate = _gguf_positive_int(self._metadata(f"{arch}.feed_forward_length"), "feed_forward_length")
+        intermediate = _gguf_positive_int(
+            self._metadata(f"{arch}.feed_forward_length", self._metadata(f"{arch}.expert_feed_forward_length")),
+            "feed_forward_length")
         layers = _gguf_positive_int(self._metadata(f"{arch}.block_count"), "block_count")
         inner = _gguf_positive_int(self._metadata(f"{arch}.ssm.inner_size"), "ssm.inner_size")
         key_heads = _gguf_positive_int(self._metadata(f"{arch}.ssm.group_count"), "ssm.group_count")
@@ -991,7 +1024,7 @@ class GGUFCheckpoint:
             },
             "gguf": {
                 "path": self.path.name, "architecture": arch, "value_head_order":
-                "tiled" if arch == "qwen35" else "grouped",
+                "grouped" if arch == "qwen3next" else "tiled",
                 "nextn_predict_layers": int(self._metadata(f"{arch}.nextn_predict_layers", 0)),
             },
         }
@@ -1073,7 +1106,10 @@ class GGUFCheckpoint:
             return tensor_aliases(self._raw, self._QWEN_PREFIX, self._metadata("qwen4exp.ple.layers", ()))
         if self._metadata("general.architecture") == "dflash":
             return aliases  # DFlash norms are GGML multipliers, not Qwen zero-centred HF weights.
-        prefix = "model." if self._metadata("general.architecture") == "qwen3" else self._QWEN_PREFIX
+        return self._layer_aliases("model." if self._metadata("general.architecture") == "qwen3" else self._QWEN_PREFIX)
+
+    def _layer_aliases(self, prefix: str) -> dict[str, str]:
+        aliases: dict[str, str] = {}
         for raw in self._raw:
             if raw == "output.weight":
                 aliases["lm_head.weight"] = raw
@@ -1094,36 +1130,7 @@ class GGUFCheckpoint:
             except ValueError:
                 continue
             tail = ".".join(parts[2:])
-            names = {
-                "attn_norm.weight": "input_layernorm.weight",
-                "attn_qkv.weight": "linear_attn.in_proj_qkv.weight",
-                "attn_gate.weight": "linear_attn.in_proj_z.weight",
-                "attn_q.weight": "self_attn.q_proj.weight",
-                "attn_k.weight": "self_attn.k_proj.weight",
-                "attn_v.weight": "self_attn.v_proj.weight",
-                "attn_q_norm.weight": "self_attn.q_norm.weight",
-                "attn_k_norm.weight": "self_attn.k_norm.weight",
-                "attn_output.weight": "self_attn.o_proj.weight",
-                "ssm_beta.weight": "linear_attn.in_proj_b.weight",
-                "ssm_alpha.weight": "linear_attn.in_proj_a.weight",
-                "ssm_conv1d.weight": "linear_attn.conv1d.weight",
-                "ssm_a": "linear_attn.A_log",
-                "ssm_dt.bias": "linear_attn.dt_bias",
-                "ssm_norm.weight": "linear_attn.norm.weight",
-                "ssm_out.weight": "linear_attn.out_proj.weight",
-                "post_attention_norm.weight": "post_attention_layernorm.weight",
-                "ffn_norm.weight": "post_attention_layernorm.weight",
-                "ffn_gate.weight": "mlp.gate_proj.weight",
-                "ffn_up.weight": "mlp.up_proj.weight",
-                "ffn_down.weight": "mlp.down_proj.weight",
-                "nextn.eh_proj.weight": "nextn.eh_proj.weight",
-                "nextn.enorm.weight": "nextn.enorm.weight",
-                "nextn.hnorm.weight": "nextn.hnorm.weight",
-                "nextn.shared_head_norm.weight": "nextn.shared_head_norm.weight",
-                "nextn.embed_tokens.weight": "nextn.embed_tokens.weight",
-                "nextn.shared_head_head.weight": "nextn.shared_head_head.weight",
-            }
-            mapped = names.get(tail)
+            mapped = self._LAYER_TENSORS.get(tail)
             if mapped is not None:
                 aliases[f"{prefix}layers.{layer}.{mapped}"] = raw
         return aliases
