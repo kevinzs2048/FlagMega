@@ -945,17 +945,26 @@ inline bool moe_rows_reserve(int64_t T, int64_t H, int64_t F, int64_t K, int64_t
     // HVX-only scratch (act_codes/act_scales/act_sums/act_bias16/gate_tmp) to halve cDSP heap footprint!
 #if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_MOE_NO_HMX)
     const bool hmx_compact = (T > 512 && (H % 256) == 0 && (F % 256) == 0);
+#if defined(FTT_HEXAGON_W8A8_HMX) && !defined(FTT_MOE_NO_W8A8)
+#ifndef FTT_MOE_W8A8_MIN_TOKS_PER_EXP
+#define FTT_MOE_W8A8_MIN_TOKS_PER_EXP 256
+#endif
+    const bool need_w8a8_moe = hmx_compact && (T >= 64) && (T * K >= E * int64_t(FTT_MOE_W8A8_MIN_TOKS_PER_EXP));
+#else
+    const bool need_w8a8_moe = false;
+#endif
 #else
     const bool hmx_compact = false;
+    const bool need_w8a8_moe = false;
 #endif
-    const int64_t act_alloc_bytes = hmx_compact ? act_tile_bytes : (act_fp32_bytes > act_tile_bytes ? act_fp32_bytes : act_tile_bytes);
+    const int64_t act_alloc_bytes = (hmx_compact && !need_w8a8_moe) ? act_tile_bytes : (act_fp32_bytes > act_tile_bytes ? act_fp32_bytes : act_tile_bytes);
     const int64_t ox = take(T * H * 4), oxc = take(T * H * 2),
-                  oxs = hmx_compact ? -1 : take(T * H / 32 * 4),
+                  oxs = hmx_compact ? (need_w8a8_moe ? take(T * 4) : -1) : take(T * H / 32 * 4),
                   oxu = hmx_compact ? -1 : take(T * H / 32 * 4),
                   oxb = hmx_compact ? -1 : take(T * H / 16 * 4),
                   ol = take(T * E * 4), oa = take(act_alloc_bytes),
-                  oac = hmx_compact ? -1 : take(T * K * F * 2),
-                  oas = hmx_compact ? -1 : take(T * K * F / 32 * 4),
+                  oac = hmx_compact ? (need_w8a8_moe ? take(T * K * F) : -1) : take(T * K * F * 2),
+                  oas = hmx_compact ? (need_w8a8_moe ? take(T * K * 4) : -1) : take(T * K * F / 32 * 4),
                   oau = hmx_compact ? -1 : take(T * K * F / 32 * 4),
                   oab = hmx_compact ? -1 : take(T * K * F / 16 * 4),
                   ose = take(T * K * 4),
@@ -2224,16 +2233,21 @@ inline void moe_select(const float *logits, int64_t E, int K, bool normalize, in
 template <bool I8Layout>
 __attribute__((always_inline)) inline void moe_dequant_q4k_pair_hmx(
     const HVX_Vector *__restrict src, HVX_Vector *__restrict a, HVX_Vector *__restrict h,
-    HVX_Vector sa, HVX_Vector oa, HVX_Vector sh, HVX_Vector oh, HVX_Vector lut) {
-    HVX_Vector n_cur = Q6_Vb_vshuff_Vb(I8Layout ? Q6_Vh_vdeal_Vh(src[0]) : src[0]);
+    HVX_Vector sa, HVX_Vector oa, HVX_Vector sh, HVX_Vector oh, HVX_Vector lut, unsigned v_off = 0) {
+    // Prevent LLVM from fully unrolling 8x4=32 iterations into one basic block (which blew 32 HVX regs
+    // and caused 2.8 KB stack spilling + 0 hardware loops). Stagger v by worker id -> 0 VTCM bank conflicts!
+    int v = int(v_off & 7u);
+    HVX_Vector n_cur = Q6_Vb_vshuff_Vb(I8Layout ? Q6_Vh_vdeal_Vh(src[v]) : src[v]);
     HVX_VectorPair l_cur = Q6_Wh_vlut16_VbVhR_nomatch(n_cur, lut, 0);
     HVX_VectorPair w_cur = Q6_Wh_vlut16_VbVhR_nomatch(Q6_Vub_vlsr_VubR(n_cur, 4), lut, 0);
-    for (int v = 0; v < 7; ++v) {
+    #pragma clang loop unroll(disable)
+    for (int k = 0; k < 7; ++k) {
+        const int vn = (v + 1) & 7;
         const HVX_Vector f0 = Q6_V_lo_W(l_cur);
         const HVX_Vector f1 = Q6_V_hi_W(l_cur);
         const HVX_Vector f2 = Q6_V_lo_W(w_cur);
         const HVX_Vector f3 = Q6_V_hi_W(w_cur);
-        n_cur = Q6_Vb_vshuff_Vb(I8Layout ? Q6_Vh_vdeal_Vh(src[v + 1]) : src[v + 1]);
+        n_cur = Q6_Vb_vshuff_Vb(I8Layout ? Q6_Vh_vdeal_Vh(src[vn]) : src[vn]);
         l_cur = Q6_Wh_vlut16_VbVhR_nomatch(n_cur, lut, 0);
         w_cur = Q6_Wh_vlut16_VbVhR_nomatch(Q6_Vub_vlsr_VubR(n_cur, 4), lut, 0);
         const HVX_Vector p0 = Q6_Vqf16_vmpy_VhfVhf(f0, sa);
@@ -2244,27 +2258,29 @@ __attribute__((always_inline)) inline void moe_dequant_q4k_pair_hmx(
         a[2 * v + 1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(p1, oa));
         h[2 * v]     = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(p2, oh));
         h[2 * v + 1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(p3, oh));
+        v = vn;
     }
     const HVX_Vector f0 = Q6_V_lo_W(l_cur);
     const HVX_Vector f1 = Q6_V_hi_W(l_cur);
     const HVX_Vector f2 = Q6_V_lo_W(w_cur);
     const HVX_Vector f3 = Q6_V_hi_W(w_cur);
-    a[14] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f0, sa), oa));
-    a[15] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f1, sa), oa));
-    h[14] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f2, sh), oh));
-    h[15] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f3, sh), oh));
+    a[2 * v]     = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f0, sa), oa));
+    a[2 * v + 1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f1, sa), oa));
+    h[2 * v]     = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f2, sh), oh));
+    h[2 * v + 1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f3, sh), oh));
 }
 
 // Dequantize `count` Q4_K units (32 cols x 256 K each, i8 or standard layout) into `count * 8` FP16 HMX tiles.
 // Zero-spill pair kernel + vlut16 bit-exact nibble->FP16 + 128B-aligned VTCM loads (bit-exact FP16!).
 inline udma_descriptor *moe_udma_push_2d_l2(udma_ring &ring, const void *source, void *target, unsigned row_bytes,
-                                           unsigned rows, unsigned src_stride, unsigned dst_stride) {
+                                           unsigned rows, unsigned src_stride, unsigned dst_stride,
+                                           bool bypass = false) {
     if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
     udma_descriptor *descriptor = &ring.descriptors[ring.next++ % udma_ring_size];
     memset(descriptor, 0, sizeof(*descriptor));
     descriptor->desc_size = 1;
-    descriptor->src_bypass = 0;
-    descriptor->dst_bypass = 0;
+    descriptor->src_bypass = bypass ? 1 : 0;
+    descriptor->dst_bypass = bypass ? 1 : 0;
     descriptor->src = source;
     descriptor->dst = target;
     descriptor->row_size = row_bytes;
@@ -2279,7 +2295,7 @@ inline udma_descriptor *moe_udma_push_2d_l2(udma_ring &ring, const void *source,
 
 template <bool I8Layout>
 __attribute__((noinline)) inline void moe_dequant_q4k_units_hmx(const unsigned char *__restrict units, int64_t count,
-                                      unsigned char *__restrict target) {
+                                      unsigned char *__restrict target, unsigned bank_stagger = 0) {
     using fmt = kq_format<kq_encoding::q4_k>;
     alignas(128) static constexpr uint16_t k_q4_fp16_lut[64] = {
         0x0000,0x0000, 0x3c00,0x3c00, 0x4000,0x4000, 0x4200,0x4200,
@@ -2293,7 +2309,9 @@ __attribute__((noinline)) inline void moe_dequant_q4k_units_hmx(const unsigned c
     };
     const HVX_Vector lut = *reinterpret_cast<const HVX_Vector *>(k_q4_fp16_lut);
     auto *__restrict dst = reinterpret_cast<HVX_Vector *>(target);
-    for (int64_t u = 0; u < count; ++u) {
+    if (count <= 0) return;
+    int64_t u = int64_t(bank_stagger % unsigned(count));
+    for (int64_t ui = 0; ui < count; ++ui, u = (u + 1 == count ? 0 : u + 1)) {
         const unsigned char *__restrict unit = units + u * fmt::unit_bytes;
         HVX_Vector *__restrict tiles = dst + u * fmt::unit_tiles * 16;
         const HVX_Vector *__restrict hdr = reinterpret_cast<const HVX_Vector *>(unit + fmt::header);
@@ -2308,8 +2326,8 @@ __attribute__((noinline)) inline void moe_dequant_q4k_units_hmx(const unsigned c
                 s0[g] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(s0[g], d));
                 o0[g] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(o0[g], dmin));
             }
-            moe_dequant_q4k_pair_hmx<I8Layout>(reinterpret_cast<const HVX_Vector *>(unit + 0 * 1024), tiles + 0 * 16, tiles + 1 * 16, s0[0], o0[0], s0[1], o0[1], lut);
-            moe_dequant_q4k_pair_hmx<I8Layout>(reinterpret_cast<const HVX_Vector *>(unit + 1 * 1024), tiles + 2 * 16, tiles + 3 * 16, s0[2], o0[2], s0[3], o0[3], lut);
+            moe_dequant_q4k_pair_hmx<I8Layout>(reinterpret_cast<const HVX_Vector *>(unit + 0 * 1024), tiles + 0 * 16, tiles + 1 * 16, s0[0], o0[0], s0[1], o0[1], lut, bank_stagger);
+            moe_dequant_q4k_pair_hmx<I8Layout>(reinterpret_cast<const HVX_Vector *>(unit + 1 * 1024), tiles + 2 * 16, tiles + 3 * 16, s0[2], o0[2], s0[3], o0[3], lut, bank_stagger);
         }
         {
             const HVX_Vector four = Q6_Vb_vsplat_R(15), top = Q6_Vb_vsplat_R(48);
@@ -2324,8 +2342,8 @@ __attribute__((noinline)) inline void moe_dequant_q4k_units_hmx(const unsigned c
                 s1[g] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(s1[g], d));
                 o1[g] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(o1[g], dmin));
             }
-            moe_dequant_q4k_pair_hmx<I8Layout>(reinterpret_cast<const HVX_Vector *>(unit + 2 * 1024), tiles + 4 * 16, tiles + 5 * 16, s1[0], o1[0], s1[1], o1[1], lut);
-            moe_dequant_q4k_pair_hmx<I8Layout>(reinterpret_cast<const HVX_Vector *>(unit + 3 * 1024), tiles + 6 * 16, tiles + 7 * 16, s1[2], o1[2], s1[3], o1[3], lut);
+            moe_dequant_q4k_pair_hmx<I8Layout>(reinterpret_cast<const HVX_Vector *>(unit + 2 * 1024), tiles + 4 * 16, tiles + 5 * 16, s1[0], o1[0], s1[1], o1[1], lut, bank_stagger);
+            moe_dequant_q4k_pair_hmx<I8Layout>(reinterpret_cast<const HVX_Vector *>(unit + 3 * 1024), tiles + 6 * 16, tiles + 7 * 16, s1[2], o1[2], s1[3], o1[3], lut, bank_stagger);
         }
     }
 }
@@ -2374,6 +2392,19 @@ struct moe_hmx_phase_stats {
     uint64_t vtcm_us, pack_gu_us, gu_us, init_us, pack_dn_us, dn_us;
 };
 inline moe_hmx_phase_stats g_moe_hmx_stats;
+#if defined(FTT_MOE_MICRO_TRACE)
+struct moe_micro_trace_t {
+    uint64_t rtr_hmx_us, select_us, sort_us;
+    uint64_t p1_hmx_tot, p1_hmx_wprod, p1_hmx_wrslot, p1_hmx_hstore, p1_hmx_tail;
+    uint64_t p1_w_tot[8], p1_w_wcons[8], p1_w_udma[8], p1_w_deq[8], p1_w_hstore[8], p1_w_tail[8];
+    uint64_t p2_hmx_tot, p2_hmx_wprod, p2_hmx_wq, p2_hmx_flush;
+    uint64_t p2_w_tot[8], p2_w_wcons[8], p2_w_udma[8], p2_w_deq[8], p2_w_drain[8], p2_w_tail[8];
+};
+inline moe_micro_trace_t g_moe_trace;
+#define MOE_TR_PC() HAP_perf_get_pcycles()
+#else
+#define MOE_TR_PC() (0ULL)
+#endif
 
 struct moe_hmx_batch_exp {
     int32_t expert, n_rows, rt0, n_rt, g_rt0, slot_off;
@@ -2388,7 +2419,7 @@ struct alignas(64) moe_hmx_gu_slot {
     unsigned busy;
 };
 
-struct alignas(64) moe_hmx_dn_item {
+struct moe_hmx_dn_item {
     int32_t expert, panel, rt;
 };
 
@@ -2396,7 +2427,7 @@ constexpr unsigned moe_hmx_gu_ring_sz = 32;
 constexpr unsigned moe_hmx_dn_q_sz = 64;
 
 struct alignas(64) moe_hmx_dn_queue {
-    unsigned head, tail;
+    unsigned head, tail, busy;
     moe_hmx_dn_item items[moe_hmx_dn_q_sz];
 };
 
@@ -2480,8 +2511,8 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
 
         unsigned buffers = (chunk_tiles >= 64) ? 3u : 6u;
         unsigned u_inflight = (chunk_tiles >= 64 || udma_unit > 24576u) ? 4u : 6u;
-        constexpr uint32_t silu_tbl_bytes = 65536u * 4u;                                  // 256 KB exact FP32 silu(fp16) LUT
-        constexpr uint32_t silu_gbuf_bytes = ((pool_parts * 4u * 128u) + 2047u) & ~2047u; // 4 KB per-thread ping-pong gather target
+        constexpr uint32_t silu_tbl_bytes = 32768u * 2u;                                  // 64 KB FP16 sigmoid(fp16) LUT (1x vgather_ARMVh per 64 elems!)
+        constexpr uint32_t silu_gbuf_bytes = ((pool_parts * 2u * 128u) + 2047u) & ~2047u; // 2 KB per-thread ping-pong gather target
         const uint32_t ring_bytes = moe_hmx_gu_ring_sz * 2 * hmx_tile_bytes;  // 128 KB (gate + up tile pairs)
         int32_t max_e_rt_p1 = 1;
         for (int i = 0; i < n_active; ++i)
@@ -2524,32 +2555,39 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
         const uint32_t silu_tbl_off = off; off += silu_tbl_bytes;
         const uint32_t silu_gbuf_off = off;
 
-        // Precompute exact FP32 silu(float(fp16_bits)) once for all 65,536 FP16 bit patterns (bit-exact to hvx_silu_n!)
-        alignas(128) static float s_moe_fp16_silu[65536];
-        static int s_moe_fp16_silu_ready = 0;
-        if (!s_moe_fp16_silu_ready) {
-            parallel_for(65536 / 64, [](int64_t begin, int64_t end) {
-                alignas(128) int16_t lanes_b[64];
-                for (int i = 0; i < 64; ++i) lanes_b[i] = int16_t(i);
-                const HVX_Vector lanes = *reinterpret_cast<const HVX_Vector *>(lanes_b);
+        // Precompute FP16 sigmoid(float(fp16_bits & ~1)) once for all 32,768 even FP16 bit patterns (64 KB LUT -> 1x vgather_ARMVh per 64 elems!)
+        alignas(128) static uint16_t s_moe_fp16_sig_hf[32768];
+        static int s_moe_fp16_sig_ready = 0;
+        if (!s_moe_fp16_sig_ready) {
+            parallel_for(32768 / 64, [](int64_t begin, int64_t end) {
                 for (int64_t g = begin; g < end; ++g) {
-                    const HVX_Vector h = Q6_Vh_vadd_VhVh(lanes, Q6_Vh_vsplat_R(int32_t(64 * g)));
-                    const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(h);
-                    HVX_Vector v[2] = {Q6_V_lo_W(w), Q6_V_hi_W(w)};
-                    hvx_silu_n(v);
-                    const HVX_VectorPair back = Q6_W_vshuff_VVR(v[1], v[0], -4);
-                    reinterpret_cast<HVX_Vector *>(s_moe_fp16_silu + 64 * g)[0] = Q6_V_lo_W(back);
-                    reinterpret_cast<HVX_Vector *>(s_moe_fp16_silu + 64 * g)[1] = Q6_V_hi_W(back);
+                    for (int i = 0; i < 64; ++i) {
+                        const uint16_t bits = uint16_t((g * 64 + i) * 2);
+                        const int exp = (bits >> 10) & 0x1f;
+                        float sv;
+                        if (exp == 31) {
+                            sv = (bits & 0x8000u) ? 0.0f : 1.0f;
+                        } else {
+                            _Float16 h;
+                            memcpy(&h, &bits, 2);
+                            const float xf = static_cast<float>(h);
+                            sv = 1.0f / (1.0f + hexagon_libm_expf(-xf));
+                        }
+                        const _Float16 sh = static_cast<_Float16>(sv);
+                        uint16_t out_b;
+                        memcpy(&out_b, &sh, 2);
+                        s_moe_fp16_sig_hf[g * 64 + i] = out_b;
+                    }
                 }
             });
-            s_moe_fp16_silu_ready = 1;
+            s_moe_fp16_sig_ready = 1;
         }
-        // Stage 256 KB LUT into VTCM once per Phase 1 (~2 us across 8 HVX threads!)
+        // Stage 64 KB LUT into VTCM once per Phase 1 (~0.5 us across 8 HVX threads!)
         {
             HVX_Vector *const tbl_dst = reinterpret_cast<HVX_Vector *>(vtcm + silu_tbl_off);
             auto cp_lut = [&](unsigned part, unsigned parts) {
-                const HVX_Vector *src = reinterpret_cast<const HVX_Vector *>(s_moe_fp16_silu);
-                const int64_t n_v = 65536 / 32;
+                const HVX_Vector *src = reinterpret_cast<const HVX_Vector *>(s_moe_fp16_sig_hf);
+                const int64_t n_v = 32768 / 64;
                 for (int64_t i = n_v * part / parts; i < n_v * (part + 1) / parts; ++i) tbl_dst[i] = src[i];
             };
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(cp_lut) *>(o))(p, ps); }, &cp_lut);
@@ -2573,6 +2611,18 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             uint64_t tp_c0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(cvt_x) *>(o))(p, ps); }, &cvt_x);
             g_moe_hmx_stats.pack_gu_us += HAP_perf_get_time_us() - tp_c0;
+        }
+        // Flush x_hf once to DDR so pack_gu streams at 131 GB/s (src_bypass=1) instead of 30 GB/s L2-coherent UDMA!
+        bool pack_gu_bypass = false;
+        if (T >= 64) {
+            uint64_t tf0 = HAP_perf_get_time_us();
+            qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+#if defined(FTT_HEXAGON_W8A8_HMX)
+            hmx_w8a8::l2_dirty_clear_all();
+            hmx_w8a8::g_ddr_bypass_n = 0u;
+#endif
+            pack_gu_bypass = true;
+            g_moe_hmx_stats.pack_gu_us += HAP_perf_get_time_us() - tf0;
         }
 
         const bool k_p2_gu = (K > 0) && ((K & (K - 1)) == 0);
@@ -2626,7 +2676,9 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         pend_n[b] = cnt;
                         for (int i = 0; i < cnt; ++i) {
                             const uint16_t *rp = x_hf + tok_of(slots_e[r_start + i]) * H;
-                            pend[b][i] = udma_push_l2(ring, rp, stg[b] + i * H, unsigned(hf_row_bytes));
+                            pend[b][i] = pack_gu_bypass
+                                ? udma_push(ring, rp, stg[b] + i * H, unsigned(hf_row_bytes))
+                                : udma_push_l2(ring, rp, stg[b] + i * H, unsigned(hf_row_bytes));
                         }
                     };
                     for (int64_t grt = rt0; grt < rt1; ++grt) {
@@ -2728,18 +2780,22 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             moe_hmx_gu_slot rslots[moe_hmx_gu_ring_sz] = {};
             unsigned ready = 0, claim = 0, stored = 0;
 
+            const bool cp1 = (chunks_panel == 1);
+            const bool gup_pow2 = (gu_panels > 0) && ((gu_panels & (gu_panels - 1)) == 0);
+            const unsigned gup_shift = gup_pow2 ? unsigned(__builtin_ctz(unsigned(gu_panels))) : 0u;
+            const unsigned gup_mask = unsigned(gu_panels - 1);
             auto chunk_is_up = [&](int64_t g) -> bool {
-                return ((g / chunks_panel) & 1) != 0;
+                return cp1 ? ((unsigned(g) & 1u) != 0u) : (((g / chunks_panel) & 1) != 0);
             };
             auto chunk_bytes_udma = [&](int64_t g) -> uint32_t {
                 return chunk_is_up(g) ? u_udma_bytes : g_udma_bytes;
             };
             auto chunk_src = [&](int64_t g) -> const unsigned char * {
-                const int64_t ck = g % chunks_panel;
+                const int64_t ck = cp1 ? 0 : (g % chunks_panel);
                 const bool p_is_up = chunk_is_up(g);
-                const int64_t pair_idx = g / (2 * chunks_panel);
-                const int bi = b0 + int(pair_idx / gu_panels);
-                const int64_t p = pair_idx % gu_panels;
+                const uint32_t pair_idx = cp1 ? (uint32_t(g) >> 1) : uint32_t(g / (2 * chunks_panel));
+                const int bi = b0 + int(gup_pow2 ? (pair_idx >> gup_shift) : (pair_idx / uint32_t(gu_panels)));
+                const int64_t p = int64_t(gup_pow2 ? (pair_idx & gup_mask) : (pair_idx % uint32_t(gu_panels)));
                 const int64_t row = int64_t(active[bi].expert) * F + p * 32;
                 return p_is_up ? (up_stack + row * u_row + ck * u_udma_bytes)
                                : (gate_stack + row * g_row + ck * g_udma_bytes);
@@ -2753,41 +2809,39 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 const moe_hmx_gu_slot info = rslots[sl];
                 const auto *gt = reinterpret_cast<const HVX_Vector *>(vtcm + ring_off + (sl * 2 + 0) * hmx_tile_bytes);
                 const auto *ut = reinterpret_cast<const HVX_Vector *>(vtcm + ring_off + (sl * 2 + 1) * hmx_tile_bytes);
-                HVX_Vector *gbuf = reinterpret_cast<HVX_Vector *>(vtcm + silu_gbuf_off + part * 4u * 128u);
-                const HVX_Vector mask16 = Q6_V_vsplat_R(0xffff);
+                HVX_Vector *gbuf = reinterpret_cast<HVX_Vector *>(vtcm + silu_gbuf_off + part * 2u * 128u);
+                const HVX_Vector mask_even = Q6_Vh_vsplat_R(static_cast<int32_t>(0xfffeu));
                 const int32_t nr = s.expert_start[info.expert + 1] - s.expert_start[info.expert];
                 const int64_t tile_idx = int64_t(info.g_rt) * gu_panels + int64_t(info.panel);
                 float *__restrict dst_tile = reinterpret_cast<float *>(
                     reinterpret_cast<unsigned char *>(s.act) + tile_idx * hmx_tile_bytes);
                 const HVX_VectorPred q_all = hvx_pred_all_true();
-                const HVX_Vector zero = Q6_V_vzero();
-                const HVX_Vector c_hi = hvx_f32(65000.0f), c_lo = hvx_f32(-65000.0f);
+                const HVX_Vector c_hi_hf = moe_f16_splat(65000.0f), c_lo_hf = moe_f16_splat(-65000.0f);
+                const HVX_Vector lo_half_mask = Q6_V_vsplat_R(0x0000ffff);
                 const int32_t rem = nr - info.rt * 32;
                 const int n_v = rem >= 32 ? 16 : (rem > 0 ? ((rem + 1) >> 1) : 0);
                 if (n_v > 0) {
-                    // Software-pipeline VTCM vgather by 1 iteration (ping-pong gbuf[0..1] vs gbuf[2..3]) -> hides 10-cycle gather latency!
-                    // Write pre-packed FP16 HMX tiles (2 KB contiguous per tile, 2x less DDR write bandwidth, zero scatter,
-                    // zero tail zeroing in Phase 2, and direct 32 KB linear UDMA straight into VTCM in Phase 2!).
+                    // 1x Q6_vgather_ARMVh (64 KB sigmoid LUT) + pure FP16 qf16 SiLU*up -> 2.4x fewer HVX ops!
                     auto launch_gather = [&](int vi, int slot) __attribute__((always_inline)) {
-                        const HVX_Vector g_hf = gt[vi];
-                        const HVX_Vector idx0 = Q6_Vw_vasl_VwR(Q6_V_vand_VV(g_hf, mask16), 2);
-                        const HVX_Vector idx1 = Q6_Vw_vasl_VwR(Q6_Vuw_vlsr_VuwR(g_hf, 16), 2);
-                        Q6_vgather_ARMVw(gbuf + slot * 2 + 0, silu_base, silu_tbl_bytes - 1u, idx0);
-                        Q6_vgather_ARMVw(gbuf + slot * 2 + 1, silu_base, silu_tbl_bytes - 1u, idx1);
+                        const HVX_Vector idx = Q6_V_vand_VV(gt[vi], mask_even);
+                        Q6_vgather_ARMVh(gbuf + slot, silu_base, silu_tbl_bytes - 1u, idx);
                     };
+                    const int n_full = rem >= 32 ? 16 : (rem >> 1);
                     launch_gather(0, 0);
                     int cur = 0;
-                    for (int v = 0; v < n_v; ++v, cur ^= 1) {
+                    for (int v = 0; v < n_full; ++v, cur ^= 1) {
                         if (v + 1 < n_v) launch_gather(v + 1, cur ^ 1);
-                        const int32_t r0 = info.rt * 32 + 2 * v;
-                        const HVX_VectorPair u_sf = Q6_Wsf_vcvt_Vhf(ut[v]);
-                        const HVX_Vector r0_sf = Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(
-                            Q6_Vsf_vmpy_VsfVsf(gbuf[cur * 2 + 0], Q6_V_lo_W(u_sf)), c_hi), c_lo);
-                        const HVX_Vector r1_sf = (r0 + 1 < nr)
-                            ? Q6_Vsf_vmax_VsfVsf(Q6_Vsf_vmin_VsfVsf(
-                                Q6_Vsf_vmpy_VsfVsf(gbuf[cur * 2 + 1], Q6_V_hi_W(u_sf)), c_hi), c_lo)
-                            : zero;
-                        hvx_store_nt_aligned(dst_tile + v * 32, Q6_Vhf_vcvt_VsfVsf(r0_sf, r1_sf), q_all);
+                        const HVX_Vector silu_hf = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(gt[v], gbuf[cur]));
+                        const HVX_Vector prod_hf = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(silu_hf, ut[v]));
+                        const HVX_Vector res_hf = Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(prod_hf, c_lo_hf), c_hi_hf);
+                        hvx_store_nt_aligned(dst_tile + v * 32, res_hf, q_all);
+                    }
+                    if (n_full < n_v) {
+                        const HVX_Vector silu_hf = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(gt[n_full], gbuf[cur]));
+                        const HVX_Vector prod_hf = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(silu_hf, ut[n_full]));
+                        const HVX_Vector res_hf = Q6_V_vand_VV(
+                            Q6_Vhf_vmin_VhfVhf(Q6_Vhf_vmax_VhfVhf(prod_hf, c_lo_hf), c_hi_hf), lo_half_mask);
+                        hvx_store_nt_aligned(dst_tile + n_full * 32, res_hf, q_all);
                     }
                 }
                 __atomic_store_n(&rslots[sl].busy, 0u, __ATOMIC_RELEASE);
@@ -2797,6 +2851,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
 
             auto run_fn = [&](unsigned part, unsigned) {
                 if (part == 0) {
+                    const uint64_t tr_t0 = MOE_TR_PC();
                     bool hvx_locked = false;
                     if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
                     if (!hmx_lock()) __builtin_trap();
@@ -2834,28 +2889,61 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         for (int64_t p = 0; p < gu_panels; ++p) {
                             for (int64_t ck = 0; ck < chunks_panel; ++ck, ++g) {
                                 const unsigned w = unsigned(g % n_prods), idx = unsigned(g / n_prods);
-                                while (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
-                                    flush_prev_out();
-                                    release_prev_chunks();
-                                    if (!help_store(0)) hmx2_spin();
+                                if (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
+                                    const uint64_t tw0 = MOE_TR_PC();
+                                    while (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
+                                        flush_prev_out();
+                                        release_prev_chunks();
+                                        const uint64_t th0 = MOE_TR_PC();
+                                        const bool hs = help_store(0);
+#if defined(FTT_MOE_MICRO_TRACE)
+                                        if (hs) g_moe_trace.p1_hmx_hstore += MOE_TR_PC() - th0;
+#endif
+                                        if (!hs) hmx2_spin();
+                                    }
+#if defined(FTT_MOE_MICRO_TRACE)
+                                    g_moe_trace.p1_hmx_wprod += MOE_TR_PC() - tw0;
+#endif
                                 }
                                 w_gate[ck] = wt_off + (w * buffers + (idx % buffers)) * chunk_bytes;
                             }
                             for (int64_t ck = 0; ck < chunks_panel; ++ck, ++g) {
                                 const unsigned w = unsigned(g % n_prods), idx = unsigned(g / n_prods);
-                                while (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
-                                    flush_prev_out();
-                                    release_prev_chunks();
-                                    if (!help_store(0)) hmx2_spin();
+                                if (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
+                                    const uint64_t tw0 = MOE_TR_PC();
+                                    while (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
+                                        flush_prev_out();
+                                        release_prev_chunks();
+                                        const uint64_t th0 = MOE_TR_PC();
+                                        const bool hs = help_store(0);
+#if defined(FTT_MOE_MICRO_TRACE)
+                                        if (hs) g_moe_trace.p1_hmx_hstore += MOE_TR_PC() - th0;
+#endif
+                                        if (!hs) hmx2_spin();
+                                    }
+#if defined(FTT_MOE_MICRO_TRACE)
+                                    g_moe_trace.p1_hmx_wprod += MOE_TR_PC() - tw0;
+#endif
                                 }
                                 w_up[ck] = wt_off + (w * buffers + (idx % buffers)) * chunk_bytes;
                             }
                             for (int32_t rt = 0; rt < ae.n_rt; ++rt) {
                                 const unsigned sl = out_t % moe_hmx_gu_ring_sz;
                                 if (has_prev && prev_sl == sl) flush_prev_out();
-                                while (__atomic_load_n(&rslots[sl].busy, __ATOMIC_ACQUIRE)) {
-                                    flush_prev_out();
-                                    if (!help_store(0)) hmx2_spin();
+                                if (__atomic_load_n(&rslots[sl].busy, __ATOMIC_ACQUIRE)) {
+                                    const uint64_t trs0 = MOE_TR_PC();
+                                    while (__atomic_load_n(&rslots[sl].busy, __ATOMIC_ACQUIRE)) {
+                                        flush_prev_out();
+                                        const uint64_t th0 = MOE_TR_PC();
+                                        const bool hs = help_store(0);
+#if defined(FTT_MOE_MICRO_TRACE)
+                                        if (hs) g_moe_trace.p1_hmx_hstore += MOE_TR_PC() - th0;
+#endif
+                                        if (!hs) hmx2_spin();
+                                    }
+#if defined(FTT_MOE_MICRO_TRACE)
+                                    g_moe_trace.p1_hmx_wrslot += MOE_TR_PC() - trs0;
+#endif
                                 }
                                 const uint32_t x_off = act_off + uint32_t((ae.rt0 + rt) * k_tiles) * hmx_tile_bytes;
                                 hexkl_micro_hmx_acc_clear_f16();
@@ -2899,11 +2987,17 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     flush_prev_out();
                     release_prev_chunks();
                     hmx_unlock();
+                    const uint64_t tt0 = MOE_TR_PC();
                     while (__atomic_load_n(&stored, __ATOMIC_ACQUIRE) < unsigned(total_out_tasks))
                         if (!help_store(0)) hmx2_spin();
+#if defined(FTT_MOE_MICRO_TRACE)
+                    g_moe_trace.p1_hmx_tail += MOE_TR_PC() - tt0;
+                    g_moe_trace.p1_hmx_tot += MOE_TR_PC() - tr_t0;
+#endif
                     if (hvx_locked) qurt_hvx_unlock();
                     return;
                 }
+                const uint64_t tw_t0 = MOE_TR_PC();
                 const unsigned w = part - 1;
                 udma_ring &ring = g_udma_rings[part];
                 unsigned char *stage = vtcm + udma_off + w * u_inflight * udma_unit;
@@ -2915,15 +3009,32 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 }
                 for (int64_t i = 0; i < n_my; ++i) {
                     const unsigned idx = unsigned(i);
-                    while (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers)
-                        if (!help_store(part)) hmx2_spin();
+                    if (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers) {
+                        const uint64_t tc0 = MOE_TR_PC();
+                        while (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers) {
+                            const uint64_t th0 = MOE_TR_PC();
+                            const bool hs = help_store(part);
+#if defined(FTT_MOE_MICRO_TRACE)
+                            if (hs) g_moe_trace.p1_w_hstore[w] += MOE_TR_PC() - th0;
+#endif
+                            if (!hs) hmx2_spin();
+                        }
+#if defined(FTT_MOE_MICRO_TRACE)
+                        g_moe_trace.p1_w_wcons[w] += MOE_TR_PC() - tc0;
+#endif
+                    }
                     unsigned char *buf = stage + (i % u_inflight) * udma_unit;
+                    const uint64_t tu0 = MOE_TR_PC();
                     udma_wait(pend[i % u_inflight]);
+                    const uint64_t td0 = MOE_TR_PC();
+#if defined(FTT_MOE_MICRO_TRACE)
+                    g_moe_trace.p1_w_udma[w] += td0 - tu0;
+#endif
                     const int64_t gi = w + i * n_prods;
                     unsigned char *wt_dst = vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes;
                     if (!chunk_is_up(gi)) {
                         if constexpr (Fg == kq_encoding::q4_k) {
-                            moe_dequant_q4k_units_hmx<I8Layout>(buf, g_chunk_units, wt_dst);
+                            moe_dequant_q4k_units_hmx<I8Layout>(buf, g_chunk_units, wt_dst, w);
                         } else {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                             kq_dequantize_units<Fg, I8Layout>(buf, g_chunk_units, wt_dst);
@@ -2933,7 +3044,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         }
                     } else {
                         if constexpr (Fu == kq_encoding::q4_k) {
-                            moe_dequant_q4k_units_hmx<I8Layout>(buf, u_chunk_units, wt_dst);
+                            moe_dequant_q4k_units_hmx<I8Layout>(buf, u_chunk_units, wt_dst, w);
                         } else {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                             kq_dequantize_units<Fu, I8Layout>(buf, u_chunk_units, wt_dst);
@@ -2942,14 +3053,22 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
 #endif
                         }
                     }
+#if defined(FTT_MOE_MICRO_TRACE)
+                    g_moe_trace.p1_w_deq[w] += MOE_TR_PC() - td0;
+#endif
                     if (i + u_inflight < n_my) {
                         const int64_t gn = w + (i + u_inflight) * n_prods;
                         pend[i % u_inflight] = udma_push(ring, chunk_src(gn), buf, chunk_bytes_udma(gn));
                     }
                     __atomic_store_n(&prods[w].produced, idx + 1, __ATOMIC_RELEASE);
                 }
+                const uint64_t ttail0 = MOE_TR_PC();
                 while (__atomic_load_n(&stored, __ATOMIC_ACQUIRE) < unsigned(total_out_tasks))
                     if (!help_store(part)) hmx2_spin();
+#if defined(FTT_MOE_MICRO_TRACE)
+                g_moe_trace.p1_w_tail[w] += MOE_TR_PC() - ttail0;
+                g_moe_trace.p1_w_tot[w] += MOE_TR_PC() - tw_t0;
+#endif
             };
             uint64_t tgu0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(run_fn) *>(o))(p, ps); }, &run_fn);
@@ -2960,6 +3079,19 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
 
     // ============ PHASE 2: DOWN (multi-panel UDMA batching + 4-deep delayed HMX probe + VTCM-resident out_rows!) ============
     {
+        // Flush Phase 1 s.act + invalidate any stale out_rows lines once so init_out / pack_dn / copy_out
+        // all stream at 131/111 GB/s (bypass=1) instead of 30 GB/s L2-coherent UDMA!
+        bool p2_bypass = false;
+        if (T >= 64) {
+            uint64_t tf2 = HAP_perf_get_time_us();
+            qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+#if defined(FTT_HEXAGON_W8A8_HMX)
+            hmx_w8a8::l2_dirty_clear_all();
+            hmx_w8a8::g_ddr_bypass_n = 0u;
+#endif
+            p2_bypass = true;
+            g_moe_hmx_stats.pack_dn_us += HAP_perf_get_time_us() - tf2;
+        }
         using dfmt = kq_format<Fd>;
         const int64_t k_tiles = F / 32;                   // 16 for F=512
         const int64_t units_panel = F / kq_unit_k<Fd>();  // 2 for Q4_K/Q5_K, 1 for Q6_K (F=512)
@@ -2982,7 +3114,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
         unsigned buffers = def_buffers;
         unsigned u_inflight = def_u_inflight;
         unsigned dn_q_sz = def_dn_q_sz;
-        constexpr unsigned n_dn_owners = pool_parts;  // All 8 threads (incl. part 0) own disjoint panel groups -> perfect 8-way balance!
+        constexpr unsigned n_dn_owners = pool_parts;  // 8 disjoint column-group queues + lock-free dynamic stealing across all workers!
         const int64_t total_dn_groups = dn_panels / panel_batch;
         int32_t max_e_rt = 1;
         for (int i = 0; i < n_active; ++i)
@@ -3082,11 +3214,13 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     auto push_blk = [&](int64_t tb, unsigned b) {
                         const int64_t cnt = (tb + 4 <= t1) ? 4 : (t1 - tb);
                         if (n_h_slices == 1)
-                            pend[b] = udma_push_l2(ring, shared_base + tb * H, stg[b], unsigned(cnt * sh_row_bytes));
+                            pend[b] = p2_bypass
+                                ? udma_push(ring, shared_base + tb * H, stg[b], unsigned(cnt * sh_row_bytes))
+                                : udma_push_l2(ring, shared_base + tb * H, stg[b], unsigned(cnt * sh_row_bytes));
                         else
                             pend[b] = moe_udma_push_2d_l2(ring, shared_base + tb * H + col_base, stg[b],
                                                           unsigned(sh_row_bytes), unsigned(cnt),
-                                                          unsigned(H * 4), unsigned(sh_row_bytes));
+                                                          unsigned(H * 4), unsigned(sh_row_bytes), p2_bypass);
                     };
                     push_blk(t0, 0);
                     unsigned b = 0;
@@ -3161,11 +3295,13 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     const unsigned char *src = batch_act_src + size_t(grt) * size_t(rt_bytes);
                     unsigned char *dst = vtcm + act_off + size_t(grt) * size_t(rt_bytes);
                     if (rt_bytes <= 0xffffu)
-                        return udma_push_l2(ring, src, dst, unsigned(rt_bytes));
+                        return p2_bypass ? udma_push(ring, src, dst, unsigned(rt_bytes))
+                                         : udma_push_l2(ring, src, dst, unsigned(rt_bytes));
                     udma_descriptor *last = nullptr;
                     for (uint64_t off_b = 0; off_b < rt_bytes; off_b += 32768u) {
                         const uint64_t sz = (rt_bytes - off_b < 32768u) ? (rt_bytes - off_b) : 32768u;
-                        last = udma_push_l2(ring, src + off_b, dst + off_b, unsigned(sz));
+                        last = p2_bypass ? udma_push(ring, src + off_b, dst + off_b, unsigned(sz))
+                                         : udma_push_l2(ring, src + off_b, dst + off_b, unsigned(sz));
                     }
                     return last;
                 };
@@ -3260,11 +3396,15 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             moe_hmx_dn_queue queues[n_dn_owners] = {};
             unsigned hmx_done = 0;
 
+            const bool dn_cp1 = (chunks_panel == 1);
+            const bool dng_pow2 = (dn_groups > 0) && ((dn_groups & (dn_groups - 1)) == 0);
+            const unsigned dng_shift = dng_pow2 ? unsigned(__builtin_ctz(unsigned(dn_groups))) : 0u;
+            const unsigned dng_mask = unsigned(dn_groups - 1);
             auto chunk_src = [&](int64_t g) -> const unsigned char * {
-                const int64_t ck = g % chunks_panel;
-                const int64_t grp = g / chunks_panel;
-                const int bi = b0 + int(grp / dn_groups);
-                const int64_t p = (grp_start + (grp % dn_groups)) * panel_batch;
+                const int64_t ck = dn_cp1 ? 0 : (g % chunks_panel);
+                const uint32_t grp = dn_cp1 ? uint32_t(g) : uint32_t(g / chunks_panel);
+                const int bi = b0 + int(dng_pow2 ? (grp >> dng_shift) : (grp / uint32_t(dn_groups)));
+                const int64_t p = (grp_start + int64_t(dng_pow2 ? (grp & dng_mask) : (grp % uint32_t(dn_groups)))) * panel_batch;
                 return down_stack + (int64_t(active[bi].expert) * H + p * 32) * down_row + ck * udma_unit;
             };
 
@@ -3474,8 +3614,29 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 return true;
             };
 
+            auto drain_any = [&](unsigned pref) -> bool {
+                for (unsigned k = 0; k < n_dn_owners; ++k) {
+                    const unsigned qi = (pref + k) % n_dn_owners;
+                    moe_hmx_dn_queue &q = queues[qi];
+                    if (__atomic_load_n(&q.tail, __ATOMIC_ACQUIRE) >= __atomic_load_n(&q.head, __ATOMIC_ACQUIRE)) continue;
+                    unsigned zero_u = 0u;
+                    if (!__atomic_compare_exchange_n(&q.busy, &zero_u, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) continue;
+                    const bool did = drain_one(qi);
+                    __atomic_store_n(&q.busy, 0u, __ATOMIC_RELEASE);
+                    if (did) return true;
+                }
+                return false;
+            };
+            auto any_q_pending = [&]() -> bool {
+                for (unsigned qi = 0; qi < n_dn_owners; ++qi)
+                    if (__atomic_load_n(&queues[qi].tail, __ATOMIC_ACQUIRE) < __atomic_load_n(&queues[qi].head, __ATOMIC_ACQUIRE))
+                        return true;
+                return false;
+            };
+
             auto run_fn = [&](unsigned part, unsigned) {
                 if (part == 0) {
+                    const uint64_t tr_t0 = MOE_TR_PC();
                     bool hvx_locked = false;
                     if (qurt_hvx_get_lock_val() != QURT_HVX_LOCKED) hvx_locked = !qurt_hvx_lock(QURT_HVX_MODE_128B);
                     if (!hmx_lock()) __builtin_trap();
@@ -3510,9 +3671,15 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                             const int64_t g0_cur = g;
                             for (int64_t ck = 0; ck < chunks_panel; ++ck, ++g) {
                                 const unsigned w = unsigned(g % n_prods), idx = unsigned(g / n_prods);
-                                while (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
-                                    if (pf_tail < pf_head) pop_one_dn();
-                                    else if (!drain_one(n_prods)) hmx2_spin();
+                                if (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
+                                    const uint64_t tw0 = MOE_TR_PC();
+                                    while (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
+                                        if (pf_tail < pf_head) pop_one_dn();
+                                        else hmx2_spin();
+                                    }
+#if defined(FTT_MOE_MICRO_TRACE)
+                                    g_moe_trace.p2_hmx_wprod += MOE_TR_PC() - tw0;
+#endif
                                 }
                                 w_off[ck] = wt_off + (w * buffers + (idx % buffers)) * chunk_bytes;
                             }
@@ -3523,10 +3690,14 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                             for (int32_t rt = 0; rt < ae.n_rt; ++rt) {
                                 const unsigned head = local_head[ow];
                                 if (head - __atomic_load_n(&q.tail, __ATOMIC_ACQUIRE) >= q_cap) {
+                                    const uint64_t tq0 = MOE_TR_PC();
                                     drain_all_dn();
                                     while (head - __atomic_load_n(&q.tail, __ATOMIC_ACQUIRE) >= q_cap) {
-                                        if (!drain_one(n_prods)) hmx2_spin();
+                                        hmx2_spin();
                                     }
+#if defined(FTT_MOE_MICRO_TRACE)
+                                    g_moe_trace.p2_hmx_wq += MOE_TR_PC() - tq0;
+#endif
                                 }
                                 const unsigned sl = head % q_cap;
                                 const uint32_t x_off = act_off + uint32_t((ae.rt0 + rt) * k_tiles) * hmx_tile_bytes;
@@ -3550,13 +3721,18 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                             }
                         }
                     }
+                    const uint64_t tf0 = MOE_TR_PC();
                     drain_all_dn();
                     hmx_unlock();
                     __atomic_store_n(&hmx_done, 1u, __ATOMIC_RELEASE);
-                    while (drain_one(n_prods)) {}
+#if defined(FTT_MOE_MICRO_TRACE)
+                    g_moe_trace.p2_hmx_flush += MOE_TR_PC() - tf0;
+                    g_moe_trace.p2_hmx_tot += MOE_TR_PC() - tr_t0;
+#endif
                     if (hvx_locked) qurt_hvx_unlock();
                     return;
                 }
+                const uint64_t tw_t0 = MOE_TR_PC();
                 const unsigned w = part - 1;
                 udma_ring &ring = g_udma_rings[part];
                 unsigned char *stage = vtcm + udma_off + w * u_inflight * udma_unit;
@@ -3566,29 +3742,59 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     pend[i] = udma_push(ring, chunk_src(w + i * n_prods), stage + i * udma_unit, udma_unit);
                 for (int64_t i = 0; i < n_my; ++i) {
                     const unsigned idx = unsigned(i);
-                    while (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers)
-                        if (!drain_one(w)) hmx2_spin();
+                    if (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers) {
+                        const uint64_t tc0 = MOE_TR_PC();
+                        while (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers) {
+                            const uint64_t td1 = MOE_TR_PC();
+                            const bool dr = drain_any(w);
+#if defined(FTT_MOE_MICRO_TRACE)
+                            if (dr) g_moe_trace.p2_w_drain[w] += MOE_TR_PC() - td1;
+#endif
+                            if (!dr) hmx2_spin();
+                        }
+#if defined(FTT_MOE_MICRO_TRACE)
+                        g_moe_trace.p2_w_wcons[w] += MOE_TR_PC() - tc0;
+#endif
+                    }
                     unsigned char *buf = stage + (i % u_inflight) * udma_unit;
+                    const uint64_t tu0 = MOE_TR_PC();
                     udma_wait(pend[i % u_inflight]);
+                    const uint64_t td0 = MOE_TR_PC();
+#if defined(FTT_MOE_MICRO_TRACE)
+                    g_moe_trace.p2_w_udma[w] += td0 - tu0;
+#endif
                     if constexpr (Fd == kq_encoding::q4_k) {
                         moe_dequant_q4k_units_hmx<I8Layout>(
-                            buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes);
+                            buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes, w);
                     } else {
 #if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                         kq_dequantize_units<Fd, I8Layout>(
-                            buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes);
+                            buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes, w);
 #else
                         kq_dequantize_units<Fd, false>(
-                            buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes);
+                            buf, batch_units, vtcm + wt_off + (w * buffers + (idx % buffers)) * chunk_bytes, w);
 #endif
                     }
+#if defined(FTT_MOE_MICRO_TRACE)
+                    g_moe_trace.p2_w_deq[w] += MOE_TR_PC() - td0;
+#endif
                     if (i + u_inflight < n_my)
                         pend[i % u_inflight] = udma_push(ring, chunk_src(w + (i + u_inflight) * n_prods), buf, udma_unit);
                     __atomic_store_n(&prods[w].produced, idx + 1, __ATOMIC_RELEASE);
                 }
-                while (!__atomic_load_n(&hmx_done, __ATOMIC_ACQUIRE)
-                       || queues[w].tail < __atomic_load_n(&queues[w].head, __ATOMIC_ACQUIRE))
-                    if (!drain_one(w)) hmx2_spin();
+                const uint64_t ttail0 = MOE_TR_PC();
+                while (!__atomic_load_n(&hmx_done, __ATOMIC_ACQUIRE) || any_q_pending()) {
+                    const uint64_t td1 = MOE_TR_PC();
+                    const bool dr = drain_any(w);
+#if defined(FTT_MOE_MICRO_TRACE)
+                    if (dr) g_moe_trace.p2_w_drain[w] += MOE_TR_PC() - td1;
+#endif
+                    if (!dr) hmx2_spin();
+                }
+#if defined(FTT_MOE_MICRO_TRACE)
+                g_moe_trace.p2_w_tail[w] += MOE_TR_PC() - ttail0;
+                g_moe_trace.p2_w_tot[w] += MOE_TR_PC() - tw_t0;
+#endif
             };
             uint64_t tdn0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(run_fn) *>(o))(p, ps); }, &run_fn);
@@ -3609,7 +3815,9 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     for (int64_t t = t0; t < t1; t += 4) {
                         const int64_t cnt = (t + 4 <= t1) ? 4 : (t1 - t);
                         if (pushed >= 4) udma_wait(pend[pushed & 3]);
-                        pend[pushed & 3] = udma_push_l2(ring, out_vtcm + t * H, out_rows[0] + t * H, unsigned(cnt * rbytes));
+                        pend[pushed & 3] = p2_bypass
+                            ? udma_push(ring, out_vtcm + t * H, out_rows[0] + t * H, unsigned(cnt * rbytes))
+                            : udma_push_l2(ring, out_vtcm + t * H, out_rows[0] + t * H, unsigned(cnt * rbytes));
                         ++pushed;
                     }
                     for (int64_t i = (pushed > 4 ? pushed - 4 : 0); i < pushed; ++i)
@@ -3627,7 +3835,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         if (pushed >= 4) udma_wait(pend[pushed & 3]);
                         pend[pushed & 3] = moe_udma_push_2d_l2(ring, out_vtcm + t * slice_H, out_rows[0] + t * H + col_base,
                                                               unsigned(srbytes), unsigned(cnt),
-                                                              unsigned(srbytes), unsigned(hrbytes));
+                                                              unsigned(srbytes), unsigned(hrbytes), p2_bypass);
                         ++pushed;
                     }
                     for (int64_t i = (pushed > 4 ? pushed - 4 : 0); i < pushed; ++i)
@@ -3651,6 +3859,13 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             g_moe_hmx_stats.init_us += HAP_perf_get_time_us() - tc0;
         }
         }
+#if defined(FTT_HEXAGON_W8A8_HMX)
+        if (out_in_vtcm && p2_bypass && (contig_out || contig_out_any)) {
+            hmx_w8a8::ddr_bypass_mark_clean(out_rows[0], uint64_t(T) * uint64_t(H) * sizeof(float));
+        } else if (out_rows[0]) {
+            hmx_w8a8::ddr_bypass_drop_overlap(out_rows[0], uint64_t(T) * uint64_t(H) * sizeof(float));
+        }
+#endif
     }
 
     release_vtcm();
@@ -3828,6 +4043,7 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
     }
     if (H > 4096 || F > 4096) { release_vtcm(); return false; }
 
+    g_moe_hmx_stats = {};
     const uint32_t cm_rng = hmx_w8a8::out_cm_range();
     const uint32_t cvt_p_hi = hmx_w8a8::cvt_ctrl(0, 0, 1);
     const uint32_t cvt_p_lo = hmx_w8a8::cvt_ctrl(1, 1, 0);
@@ -3893,7 +4109,9 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                     moe_w8a8_quantize_row_u8<fwht_gu>(x_base + t * H, work, x_u8 + t * H, x_da[t], H);
                 }
             };
+            uint64_t tq0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(quant_x) *>(o))(p, ps); }, &quant_x);
+            g_moe_hmx_stats.pack_gu_us += HAP_perf_get_time_us() - tq0;
         }
 
         const bool k_pow2 = (K & (K - 1)) == 0;
@@ -4231,12 +4449,14 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                 while (__atomic_load_n(&stored, __ATOMIC_ACQUIRE) < unsigned(total_out_tasks))
                     if (!help_store()) hmx2_spin();
             };
+            uint64_t tgu0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(run_fn) *>(o))(p, ps); }, &run_fn);
+            g_moe_hmx_stats.gu_us += HAP_perf_get_time_us() - tgu0;
             b0 = b1;
         }
     }
 
-    // ============ PHASE 2: DOWN (64x64 INT8 HMX + VTCM-resident FP32 out_vtcm accumulator) ============
+    // ============ PHASE 2: DOWN (64x64 INT8 HMX + H-sliced VTCM-resident FP32 out_vtcm accumulator) ============
     {
         using dfmt = kq_format<Fd>;
         const uint32_t k_tiles = uint32_t(F / 32);
@@ -4261,10 +4481,19 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
         const uint32_t udma_bytes = n_prods * u_inflight * udma_unit;          // 280-392 KB
         const uint32_t rt_act_bytes = k_tiles * hmx_w8a8::ACT_TILE_BYTES;      // 32 KB per 64-row tile!
 
-        const uint32_t out_vtcm_need = (uint32_t(T * H * 4) + 2047u) & ~2047u;
         const uint32_t non_act_base = q_bytes + wt_bytes + udma_bytes + 4096u;
-        const bool out_in_vtcm = (non_act_base + out_vtcm_need + 4u * rt_act_bytes <= hmx_vtcm_bytes);
-        const uint32_t out_vtcm_bytes = out_in_vtcm ? out_vtcm_need : 0u;
+        int64_t n_h_slices = 1;
+        bool out_in_vtcm = false;
+        uint32_t out_vtcm_bytes = 0u;
+        for (int64_t ns = 1; ns <= 4 && !out_in_vtcm; ns <<= 1) {
+            if (ns > 1 && (dn_pairs % ns) != 0) continue;
+            const uint32_t sob = (uint32_t(T * (H / ns) * 4) + 2047u) & ~2047u;
+            if (non_act_base + sob + 16u * rt_act_bytes <= hmx_vtcm_bytes) {
+                n_h_slices = ns;
+                out_vtcm_bytes = sob;
+                out_in_vtcm = true;
+            }
+        }
         const uint32_t fixed_non_act = non_act_base + out_vtcm_bytes;
         if (fixed_non_act + rt_act_bytes > hmx_vtcm_bytes) {
             release_vtcm();
@@ -4283,41 +4512,69 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
         off = (off + 2047u) & ~2047u;
         const uint32_t udma_off = off;
         float *const out_vtcm = out_in_vtcm ? reinterpret_cast<float *>(vtcm + out_off) : nullptr;
+        const int64_t slice_pairs = dn_pairs / n_h_slices;
+        const int64_t slice_H = H / n_h_slices;
+        bool contig_out_any = out_in_vtcm && (T >= 64) && (uint64_t(H) * 4ull <= 0xffffu);
+        if (contig_out_any) {
+            for (int64_t t = 1; t < T; ++t) {
+                if (out_rows[t] != out_rows[0] + t * H) { contig_out_any = false; break; }
+            }
+        }
+        const bool contig_out = contig_out_any && (n_h_slices == 1) && (uint64_t(H) * 4ull * 4ull <= 0xffffu);
 
-        // Quantize all T*K rows of s.act -> s.act_codes (uint8[T*K*F]) + s.act_scales (float[T*K]),
-        // AND initialize out_vtcm (or out_rows) with shared_weight * shared_in!
+        // Quantize all T*K rows of s.act -> s.act_codes (uint8[T*K*F]) + s.act_scales (float[T*K]) ONCE!
         uint8_t *const act_u8 = reinterpret_cast<uint8_t *>(s.act_codes);
         float *const act_da = s.act_scales;
         {
-            const float *const sb = s.shared_in();
             const int64_t total_slots = T * K;
-            const int nv_h = int(H / 32);
-            auto init_and_q = [&](unsigned part, unsigned parts) {
+            auto quant_act = [&](unsigned part, unsigned parts) {
                 const int64_t sl0 = total_slots * part / parts, sl1 = total_slots * (part + 1) / parts;
                 for (int64_t sl = sl0; sl < sl1; ++sl) {
                     float *row = s.act + sl * F;
                     moe_w8a8_quantize_row_u8<fwht_dn>(row, row, act_u8 + sl * F, act_da[sl], F);
                 }
-                const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
-                for (int64_t t = t0; t < t1; ++t) {
-                    const HVX_Vector ws = hvx_splat_sf(s.shared_weight[t]);
-                    const HVX_UVector *src = reinterpret_cast<const HVX_UVector *>(sb + t * H);
-                    if (out_in_vtcm) {
-                        HVX_Vector *dst = reinterpret_cast<HVX_Vector *>(out_vtcm + t * H);
-                        for (int i = 0; i < nv_h; ++i) dst[i] = Q6_Vsf_vmpy_VsfVsf(ws, src[i]);
-                    } else {
-                        float *dst = out_rows[t];
-                        for (int i = 0; i < nv_h; ++i)
-                            *reinterpret_cast<HVX_UVector *>(dst + i * 32) = Q6_Vsf_vmpy_VsfVsf(ws, src[i]);
-                    }
-                }
             };
-            parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(init_and_q) *>(o))(p, ps); }, &init_and_q);
+            uint64_t tqa0 = HAP_perf_get_time_us();
+            parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(quant_act) *>(o))(p, ps); }, &quant_act);
+            g_moe_hmx_stats.pack_dn_us += HAP_perf_get_time_us() - tqa0;
+        }
+        bool p2_bypass = false;
+        if (T >= 64) {
+            qurt_mem_cache_clean(0, 0, QURT_MEM_CACHE_FLUSH_INVALIDATE_ALL, QURT_MEM_DCACHE);
+            hmx_w8a8::l2_dirty_clear_all();
+            hmx_w8a8::g_ddr_bypass_n = 0u;
+            p2_bypass = true;
         }
 
         const bool k_pow2 = (K & (K - 1)) == 0;
         const int k_shift = k_pow2 ? __builtin_ctz(K) : 0;
         auto slot_tok = [&](int32_t sl) -> int64_t { return k_pow2 ? (int64_t(sl) >> k_shift) : (int64_t(sl) / K); };
+
+        for (int64_t hs = 0; hs < n_h_slices; ++hs) {
+            const int64_t pair_start = hs * slice_pairs;
+            const int64_t col_base = hs * slice_H;
+            {
+                const float *const sb = s.shared_in();
+                const int nv_h = int(slice_H / 32);
+                auto init_out = [&](unsigned part, unsigned parts) {
+                    const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
+                    for (int64_t t = t0; t < t1; ++t) {
+                        const HVX_Vector ws = hvx_splat_sf(s.shared_weight[t]);
+                        const HVX_UVector *src = reinterpret_cast<const HVX_UVector *>(sb + t * H + col_base);
+                        if (out_in_vtcm) {
+                            HVX_Vector *dst = reinterpret_cast<HVX_Vector *>(out_vtcm + t * slice_H);
+                            for (int i = 0; i < nv_h; ++i) dst[i] = Q6_Vsf_vmpy_VsfVsf(ws, src[i]);
+                        } else {
+                            float *dst = out_rows[t] + col_base;
+                            for (int i = 0; i < nv_h; ++i)
+                                *reinterpret_cast<HVX_UVector *>(dst + i * 32) = Q6_Vsf_vmpy_VsfVsf(ws, src[i]);
+                        }
+                    }
+                };
+                uint64_t ti0 = HAP_perf_get_time_us();
+                parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(init_out) *>(o))(p, ps); }, &init_out);
+                g_moe_hmx_stats.init_us += HAP_perf_get_time_us() - ti0;
+            }
 
         for (int b0 = 0; b0 < n_active; ) {
             int b1 = b0, batch_rt = 0;
@@ -4328,7 +4585,7 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
             }
             if (batch_rt > max_batch_rt) { release_vtcm(); return false; }
             const int n_exp_b = b1 - b0;
-            const int64_t total_items = int64_t(n_exp_b) * dn_pairs;
+            const int64_t total_items = int64_t(n_exp_b) * slice_pairs;
 
             // Step 2a: Pack 64-row CM uint8 tiles of s.act into VTCM
             auto pack_dn = [&](unsigned part, unsigned parts) {
@@ -4361,7 +4618,9 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                     }
                 }
             };
+            uint64_t tp0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(pack_dn) *>(o))(p, ps); }, &pack_dn);
+            g_moe_hmx_stats.pack_dn_us += HAP_perf_get_time_us() - tp0;
 
             // Step 2b: Producer-consumer 64x64 INT8 HMX Down with disjoint per-worker pair ownership!
             moe_hmx_prod_state prods[n_prods] = {};
@@ -4369,8 +4628,8 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
             unsigned hmx_done = 0;
 
             auto item_src = [&](int64_t g) -> const unsigned char * {
-                const int bi = b0 + int(g / dn_pairs);
-                const int64_t p = g % dn_pairs;
+                const int bi = b0 + int(g / slice_pairs);
+                const int64_t p = pair_start + (g % slice_pairs);
                 return down_stack + (int64_t(active[bi].expert) * H + p * 64) * down_row;
             };
 
@@ -4414,11 +4673,12 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                         const HVX_Vector v3 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(p23)), Q6_Vsf_vmpy_VsfVsf(dw, d3));
                         const int64_t col_off = int64_t(it.pair_p * 2 + int32_t(sub)) * 32;
                         if (out_in_vtcm) {
-                            auto *o0 = reinterpret_cast<HVX_Vector *>(out_vtcm + t0 * H + col_off);
+                            const int64_t col_vtcm = col_off - col_base;
+                            auto *o0 = reinterpret_cast<HVX_Vector *>(out_vtcm + t0 * slice_H + col_vtcm);
                             *o0 = Q6_Vsf_vadd_VsfVsf(*o0, v0);
-                            if (nv > 1) { auto *o1 = reinterpret_cast<HVX_Vector *>(out_vtcm + t1 * H + col_off); *o1 = Q6_Vsf_vadd_VsfVsf(*o1, v1); }
-                            if (nv > 2) { auto *o2 = reinterpret_cast<HVX_Vector *>(out_vtcm + t2 * H + col_off); *o2 = Q6_Vsf_vadd_VsfVsf(*o2, v2); }
-                            if (nv > 3) { auto *o3 = reinterpret_cast<HVX_Vector *>(out_vtcm + t3 * H + col_off); *o3 = Q6_Vsf_vadd_VsfVsf(*o3, v3); }
+                            if (nv > 1) { auto *o1 = reinterpret_cast<HVX_Vector *>(out_vtcm + t1 * slice_H + col_vtcm); *o1 = Q6_Vsf_vadd_VsfVsf(*o1, v1); }
+                            if (nv > 2) { auto *o2 = reinterpret_cast<HVX_Vector *>(out_vtcm + t2 * slice_H + col_vtcm); *o2 = Q6_Vsf_vadd_VsfVsf(*o2, v2); }
+                            if (nv > 3) { auto *o3 = reinterpret_cast<HVX_Vector *>(out_vtcm + t3 * slice_H + col_vtcm); *o3 = Q6_Vsf_vadd_VsfVsf(*o3, v3); }
                         } else {
                             auto *o0 = reinterpret_cast<HVX_UVector *>(out_rows[t0] + col_off);
                             *o0 = Q6_Vsf_vadd_VsfVsf(*o0, v0);
@@ -4462,7 +4722,8 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                     int64_t g = 0;
                     for (int bi = b0; bi < b1; ++bi) {
                         const auto &ae = active[bi];
-                        for (int64_t p = 0; p < dn_pairs; ++p, ++g) {
+                        for (int64_t lp = 0; lp < slice_pairs; ++lp, ++g) {
+                            const int64_t p = pair_start + lp;
                             const unsigned w = unsigned(g % n_prods), idx = unsigned(g / n_prods);
                             while (__atomic_load_n(&prods[w].produced, __ATOMIC_ACQUIRE) <= idx) {
                                 if (pf_tail < pf_head) pop_one();
@@ -4471,7 +4732,7 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                             const uint8_t *wt_slot = vtcm + wt_off + size_t(w * buffers + (idx % buffers)) * slot_wt_stride;
                             const uint8_t *bias_p = wt_slot + pair_wt_bytes;
                             const uint8_t *dw_src = bias_p + pair_bias_bytes;
-                            const unsigned ow = unsigned(p % n_dn_owners);
+                            const unsigned ow = unsigned(lp % n_dn_owners);
                             moe_w8_dn_queue &q = queues[ow];
                             hmx_w8a8::load_bias_bank(bias_p + 0 * hmx_w8a8::BIAS_BANK_BYTES, 0);
                             hmx_w8a8::load_bias_bank(bias_p + 1 * hmx_w8a8::BIAS_BANK_BYTES, 1);
@@ -4560,18 +4821,14 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                        || queues[w].tail < __atomic_load_n(&queues[w].head, __ATOMIC_ACQUIRE))
                     if (!drain_one(w)) hmx2_spin();
             };
+            uint64_t tdn0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(run_fn) *>(o))(p, ps); }, &run_fn);
+            g_moe_hmx_stats.dn_us += HAP_perf_get_time_us() - tdn0;
             b0 = b1;
         }
 
-        // Stream final FP32 outputs from VTCM -> out_rows (same L2-coherent UDMA/HVX writeback as FP16 MoE)
+        // Stream final FP32 slice outputs from VTCM -> out_rows (bypass=1 UDMA when contiguous!)
         if (out_in_vtcm) {
-            bool contig_out = (T >= 64) && (uint64_t(H) * 4ull * 4ull <= 0xffffu);
-            if (contig_out) {
-                for (int64_t t = 1; t < T; ++t) {
-                    if (out_rows[t] != out_rows[0] + t * H) { contig_out = false; break; }
-                }
-            }
             auto copy_out = [&](unsigned part, unsigned parts) {
                 const int64_t t0 = T * part / parts, t1 = T * (part + 1) / parts;
                 if (t0 >= t1) return;
@@ -4583,17 +4840,37 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                     for (int64_t t = t0; t < t1; t += 4) {
                         const int64_t cnt = (t + 4 <= t1) ? 4 : (t1 - t);
                         if (pushed >= 4) udma_wait(pend[pushed & 3]);
-                        pend[pushed & 3] = udma_push_l2(ring, out_vtcm + t * H, out_rows[0] + t * H, unsigned(cnt * rbytes));
+                        pend[pushed & 3] = p2_bypass
+                            ? udma_push(ring, out_vtcm + t * H, out_rows[0] + t * H, unsigned(cnt * rbytes))
+                            : udma_push_l2(ring, out_vtcm + t * H, out_rows[0] + t * H, unsigned(cnt * rbytes));
                         ++pushed;
                     }
                     for (int64_t i = (pushed > 4 ? pushed - 4 : 0); i < pushed; ++i)
                         udma_wait(pend[i & 3]);
                     return;
                 }
-                const int nv = int(H / 32);
+                if (contig_out_any) {
+                    const uint64_t srbytes = uint64_t(slice_H) * 4ull;
+                    const uint64_t hrbytes = uint64_t(H) * 4ull;
+                    udma_ring &ring = g_udma_rings[part];
+                    udma_descriptor *pend[4] = {};
+                    int64_t pushed = 0;
+                    for (int64_t t = t0; t < t1; t += 4) {
+                        const int64_t cnt = (t + 4 <= t1) ? 4 : (t1 - t);
+                        if (pushed >= 4) udma_wait(pend[pushed & 3]);
+                        pend[pushed & 3] = moe_udma_push_2d_l2(ring, out_vtcm + t * slice_H, out_rows[0] + t * H + col_base,
+                                                              unsigned(srbytes), unsigned(cnt),
+                                                              unsigned(srbytes), unsigned(hrbytes), p2_bypass);
+                        ++pushed;
+                    }
+                    for (int64_t i = (pushed > 4 ? pushed - 4 : 0); i < pushed; ++i)
+                        udma_wait(pend[i & 3]);
+                    return;
+                }
+                const int nv = int(slice_H / 32);
                 for (int64_t t = t0; t < t1; ++t) {
-                    const HVX_Vector *__restrict src = reinterpret_cast<const HVX_Vector *>(out_vtcm + t * H);
-                    float *__restrict dst = out_rows[t];
+                    const HVX_Vector *__restrict src = reinterpret_cast<const HVX_Vector *>(out_vtcm + t * slice_H);
+                    float *__restrict dst = out_rows[t] + col_base;
                     if (!(reinterpret_cast<uintptr_t>(dst) & 127)) {
                         HVX_Vector *__restrict d = reinterpret_cast<HVX_Vector *>(dst);
                         for (int i = 0; i < nv; ++i) d[i] = src[i];
@@ -4602,7 +4879,15 @@ __attribute__((noinline)) inline bool moe_hmx_w8a8_prefill(
                     }
                 }
             };
+            uint64_t tc0 = HAP_perf_get_time_us();
             parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(copy_out) *>(o))(p, ps); }, &copy_out);
+            g_moe_hmx_stats.init_us += HAP_perf_get_time_us() - tc0;
+        }
+        }
+        if (out_in_vtcm && p2_bypass && (contig_out || contig_out_any)) {
+            hmx_w8a8::ddr_bypass_mark_clean(out_rows[0], uint64_t(T) * uint64_t(H) * sizeof(float));
+        } else if (out_rows[0]) {
+            hmx_w8a8::ddr_bypass_drop_overlap(out_rows[0], uint64_t(T) * uint64_t(H) * sizeof(float));
         }
     }
 
@@ -4713,11 +4998,18 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         if (!vtcm) __builtin_trap();
     }
     // Router logits of every row: VTCM-resident exact IEEE FP32 HVX (fuses shared_gate dot!), else streaming FP32 HVX.
+#if defined(FTT_MOE_MICRO_TRACE)
+    const uint64_t tr_r0 = HAP_perf_get_time_us();
+#endif
     const bool router_vtcm_ok = hmx_vtcm && moe_rows_router_vtcm_fp32(router, T, H, E, hmx_vtcm, shared_gate);
     if (!router_vtcm_ok) {
         moe_rows_router_job rj{router, T, H, E, vtcm};
         parallel_parts(moe_rows_router_part, &rj);
     }
+#if defined(FTT_MOE_MICRO_TRACE)
+    const uint64_t tr_r1 = HAP_perf_get_time_us();
+    g_moe_trace.rtr_hmx_us = tr_r1 - tr_r0;
+#endif
     struct rows_job {
         int64_t t, h, e;
         int k;
@@ -4755,6 +5047,10 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
             }
         }
     }, &qj);
+#if defined(FTT_MOE_MICRO_TRACE)
+    const uint64_t tr_r2 = HAP_perf_get_time_us();
+    g_moe_trace.select_us = tr_r2 - tr_r1;
+#endif
     // Group slots (row * K + k) by expert (counting sort, rows ascending).
     for (int64_t e = 0; e <= E; ++e) s.expert_start[e] = 0;
     for (int64_t sl = 0; sl < T * K; ++sl) ++s.expert_start[s.slot_expert[sl] + 1];
@@ -4764,6 +5060,9 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
         for (int64_t e = 0; e < E; ++e) fill[e] = s.expert_start[e];
         for (int64_t sl = 0; sl < T * K; ++sl) s.expert_slots[fill[s.slot_expert[sl]]++] = int32_t(sl);
     }
+#if defined(FTT_MOE_MICRO_TRACE)
+    g_moe_trace.sort_us = HAP_perf_get_time_us() - tr_r2;
+#endif
 #if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_MOE_NO_HMX)
     if (hmx_vtcm) {
 #if defined(FTT_HEXAGON_Q4K_VRMPY)

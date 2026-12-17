@@ -1421,16 +1421,22 @@ __attribute__((noinline)) inline void kq_dequant_q4k_pair_hmx(
 }
 
 // Zero-spill Q6_K half-pair (4 nibbles, 2 qh vectors -> 8+8 FP16 vectors) with halved qh loads & native qf16.
-template <bool I8Layout = false>
-__attribute__((noinline)) inline void kq_dequant_q6k_half_hmx(
-    const HVX_UVector *__restrict ql, const HVX_UVector *__restrict qh,
+// always_inline avoids Hexagon ABI HVX-param stack spills (was 24 vmem(r29) spills/unit!); caller keeps t-loop rolled.
+template <bool I8Layout = false, bool Aligned = false>
+__attribute__((always_inline)) inline void kq_dequant_q6k_half_hmx(
+    const unsigned char *__restrict ql_b, const unsigned char *__restrict qh_b,
     HVX_Vector *__restrict a, HVX_Vector *__restrict h, HVX_Vector sa, HVX_Vector sb) {
     const HVX_Vector m15 = Q6_Vb_vsplat_R(15);
     const HVX_Vector m48 = Q6_Vb_vsplat_R(48);
     const HVX_Vector c32 = Q6_Vb_vsplat_R(32);
+    auto ld = [](const unsigned char *p, int idx) __attribute__((always_inline)) -> HVX_Vector {
+        if constexpr (Aligned) return reinterpret_cast<const HVX_Vector *>(p)[idx];
+        else return reinterpret_cast<const HVX_UVector *>(p)[idx];
+    };
+    #pragma clang loop unroll(disable)
     for (int k = 0; k < 2; ++k) {
-        const HVX_Vector x = I8Layout ? Q6_Vh_vdeal_Vh(qh[k]) : qh[k];
-        const HVX_Vector n0 = I8Layout ? Q6_Vh_vdeal_Vh(ql[2 * k]) : ql[2 * k];
+        const HVX_Vector x = I8Layout ? Q6_Vh_vdeal_Vh(ld(qh_b, k)) : ld(qh_b, k);
+        const HVX_Vector n0 = I8Layout ? Q6_Vh_vdeal_Vh(ld(ql_b, 2 * k)) : ld(ql_b, 2 * k);
         const HVX_Vector lo0 = Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_V_vand_VV(n0, m15), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 4), m48)), c32);
         const HVX_Vector hi0 = Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n0, 4), Q6_V_vand_VV(Q6_Vh_vasl_VhR(x, 2), m48)), c32);
         const HVX_VectorPair l0 = Q6_Wh_vunpack_Vb(lo0), w0 = Q6_Wh_vunpack_Vb(hi0);
@@ -1438,7 +1444,7 @@ __attribute__((noinline)) inline void kq_dequant_q6k_half_hmx(
         const HVX_Vector p01 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(l0)), sa);
         const HVX_Vector p02 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_lo_W(w0)), sb);
         const HVX_Vector p03 = Q6_Vqf16_vmpy_VhfVhf(Q6_Vhf_vcvt_Vh(Q6_V_hi_W(w0)), sb);
-        const HVX_Vector n1 = I8Layout ? Q6_Vh_vdeal_Vh(ql[2 * k + 1]) : ql[2 * k + 1];
+        const HVX_Vector n1 = I8Layout ? Q6_Vh_vdeal_Vh(ld(ql_b, 2 * k + 1)) : ld(ql_b, 2 * k + 1);
         const HVX_Vector lo1 = Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_V_vand_VV(n1, m15), Q6_V_vand_VV(x, m48)), c32);
         const HVX_Vector hi1 = Q6_Vb_vsub_VbVb(Q6_V_vor_VV(Q6_Vub_vlsr_VubR(n1, 4), Q6_V_vand_VV(Q6_Vub_vlsr_VubR(x, 2), m48)), c32);
         a[4 * k + 0] = Q6_Vhf_equals_Vqf16(p00);
@@ -1492,11 +1498,51 @@ __attribute__((noinline)) inline void kq_dequant_q5k_half_hmx(
     h[7] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vsub_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f3, sh), oh));
 }
 
+template <bool I8Layout, bool Aligned>
+__attribute__((noinline)) inline void kq_dequant_q6k_units_impl(
+    const unsigned char *__restrict units, int64_t count, HVX_Vector *__restrict dst, unsigned bank_stagger) {
+    using fmt = kq_format<kq_encoding::q6_k>;
+    for (int64_t u = 0; u < count; ++u) {
+        const int64_t su = count > 0 ? int64_t((unsigned(u) + bank_stagger) % unsigned(count)) : u;
+        const unsigned char *__restrict q6_unit = units + su * fmt::unit_bytes;
+        HVX_Vector *const __restrict q6_tiles = dst + su * fmt::unit_tiles * 16;
+        const HVX_Vector dv = Aligned ? *reinterpret_cast<const HVX_Vector *>(q6_unit + 13312) : kq_load(q6_unit + 13312);
+        #pragma clang loop unroll(disable)
+        for (int b = 0; b < 2; ++b) {
+            const unsigned char *__restrict block = q6_unit + b * 6656;
+            const HVX_Vector d = b ? Q6_Vh_vshuffo_VhVh(dv, dv) : Q6_Vh_vshuffe_VhVh(dv, dv);
+            #pragma clang loop unroll(disable)
+            for (int ti = 0; ti < 4; ++ti) {
+                const int t = (ti + int(bank_stagger)) & 3;
+                HVX_Vector s[4];
+                const HVX_Vector sb = Aligned
+                    ? *reinterpret_cast<const HVX_Vector *>(block + 6144 + t * 128)
+                    : kq_load(block + 6144 + t * 128);
+                kq_bytes_to_hf_dup<true>(sb, s);
+                for (int j = 0; j < 4; ++j) s[j] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(s[j], d));
+                HVX_Vector *a = q6_tiles + (b * 8 + 2 * t) * 16, *h = a + 16;
+                const unsigned char *ql = block + t * 1024;
+                const unsigned char *qh = block + 4096 + t * 512;
+                kq_dequant_q6k_half_hmx<I8Layout, Aligned>(ql + 0, qh + 0, a + 0, h + 0, s[0], s[2]);
+                kq_dequant_q6k_half_hmx<I8Layout, Aligned>(ql + 512, qh + 256, a + 8, h + 8, s[1], s[3]);
+            }
+        }
+    }
+}
+
 // `count` units at `units` -> count * unit_tiles FP16 weight tiles (K order) at `target`.
 template <kq_encoding F, bool I8Layout = false>
-__attribute__((noinline)) inline void kq_dequantize_units(const unsigned char *__restrict units, int64_t count, unsigned char *__restrict target) {
+__attribute__((noinline)) inline void kq_dequantize_units(const unsigned char *__restrict units, int64_t count, unsigned char *__restrict target, unsigned bank_stagger = 0) {
     using fmt = kq_format<F>;
     auto *__restrict dst = reinterpret_cast<HVX_Vector *>(target);
+    if constexpr (F == kq_encoding::q6_k) {
+        if ((reinterpret_cast<uintptr_t>(units) & 127u) == 0u) {
+            kq_dequant_q6k_units_impl<I8Layout, true>(units, count, dst, bank_stagger);
+        } else {
+            kq_dequant_q6k_units_impl<I8Layout, false>(units, count, dst, bank_stagger);
+        }
+        return;
+    }
     if constexpr (F == kq_encoding::q4_k) {
         alignas(128) static constexpr uint16_t k_q4_fp16_lut[64] = {
             0x0000,0x0000, 0x3c00,0x3c00, 0x4000,0x4000, 0x4200,0x4200,
@@ -1572,19 +1618,35 @@ __attribute__((noinline)) inline void kq_dequantize_units(const unsigned char *_
                 }
             }
         } else if constexpr (F == kq_encoding::q6_k) {
-            const HVX_Vector dv = kq_load(unit + 13312);
+            // Stagger unit order by worker id + use aligned 128B VTCM loads + rolled t-loop -> 0 spills & 0 VTCM bank conflicts!
+            const int64_t su = count > 0 ? int64_t((unsigned(u) + bank_stagger) % unsigned(count)) : u;
+            const unsigned char *__restrict q6_unit = units + su * fmt::unit_bytes;
+            HVX_Vector *const __restrict q6_tiles = dst + su * fmt::unit_tiles * 16;
+            const bool is_aligned = (reinterpret_cast<uintptr_t>(q6_unit) & 127u) == 0u;
+            const HVX_Vector dv = is_aligned ? *reinterpret_cast<const HVX_Vector *>(q6_unit + 13312) : kq_load(q6_unit + 13312);
+            #pragma clang loop unroll(disable)
             for (int b = 0; b < 2; ++b) {
-                const unsigned char *block = unit + b * 6656;
+                const unsigned char *__restrict block = q6_unit + b * 6656;
                 const HVX_Vector d = b ? Q6_Vh_vshuffo_VhVh(dv, dv) : Q6_Vh_vshuffe_VhVh(dv, dv);
-                for (int t = 0; t < 4; ++t) {
+                #pragma clang loop unroll(disable)
+                for (int ti = 0; ti < 4; ++ti) {
+                    const int t = (ti + int(bank_stagger)) & 3;
                     HVX_Vector s[4];
-                    kq_bytes_to_hf_dup<true>(kq_load(block + 6144 + t * 128), s);
+                    const HVX_Vector sb = is_aligned
+                        ? *reinterpret_cast<const HVX_Vector *>(block + 6144 + t * 128)
+                        : kq_load(block + 6144 + t * 128);
+                    kq_bytes_to_hf_dup<true>(sb, s);
                     for (int j = 0; j < 4; ++j) s[j] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(s[j], d));
-                    HVX_Vector *a = tiles + (b * 8 + 2 * t) * 16, *h = a + 16;
-                    const auto *ql = reinterpret_cast<const HVX_UVector *>(block + t * 1024);
-                    const auto *qh = reinterpret_cast<const HVX_UVector *>(block + 4096 + t * 512);
-                    kq_dequant_q6k_half_hmx<I8Layout>(ql + 0, qh + 0, a + 0, h + 0, s[0], s[2]);
-                    kq_dequant_q6k_half_hmx<I8Layout>(ql + 4, qh + 2, a + 8, h + 8, s[1], s[3]);
+                    HVX_Vector *a = q6_tiles + (b * 8 + 2 * t) * 16, *h = a + 16;
+                    const unsigned char *ql = block + t * 1024;
+                    const unsigned char *qh = block + 4096 + t * 512;
+                    if (is_aligned) {
+                        kq_dequant_q6k_half_hmx<I8Layout, true>(ql + 0, qh + 0, a + 0, h + 0, s[0], s[2]);
+                        kq_dequant_q6k_half_hmx<I8Layout, true>(ql + 512, qh + 256, a + 8, h + 8, s[1], s[3]);
+                    } else {
+                        kq_dequant_q6k_half_hmx<I8Layout, false>(ql + 0, qh + 0, a + 0, h + 0, s[0], s[2]);
+                        kq_dequant_q6k_half_hmx<I8Layout, false>(ql + 512, qh + 256, a + 8, h + 8, s[1], s[3]);
+                    }
                 }
             }
         } else {

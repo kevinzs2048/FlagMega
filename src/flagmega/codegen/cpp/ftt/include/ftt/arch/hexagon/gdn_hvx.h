@@ -1501,11 +1501,23 @@ inline bool gdn_f32_gate_rows_pair(RowAt x_at, const W *wb, const W *wa, int64_t
             const uint32_t wt_a_off = wt_b_off + wt_bytes;
             const uint32_t out_off = wt_a_off + wt_bytes;
             const uint32_t out_bytes = uint32_t(2 * row_tiles) * hmx_tile_bytes;
+            const uint32_t stg_row_bytes = uint32_t(K * sizeof(float));
+            const uint32_t stg_off = (out_off + out_bytes + 2047u) & ~2047u;
+            const uint32_t stg_bytes = uint32_t(pool_parts) * 2u * 2u * stg_row_bytes; // 2 ping-pong x 2 rows/worker = 256 KB
             if (out_off + out_bytes <= hmx_vtcm_bytes) {
                 unsigned char *const vtcm = hmx_acquire();
                 if (vtcm) {
+                    const bool contig_x = (x_at(T - 1) == x_at(0) + (T - 1) * K);
+                    const bool can_udma_x = contig_x && (2u * stg_row_bytes <= 0xffffu) && (stg_off + stg_bytes <= hmx_vtcm_bytes);
+                    bool use_bypass_x = false;
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-                    hmx_w8a8::ddr_bypass_ensure_hvx_readable(x_at(0), uint64_t(T) * uint64_t(K) * sizeof(float));
+                    if (can_udma_x) {
+                        const uint64_t x_tot = uint64_t(T) * uint64_t(K) * sizeof(float);
+                        if (hmx_w8a8::ddr_bypass_is_clean(x_at(0), x_tot) || hmx_w8a8::ddr_bypass_not_l2_dirty(x_at(0), x_tot))
+                            use_bypass_x = true;
+                    } else {
+                        hmx_w8a8::ddr_bypass_ensure_hvx_readable(x_at(0), uint64_t(T) * uint64_t(K) * sizeof(float));
+                    }
 #endif
                     alignas(128) float row_scale[T];
                     alignas(128) float inv_row_scale[T];
@@ -1521,36 +1533,87 @@ inline bool gdn_f32_gate_rows_pair(RowAt x_at, const W *wb, const W *wa, int64_t
                         memcpy(&out, &bits, 4);
                         return out;
                     };
-                    // 1. Compute overflow-proof per-row scales and pack X into FP16 HMX activation tiles.
-                    parallel_for(row_tiles, [&](int64_t rt0, int64_t rt1) {
-                        const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
-                        for (int64_t rt = rt0; rt < rt1; ++rt) {
-                            for (int64_t r = rt * 32; r < rt * 32 + 32; ++r) {
-                                const float *const xr = x_at(r);
-                                HVX_Vector vmax = Q6_V_vzero();
+                    // 1. Single-pass UDMA-streamed row max + FP16 HMX tile pack (eliminates 2nd DDR read & 8KB L1 thrashing!)
+                    if (can_udma_x) {
+                        const float *const x_base = x_at(0);
+                        auto pack_x_fn = [&](unsigned part, unsigned parts) {
+                            const int64_t rt0 = row_tiles * part / parts, rt1 = row_tiles * (part + 1) / parts;
+                            if (rt0 >= rt1) return;
+                            const int64_t np0 = rt0 * 16, np1 = rt1 * 16;
+                            const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
+                            udma_ring &ring = g_udma_rings[part];
+                            float *const stg[2] = {
+                                reinterpret_cast<float *>(vtcm + stg_off + (part * 2u + 0u) * 2u * stg_row_bytes),
+                                reinterpret_cast<float *>(vtcm + stg_off + (part * 2u + 1u) * 2u * stg_row_bytes),
+                            };
+                            udma_descriptor *pend[2] = {nullptr, nullptr};
+                            auto push_pair = [&](int64_t gp, unsigned b) {
+                                const float *src = x_base + (gp * 2) * K;
+                                pend[b] = use_bypass_x
+                                    ? udma_push(ring, src, stg[b], 2u * stg_row_bytes)
+                                    : udma_push_l2(ring, src, stg[b], 2u * stg_row_bytes);
+                            };
+                            push_pair(np0, 0u);
+                            unsigned b = 0u;
+                            for (int64_t gp = np0; gp < np1; ++gp, b ^= 1u) {
+                                if (gp + 1 < np1) push_pair(gp + 1, b ^ 1u);
+                                udma_wait(pend[b]);
+                                const HVX_Vector *__restrict vr0 = reinterpret_cast<const HVX_Vector *>(stg[b]);
+                                const HVX_Vector *__restrict vr1 = vr0 + k_tiles;
+                                HVX_Vector mx0 = Q6_V_vzero(), mx1 = Q6_V_vzero();
                                 for (int64_t kt = 0; kt < k_tiles; ++kt) {
-                                    const HVX_Vector v = *reinterpret_cast<const HVX_UVector *>(xr + kt * 32);
-                                    vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vand_VV(v, abs_mask));
+                                    mx0 = Q6_Vsf_vmax_VsfVsf(mx0, Q6_V_vand_VV(vr0[kt], abs_mask));
+                                    mx1 = Q6_Vsf_vmax_VsfVsf(mx1, Q6_V_vand_VV(vr1[kt], abs_mask));
                                 }
-                                const float mx = hmax_sf(vmax);
-                                const float inv = (mx > 1e-6f) ? (16.0f / mx) : 1.0f;
-                                inv_row_scale[r] = inv;
-                                row_scale[r] = (mx > 1e-6f) ? (mx * (1.0f / 16.0f)) : 1.0f;
-                            }
-                            for (int64_t kt = 0; kt < k_tiles; ++kt) {
-                                HVX_Vector *const dst = reinterpret_cast<HVX_Vector *>(
-                                    vtcm + act_off + (rt * k_tiles + kt) * hmx_tile_bytes);
-                                for (int p = 0; p < 16; ++p) {
-                                    const int64_t r0 = rt * 32 + 2 * p, r1 = r0 + 1;
-                                    const HVX_Vector a = Q6_Vsf_vmpy_VsfVsf(
-                                        *reinterpret_cast<const HVX_UVector *>(x_at(r0) + kt * 32), hvx_f32(inv_row_scale[r0]));
-                                    const HVX_Vector b = Q6_Vsf_vmpy_VsfVsf(
-                                        *reinterpret_cast<const HVX_UVector *>(x_at(r1) + kt * 32), hvx_f32(inv_row_scale[r1]));
-                                    dst[p] = Q6_Vhf_vcvt_VsfVsf(a, b);
+                                const float f0 = hmax_sf(mx0), f1 = hmax_sf(mx1);
+                                const float inv0 = (f0 > 1e-6f) ? (16.0f / f0) : 1.0f;
+                                const float inv1 = (f1 > 1e-6f) ? (16.0f / f1) : 1.0f;
+                                const int64_t r0 = gp * 2;
+                                row_scale[r0] = (f0 > 1e-6f) ? (f0 * (1.0f / 16.0f)) : 1.0f;
+                                row_scale[r0 + 1] = (f1 > 1e-6f) ? (f1 * (1.0f / 16.0f)) : 1.0f;
+                                const HVX_Vector vi0 = hvx_f32(inv0), vi1 = hvx_f32(inv1);
+                                const int64_t rt = gp >> 4;
+                                const int p = int(gp & 15);
+                                unsigned char *const rt_base = vtcm + act_off + rt * k_tiles * hmx_tile_bytes + p * 128;
+                                for (int64_t kt = 0; kt < k_tiles; ++kt) {
+                                    const HVX_Vector a = Q6_Vsf_vmpy_VsfVsf(vr0[kt], vi0);
+                                    const HVX_Vector bv = Q6_Vsf_vmpy_VsfVsf(vr1[kt], vi1);
+                                    *reinterpret_cast<HVX_Vector *>(rt_base + kt * hmx_tile_bytes) = Q6_Vhf_vcvt_VsfVsf(a, bv);
                                 }
                             }
-                        }
-                    });
+                        };
+                        parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(pack_x_fn) *>(o))(p, ps); }, &pack_x_fn);
+                    } else {
+                        parallel_for(row_tiles, [&](int64_t rt0, int64_t rt1) {
+                            const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
+                            for (int64_t rt = rt0; rt < rt1; ++rt) {
+                                for (int64_t r = rt * 32; r < rt * 32 + 32; ++r) {
+                                    const float *const xr = x_at(r);
+                                    HVX_Vector vmax = Q6_V_vzero();
+                                    for (int64_t kt = 0; kt < k_tiles; ++kt) {
+                                        const HVX_Vector v = *reinterpret_cast<const HVX_UVector *>(xr + kt * 32);
+                                        vmax = Q6_Vsf_vmax_VsfVsf(vmax, Q6_V_vand_VV(v, abs_mask));
+                                    }
+                                    const float mx = hmax_sf(vmax);
+                                    const float inv = (mx > 1e-6f) ? (16.0f / mx) : 1.0f;
+                                    inv_row_scale[r] = inv;
+                                    row_scale[r] = (mx > 1e-6f) ? (mx * (1.0f / 16.0f)) : 1.0f;
+                                }
+                                for (int64_t kt = 0; kt < k_tiles; ++kt) {
+                                    HVX_Vector *const dst = reinterpret_cast<HVX_Vector *>(
+                                        vtcm + act_off + (rt * k_tiles + kt) * hmx_tile_bytes);
+                                    for (int p = 0; p < 16; ++p) {
+                                        const int64_t r0 = rt * 32 + 2 * p, r1 = r0 + 1;
+                                        const HVX_Vector a = Q6_Vsf_vmpy_VsfVsf(
+                                            *reinterpret_cast<const HVX_UVector *>(x_at(r0) + kt * 32), hvx_f32(inv_row_scale[r0]));
+                                        const HVX_Vector b = Q6_Vsf_vmpy_VsfVsf(
+                                            *reinterpret_cast<const HVX_UVector *>(x_at(r1) + kt * 32), hvx_f32(inv_row_scale[r1]));
+                                        dst[p] = Q6_Vhf_vcvt_VsfVsf(a, b);
+                                    }
+                                }
+                            }
+                        });
+                    }
                     // 2. Compute per-head scales for wb & wa, then transpose-pack into FP16 HMX weight tiles.
                     parallel_for(32, [&](int64_t h0, int64_t h1) {
                         const HVX_Vector abs_mask = Q6_V_vsplat_R(0x7fffffff);
@@ -1651,6 +1714,10 @@ inline bool gdn_f32_gate_rows_pair(RowAt x_at, const W *wb, const W *wa, int64_t
                         }
                     });
                     hmx_release();
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+                    hmx_w8a8::ddr_bypass_drop_overlap(out_b, uint64_t(T) * uint64_t(heads) * sizeof(float));
+                    hmx_w8a8::ddr_bypass_drop_overlap(out_a, uint64_t(T) * uint64_t(heads) * sizeof(float));
+#endif
                     return true;
                 }
             }

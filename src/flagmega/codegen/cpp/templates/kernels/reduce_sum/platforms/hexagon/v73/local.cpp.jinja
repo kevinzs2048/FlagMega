@@ -68,6 +68,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     }
                 }
             });
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            ftt::hexagon::hmx_w8a8::ddr_bypass_drop_overlap(dst, uint64_t(ftt_rows) * sizeof(float));
+#endif
             return;
         }
     }
@@ -101,6 +104,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         ftt_result[{{ call.result_offset | cppexpr }}] = ftt::store_as(ftt_result, ftt_acc);
     }
 {{ entry.parallel_loop_end() }}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    ftt::hexagon::hmx_w8a8::ddr_bypass_drop_overlap(ftt_result, uint64_t({{ call.rows }}LL) * sizeof(*ftt_result));
+#endif
 }
 {% endif %}
 {% endfor %}

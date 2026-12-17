@@ -2783,6 +2783,8 @@ inline bool attention_prefill_hmx_impl(QueryAt query_at, MaxAt max_at, SumAt sum
         hmx_w8a8::g_attn_combine_arm.consumed = true;
     } else if (tokens > 0 && q_heads > 0) {
         hmx_w8a8::ddr_bypass_drop_overlap(acc_at(0), uint64_t(tokens) * uint64_t(q_heads) * uint64_t(HeadDim) * 4ull);
+        hmx_w8a8::ddr_bypass_drop_overlap(max_at(0), uint64_t(tokens) * uint64_t(q_heads) * 4ull);
+        hmx_w8a8::ddr_bypass_drop_overlap(sum_at(0), uint64_t(tokens) * uint64_t(q_heads) * 4ull);
     }
 #endif
     if (hvx_locked) qurt_hvx_unlock();

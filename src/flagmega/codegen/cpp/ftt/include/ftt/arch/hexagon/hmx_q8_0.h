@@ -218,6 +218,10 @@ inline void hmx_drop() {
 inline unsigned char *hmx_vtcm_if_held() {
     if (!g_hmx.resource) return nullptr;
     if (g_act_handoff.valid && q8_0_vtcm_bytes > g_act_handoff.offset) return nullptr;
+    // Callers borrowing the leased VTCM (e.g. hc_fusion, elem_binary_udma, q8_0_vtcm)
+    // overwrite VTCM[0..], so bump the generation to invalidate VTCM-resident caches
+    // (g_kq_act_cache, g_q_rot_vtcm) cleanly!
+    ++g_hmx_acquire_gen;
     return g_hmx.vtcm;
 }
 
@@ -1605,7 +1609,13 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
         unsigned char *const vtcm = (small_rows == 4 && M >= 32 && x_row_bytes <= 0xffffu
             && w_bytes + uint64_t(pool_parts) * n_udma_buf * x_row_bytes <= q8_0_vtcm_bytes)
             ? q8_0_vtcm() : nullptr;
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 81)
+        const bool use_v81_hf_dot = (vtcm != nullptr) && (small_rows == 4) && x_fp16;
+#else
+        constexpr bool use_v81_hf_dot = false;
+#endif
         float *w_f32 = nullptr;
+        alignas(64) float w_row_scale[4] = {1.0f, 1.0f, 1.0f, 1.0f};
         if (vtcm) {
             w_f32 = reinterpret_cast<float *>(vtcm);
         } else {
@@ -1623,32 +1633,75 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
         }
         const int64_t row_bytes = q8_0_row_bytes(K);
         const int64_t n_blocks = K / 32;
-        parallel_for(small_rows, [&](int64_t r0, int64_t r1) {
-            alignas(128) unsigned char qbuf[128];
-            for (int64_t r = r0; r < r1; ++r) {
-                const unsigned char *row = base + r * row_bytes;
-                float *dst = w_f32 + r * K;
-                for (int64_t b = 0; b < n_blocks; b += 4) {
-                    _Float16 h0, h1, h2, h3;
-                    const unsigned char *p0 = row + (b + 0) * 34;
-                    const unsigned char *p1 = row + (b + 1) * 34;
-                    const unsigned char *p2 = row + (b + 2) * 34;
-                    const unsigned char *p3 = row + (b + 3) * 34;
-                    memcpy(&h0, p0, 2); memcpy(qbuf +  0, p0 + 2, 32);
-                    memcpy(&h1, p1, 2); memcpy(qbuf + 32, p1 + 2, 32);
-                    memcpy(&h2, p2, 2); memcpy(qbuf + 64, p2 + 2, 32);
-                    memcpy(&h3, p3, 2); memcpy(qbuf + 96, p3 + 2, 32);
-                    const HVX_VectorPair w16 = Q6_Wh_vunpack_Vb(*reinterpret_cast<const HVX_Vector *>(qbuf));
-                    const HVX_VectorPair w32_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(w16));
-                    const HVX_VectorPair w32_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(w16));
-                    float *o = dst + b * 32;
-                    *reinterpret_cast<HVX_Vector *>(o +  0) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_01)), hvx_f32(static_cast<float>(h0)));
-                    *reinterpret_cast<HVX_Vector *>(o + 32) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_01)), hvx_f32(static_cast<float>(h1)));
-                    *reinterpret_cast<HVX_Vector *>(o + 64) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_23)), hvx_f32(static_cast<float>(h2)));
-                    *reinterpret_cast<HVX_Vector *>(o + 96) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_23)), hvx_f32(static_cast<float>(h3)));
+        if (use_v81_hf_dot) {
+            // Per-row normalized FP16 weights in VTCM (64 KB total, zero subnormal underflow even for w ~ 1e-4)
+            // -> enables 4x-faster v81 Q6_Wsf_vmpyacc_WsfVhfVhf dot directly on FP16 activations!
+            _Float16 *const w_hf = reinterpret_cast<_Float16 *>(vtcm);
+            parallel_for(small_rows, [&](int64_t r0, int64_t r1) {
+                alignas(128) unsigned char qbuf[128];
+                for (int64_t r = r0; r < r1; ++r) {
+                    const unsigned char *row = base + r * row_bytes;
+                    float max_d = 0.0f;
+                    for (int64_t b = 0; b < n_blocks; ++b) {
+                        _Float16 hd;
+                        memcpy(&hd, row + b * 34, 2);
+                        const float ad = fabsf(static_cast<float>(hd));
+                        if (ad > max_d) max_d = ad;
+                    }
+                    const float row_sc = max_d * 127.0f;
+                    const float inv_sc = (row_sc > 1e-30f) ? (1.0f / row_sc) : 0.0f;
+                    w_row_scale[r] = row_sc;
+                    HVX_Vector *const dst_h = reinterpret_cast<HVX_Vector *>(w_hf + r * K);
+                    for (int64_t b = 0; b < n_blocks; b += 4) {
+                        _Float16 h0, h1, h2, h3;
+                        const unsigned char *p0 = row + (b + 0) * 34;
+                        const unsigned char *p1 = row + (b + 1) * 34;
+                        const unsigned char *p2 = row + (b + 2) * 34;
+                        const unsigned char *p3 = row + (b + 3) * 34;
+                        memcpy(&h0, p0, 2); memcpy(qbuf +  0, p0 + 2, 32);
+                        memcpy(&h1, p1, 2); memcpy(qbuf + 32, p1 + 2, 32);
+                        memcpy(&h2, p2, 2); memcpy(qbuf + 64, p2 + 2, 32);
+                        memcpy(&h3, p3, 2); memcpy(qbuf + 96, p3 + 2, 32);
+                        const HVX_VectorPair w16 = Q6_Wh_vunpack_Vb(*reinterpret_cast<const HVX_Vector *>(qbuf));
+                        const HVX_VectorPair w32_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(w16));
+                        const HVX_VectorPair w32_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(w16));
+                        const HVX_Vector v0 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_01)), hvx_f32(static_cast<float>(h0) * inv_sc));
+                        const HVX_Vector v1 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_01)), hvx_f32(static_cast<float>(h1) * inv_sc));
+                        const HVX_Vector v2 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_23)), hvx_f32(static_cast<float>(h2) * inv_sc));
+                        const HVX_Vector v3 = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_23)), hvx_f32(static_cast<float>(h3) * inv_sc));
+                        dst_h[(b >> 1) + 0] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(v0, v1));
+                        dst_h[(b >> 1) + 1] = Q6_Vh_vdeal_Vh(Q6_Vhf_vcvt_VsfVsf(v2, v3));
+                    }
                 }
-            }
-        });
+            });
+        } else {
+            parallel_for(small_rows, [&](int64_t r0, int64_t r1) {
+                alignas(128) unsigned char qbuf[128];
+                for (int64_t r = r0; r < r1; ++r) {
+                    const unsigned char *row = base + r * row_bytes;
+                    float *dst = w_f32 + r * K;
+                    for (int64_t b = 0; b < n_blocks; b += 4) {
+                        _Float16 h0, h1, h2, h3;
+                        const unsigned char *p0 = row + (b + 0) * 34;
+                        const unsigned char *p1 = row + (b + 1) * 34;
+                        const unsigned char *p2 = row + (b + 2) * 34;
+                        const unsigned char *p3 = row + (b + 3) * 34;
+                        memcpy(&h0, p0, 2); memcpy(qbuf +  0, p0 + 2, 32);
+                        memcpy(&h1, p1, 2); memcpy(qbuf + 32, p1 + 2, 32);
+                        memcpy(&h2, p2, 2); memcpy(qbuf + 64, p2 + 2, 32);
+                        memcpy(&h3, p3, 2); memcpy(qbuf + 96, p3 + 2, 32);
+                        const HVX_VectorPair w16 = Q6_Wh_vunpack_Vb(*reinterpret_cast<const HVX_Vector *>(qbuf));
+                        const HVX_VectorPair w32_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(w16));
+                        const HVX_VectorPair w32_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(w16));
+                        float *o = dst + b * 32;
+                        *reinterpret_cast<HVX_Vector *>(o +  0) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_01)), hvx_f32(static_cast<float>(h0)));
+                        *reinterpret_cast<HVX_Vector *>(o + 32) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_01)), hvx_f32(static_cast<float>(h1)));
+                        *reinterpret_cast<HVX_Vector *>(o + 64) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(w32_23)), hvx_f32(static_cast<float>(h2)));
+                        *reinterpret_cast<HVX_Vector *>(o + 96) = Q6_Vsf_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(w32_23)), hvx_f32(static_cast<float>(h3)));
+                    }
+                }
+            });
+        }
         g_act_handoff.consume = false;
         if (vtcm && small_rows == 4) {
             // VTCM-resident w0..w3 + 3-deep UDMA streaming of activation rows (FP32 or compact FP16) at full UDMA bandwidth!
@@ -1683,10 +1736,42 @@ inline bool q8_0_hvx_rows_small(SourceAt source_at, RowAt row_at, Active active,
                 const HVX_Vector *const __restrict w1v = reinterpret_cast<const HVX_Vector *>(w_f32 + 1 * K);
                 const HVX_Vector *const __restrict w2v = reinterpret_cast<const HVX_Vector *>(w_f32 + 2 * K);
                 const HVX_Vector *const __restrict w3v = reinterpret_cast<const HVX_Vector *>(w_f32 + 3 * K);
+                const _Float16 *const w_hf_b = reinterpret_cast<const _Float16 *>(vtcm);
+                const HVX_Vector *const __restrict w0h = reinterpret_cast<const HVX_Vector *>(w_hf_b + 0 * K);
+                const HVX_Vector *const __restrict w1h = reinterpret_cast<const HVX_Vector *>(w_hf_b + 1 * K);
+                const HVX_Vector *const __restrict w2h = reinterpret_cast<const HVX_Vector *>(w_hf_b + 2 * K);
+                const HVX_Vector *const __restrict w3h = reinterpret_cast<const HVX_Vector *>(w_hf_b + 3 * K);
                 const int nv = int(K / 32);
                 for (int64_t i = 0; i < n_rows; ++i) {
                     const unsigned b = unsigned(i % n_udma_buf);
                     udma_wait(pend[b]);
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 81)
+                    if (use_v81_hf_dot) {
+                        const HVX_Vector *const __restrict xh = reinterpret_cast<const HVX_Vector *>(slots + b * x_row_bytes);
+                        const int nvh = nv >> 1;
+                        HVX_VectorPair wa0 = Q6_Wsf_vmpy_VhfVhf(xh[0], w0h[0]);
+                        HVX_VectorPair wa1 = Q6_Wsf_vmpy_VhfVhf(xh[0], w1h[0]);
+                        HVX_VectorPair wa2 = Q6_Wsf_vmpy_VhfVhf(xh[0], w2h[0]);
+                        HVX_VectorPair wa3 = Q6_Wsf_vmpy_VhfVhf(xh[0], w3h[0]);
+                        for (int vh = 1; vh < nvh; ++vh) {
+                            const HVX_Vector vx = xh[vh];
+                            wa0 = Q6_Wsf_vmpyacc_WsfVhfVhf(wa0, vx, w0h[vh]);
+                            wa1 = Q6_Wsf_vmpyacc_WsfVhfVhf(wa1, vx, w1h[vh]);
+                            wa2 = Q6_Wsf_vmpyacc_WsfVhfVhf(wa2, vx, w2h[vh]);
+                            wa3 = Q6_Wsf_vmpyacc_WsfVhfVhf(wa3, vx, w3h[vh]);
+                        }
+                        if (i + n_udma_buf < n_rows)
+                            pend[b] = use_bypass
+                                ? udma_push(ring, row_src(m0 + i + n_udma_buf), slots + b * x_row_bytes, unsigned(x_row_bytes))
+                                : udma_push_l2(ring, row_src(m0 + i + n_udma_buf), slots + b * x_row_bytes, unsigned(x_row_bytes));
+                        float *const dst = out + (m0 + i) * stride;
+                        dst[0] = hmx_hsum_sf(Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(wa0), Q6_V_hi_W(wa0))) * w_row_scale[0];
+                        dst[1] = hmx_hsum_sf(Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(wa1), Q6_V_hi_W(wa1))) * w_row_scale[1];
+                        dst[2] = hmx_hsum_sf(Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(wa2), Q6_V_hi_W(wa2))) * w_row_scale[2];
+                        dst[3] = hmx_hsum_sf(Q6_Vsf_vadd_VsfVsf(Q6_V_lo_W(wa3), Q6_V_hi_W(wa3))) * w_row_scale[3];
+                        continue;
+                    }
+#endif
                     HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero(), a2 = Q6_V_vzero(), a3 = Q6_V_vzero();
                     HVX_Vector b0 = Q6_V_vzero(), b1 = Q6_V_vzero(), b2 = Q6_V_vzero(), b3 = Q6_V_vzero();
                     if (x_fp16) {
