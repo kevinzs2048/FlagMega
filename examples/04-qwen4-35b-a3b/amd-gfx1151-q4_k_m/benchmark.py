@@ -11,7 +11,7 @@ import time
 
 import torch
 
-from flagmega.runtime.loader import load_runtime
+from flagmega.runtime import load
 
 
 def _build_prompt_ids(prompt_len: int, tokenizer_dir: Path | None, prompt: str | None) -> list[int]:
@@ -69,7 +69,7 @@ def main() -> int:
     args = parser.parse_args()
 
     prompt_ids = _build_prompt_ids(args.prompt_len, args.tokenizer, args.prompt)
-    runtime = load_runtime(args.artifact, device=args.device)
+    runtime = load(args.artifact, device=args.device)
     try:
         # Warmup compile/graph capture on a short run.
         _run_plain(runtime, prompt_ids[: min(16, len(prompt_ids))], 4, args.chunk_size, args.device)

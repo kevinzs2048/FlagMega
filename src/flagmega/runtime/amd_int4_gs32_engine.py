@@ -1,3 +1,5 @@
+# Copyright 2026 FlagOS Contributors
+# SPDX-License-Identifier: Apache-2.0
 """Native AMD RDNA3.5 INT4-gs32 runtime engine (Chunked WMMA Prefill + HIP-Graph Plain & MTP Decode).
 
 Loads symmetric INT4-gs32 ONNX external-data checkpoints directly into GPU memory

@@ -103,6 +103,14 @@ the following optional settings select SM120 Triton schedules.
 | `FLAGMEGA_QWEN4_QSA_BF16_NORMS` | Rounds the QSA RMS normalization inputs and intermediate RoPE outputs to BF16 inside the fused kernels. |
 | `FLAGMEGA_QWEN4_BF16_RESIDUALS` | Rounds HC residual updates to BF16 at their original boundary while using FP32 for stream storage. |
 
+For AMD RDNA3.5 (`amd-gfx1151`) Qwen4-35B-A3B decode and native HIP prefill/speculative runtimes:
+
+| Variable | Effect |
+| --- | --- |
+| `FLAGMEGA_RDNA_RESIDENT_LAUNCH` | Set to `1` to allow HIP Graph capture on cooperative resident RDNA launches in host-staged decode. |
+| `FLAGMEGA_HIPCC` | Path to a specific `hipcc` executable used to build native AMD HIP runtime libraries (`amd_wmma_hip.cpp`, `amd_mtp_hip.cpp`, `amd_int4_gs32_hip.cpp`). Falls back to `HIPCC`, `ROCM_PATH/bin/hipcc`, `PATH`, `_rocm_sdk_devel`, and `/opt/rocm/bin/hipcc`. |
+| `FLAGMEGA_CACHE_DIR` | Directory where compiled AMD HIP runtime shared libraries (`.so`) are cached (default: `~/.cache/flagmega`). |
+
 The C++ renderer reads its `FLAGMEGA_CPP_*` tuning knobs through `CppCodegenConfig` at
 render time. The package records that configuration in `codegen.cpp_codegen_config`,
 which the runtime uses to verify serial programs. The BI-V150 target reads

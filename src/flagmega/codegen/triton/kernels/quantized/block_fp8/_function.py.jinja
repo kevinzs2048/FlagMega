@@ -424,6 +424,7 @@ def {{ call.symbol }}({{ call.signature }}):
 {% endif %}
 {% endif %}
 {% endfilter %}
+{% endif %}
 {% elif call.nvfp4_weight_only | default(false) %}
 {% set tiled = tasks_per_owner | default(1) > 1 %}
 {% set tile = call.nvfp4_tile_n %}
