@@ -5,7 +5,7 @@ Hexagon NPU, for prefill and for decode, in a library that FlagMega compiles. ll
 through the `ggml-flagos` backend.
 
 ```
-llama-server / llama-cli / llama-bench          unmodified llama.cpp
+llama-server / llama-completion / llama-bench   unmodified llama.cpp
   ├─ ggml-cpu.dll        token embedding, per-layer embedding (PLE), hc_head, output
   └─ ggml-flagos.dll     device FlagOS:Hexagon:0, 40 layers
        ├─ flagmega_rt.dll, flagmega_hexagon_host.dll     prefill planner, FastRPC transport
@@ -37,8 +37,6 @@ Install:
   under emulation. Nothing at run time uses Python.
 
 All commands below are for Windows PowerShell. `D:\fm` stands for any directory on an NVMe drive.
-
-There are four steps: enable test signing (once), clone the sources, run `setup.ps1`, run `run.ps1`.
 
 ## 1. Test signing (once, as administrator)
 
@@ -110,24 +108,22 @@ is kept. After a change to FlagMega's kernels, run `.\setup.ps1 -Force` to compi
 .\run.ps1 bench                            # llama-bench: prompts of 512 to 32768 tokens, and generation
 ```
 
-[`run.ps1`](run.ps1) starts unmodified llama.cpp with the NPU device and keeps the token embedding, the per-layer
-embedding, `hc_head` and the output head on the CPU. `-Extra` passes more arguments to llama.cpp, for example
-`-Extra '--top-k','40'`.
+Loading takes about 3 minutes; the server is ready when `http://127.0.0.1:8080/health` returns `ok`. Run one NPU
+process at a time. After one exits, Windows can take several minutes to return its memory: wait before the next.
 
-The per-layer (n-gram) embedding is 13.4 GB, and each token reads only a few of its rows. `run.ps1` leaves it on the
-SSD (`-lzm on`), so keep the GGUF file on a fast local SSD. If nothing else needs the memory, `-Extra '-lzm','off'`
-(`complete` and `server`) loads it into RAM; [Results](#results) has the difference.
+[`run.ps1`](run.ps1) passes `-Extra` on to llama.cpp:
 
-The model thinks before it answers. The server returns that text in `reasoning_content`, and it counts towards
-`max_tokens`: with a small limit, `content` comes back empty.
+| Option | Effect |
+| --- | --- |
+| `-Extra '-lzm','off'` (not for `bench`) | Loads the 13.4 GB n-gram (per-layer) embedding into RAM. By default its rows are read from the SSD on demand. |
+| `-Extra '--ctx-checkpoints','0'` (`server`) | A 34-token chat prompt takes 0.55 s instead of 2.07 s. Later turns may have to process the whole history again. |
 
-The first answer takes a while: loading the model and packing its weights for the NPU took about 3 minutes here. The
-server is ready when `http://127.0.0.1:8080/health` returns `ok`. Run one NPU process at a time.
+The server returns the model's reasoning in `reasoning_content`. It counts towards `max_tokens`: with a small limit,
+`content` is empty.
 
 ## Results
 
-Measured on the X2E94100 laptop (48 GB, Windows 11 ARM64, AC power) with `.\run.ps1 bench`: llama.cpp `d264076`,
-`-fa 1`, two repetitions, one NPU process.
+`.\run.ps1 bench` on the machine above, on AC power, two repetitions:
 
 | Test | Tokens/s |
 | --- | ---: |
@@ -138,34 +134,23 @@ Measured on the X2E94100 laptop (48 GB, Windows 11 ARM64, AC power) with `.\run.
 | pp32768 | 913.0 ± 9.4 |
 | tg128 | 22.83 ± 0.40 |
 
-llama-bench prompts are random tokens, so almost every one reads new rows of the n-gram embedding from the SSD. Real
-text costs less. The same 2243-token English prompt and 200 generated tokens, with identical output:
+llama-bench uses random tokens, the worst case for reading the n-gram embedding from the SSD. With a 2243-token
+English prompt and 200 generated tokens (identical output):
 
 | n-gram embedding | Prompt, tokens/s | Generation, tokens/s | Load | Least free memory while loading |
 | --- | ---: | ---: | ---: | ---: |
 | On the SSD (default), two runs | 845, 847 | 22.6, 22.7 | 156 s, 151 s | 13.1 GB, 13.7 GB |
 | In RAM (`-lzm off`), one run | 929 | 22.9 | 192 s | 1.8 GB |
 
-- `llama-completion` with "The capital of France is" continues "Paris. The capital of Germany is Berlin. ...";
-  with a 2447-token prompt it answers "The capital of France is Paris.".
-- `llama-server` answered a chat request at 22.5 tokens/s. Serving, its working set was 25.5 GB and 13.6 GB of the
-  48 GB stayed available.
-- After an NPU process exits, Windows took more than a minute (less than ten) to return its memory. Start the next
-  one only when the memory is free again.
-- Model load, including packing the weights for the NPU, takes about 3 minutes.
-- Prompt speed rises while a process runs, as more rows of the n-gram embedding are in memory. With `-lzm off` the
-  first minutes are slow too: loading leaves about 2 GB free, Windows pages part of the table out, and it comes back
-  row by row. The NPU time per call is constant in both cases. After a few minutes `-lzm off` reached 1202 tokens/s
-  in pp1024.
-- [The check against the CPU](#check-the-npu-against-the-cpu) on all 15 subparts, 2048 tokens of real text (512 in
-  decode): median relative error per token 0.004 to 0.056, largest 0.21 (subpart 12, one token, the same in decode
-  and in both prefill programs). Repeated runs gave identical bytes for every subpart and program.
+- With the embedding on the SSD, the server's working set is 25.5 GB, and 13.6 GB of memory stay available.
+- Prompt speed rises during the first minutes, as more of the embedding is in memory.
+- [NPU against CPU](#check-the-npu-against-the-cpu), all 15 subparts: median relative error per token 0.004 to 0.056,
+  largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes.
 
 ## Limitations
 
-- **Sparse attention.** The model's full-attention layers select the top 2048 positions (QSA). Above 2048 tokens
-  of context this build attends to all positions instead. Output stays coherent in the long-prompt check above,
-  but it is not the computation the model defines, and it has not been compared with a reference at that length.
+- Full-attention layers should attend to the top 2048 positions only (QSA). Above 2048 tokens this build attends to
+  all of them. Output stays coherent, but it has not been compared with a reference.
 - Batch size one, text only.
 - The compiled library depends on the GGUF file, the context size and the prefill sizes. Rebuild when one changes.
 
