@@ -114,6 +114,13 @@ is kept. After a change to FlagMega's kernels, run `.\setup.ps1 -Force` to compi
 embedding, `hc_head` and the output head on the CPU. `-Extra` passes more arguments to llama.cpp, for example
 `-Extra '--top-k','40'`.
 
+The per-layer (n-gram) embedding is 13.4 GB, and each token reads only a few of its rows. `run.ps1` leaves it on the
+SSD (`-lzm on`), so keep the GGUF file on a fast local SSD. If nothing else needs the memory, `-Extra '-lzm','off'`
+(`complete` and `server`) loads it into RAM; [Results](#results) has the difference.
+
+The model thinks before it answers. The server returns that text in `reasoning_content`, and it counts towards
+`max_tokens`: with a small limit, `content` comes back empty.
+
 The first answer takes a while: loading the model and packing its weights for the NPU took about 3 minutes here. The
 server is ready when `http://127.0.0.1:8080/health` returns `ok`. Run one NPU process at a time.
 
@@ -124,23 +131,32 @@ Measured on the X2E94100 laptop (48 GB, Windows 11 ARM64, AC power) with `.\run.
 
 | Test | Tokens/s |
 | --- | ---: |
-| pp512 | 1044.7 ± 18.5 |
-| pp1024 | 1221.3 ± 0.2 |
-| pp4096 | 1209.9 ± 0.9 |
-| pp16384 | 1118.1 ± 1.0 |
-| pp32768 | 1010.2 ± 0.3 |
-| tg128 | 23.71 ± 0.03 |
+| pp512 | 872.3 ± 10.0 |
+| pp1024 | 994.6 ± 7.2 |
+| pp4096 | 992.1 ± 0.2 |
+| pp16384 | 954.9 ± 6.4 |
+| pp32768 | 913.0 ± 9.4 |
+| tg128 | 22.83 ± 0.40 |
+
+llama-bench prompts are random tokens, so almost every one reads new rows of the n-gram embedding from the SSD. Real
+text costs less. The same 2243-token English prompt and 200 generated tokens, with identical output:
+
+| n-gram embedding | Prompt, tokens/s | Generation, tokens/s | Load | Least free memory while loading |
+| --- | ---: | ---: | ---: | ---: |
+| On the SSD (default), two runs | 845, 847 | 22.6, 22.7 | 156 s, 151 s | 13.1 GB, 13.7 GB |
+| In RAM (`-lzm off`), one run | 929 | 22.9 | 192 s | 1.8 GB |
 
 - `llama-completion` with "The capital of France is" continues "Paris. The capital of Germany is Berlin. ...";
-  with a 2447-token prompt it answers "The capital of France is Paris." (prompt 1140 tokens/s, 23.2 tokens/s
-  generation).
-- `llama-server` answers chat requests at 23.4 to 23.7 tokens/s. Serving, its working set is 32 GB and 8 GB of the
-  48 GB stay available; while it loads, the working set peaks at 39 GB.
+  with a 2447-token prompt it answers "The capital of France is Paris.".
+- `llama-server` answered a chat request at 22.5 tokens/s. Serving, its working set was 25.5 GB and 13.6 GB of the
+  48 GB stayed available.
 - After an NPU process exits, Windows took more than a minute (less than ten) to return its memory. Start the next
   one only when the memory is free again.
 - Model load, including packing the weights for the NPU, takes about 3 minutes.
-- In some runs the first prompt tests after loading were up to 25% slower than the same tests a few minutes later in
-  the same process; the cause is not known. Compare speeds from a process that has run for a few minutes.
+- Prompt speed rises while a process runs, as more rows of the n-gram embedding are in memory. With `-lzm off` the
+  first minutes are slow too: loading leaves about 2 GB free, Windows pages part of the table out, and it comes back
+  row by row. The NPU time per call is constant in both cases. After a few minutes `-lzm off` reached 1202 tokens/s
+  in pp1024.
 - [The check against the CPU](#check-the-npu-against-the-cpu) on all 15 subparts, 2048 tokens of real text (512 in
   decode): median relative error per token 0.004 to 0.056, largest 0.21 (subpart 12, one token, the same in decode
   and in both prefill programs). Repeated runs gave identical bytes for every subpart and program.

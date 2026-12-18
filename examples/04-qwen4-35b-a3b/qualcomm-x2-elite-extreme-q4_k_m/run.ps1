@@ -32,7 +32,10 @@ $ctx = ((Get-Content $manifest | Where-Object { $_ -like "capacity *" }) -split 
 
 # These stay on the CPU: token embedding, per-layer embedding, hc_head and the output head.
 $cpu = '^token_embd\.weight=CPU', '^per_layer_token_embd.*=CPU', '^hc_head.*=CPU', '^output.*=CPU'
-$npu = "-m", $Gguf, "-dev", "FlagOS:Hexagon:0", "-ngl", "99", "-t", "12", "-b", "1024", "-ub", "1024"
+# -lzm on: the 13.4 GB per-layer (n-gram) embedding stays on the SSD and its rows are read on demand. llama.cpp turns
+# this off by itself for a device without mmap; in RAM, the table leaves Windows about 2 GB free while the model loads.
+$npu = "-m", $Gguf, "-dev", "FlagOS:Hexagon:0", "-ngl", "99", "-t", "12", "-b", "1024", "-ub", "1024", `
+    "-lzm", "on"
 Write-Host "Loading the model and packing its weights for the NPU takes about 3 minutes." -ForegroundColor Cyan
 # llama.cpp logs to stderr. Windows PowerShell turns that into error records when the output is redirected, and
 # "Stop" would end the script on the first one, so only the exit code counts from here on.
