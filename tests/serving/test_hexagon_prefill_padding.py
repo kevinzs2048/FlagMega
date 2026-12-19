@@ -116,12 +116,15 @@ def test_valid_rows_claimed_only_when_every_kernel_honors_it():
     assert not _valid_rows({"render_calls": []})
 
 
-def test_padded_tail_stays_inside_the_valid_rows_field():
+@pytest.mark.parametrize("rest,padded", [(1000, True), (1023, True), (1024, False), (1500, False)])
+def test_padded_tail_stays_inside_the_valid_rows_field(rest, padded):
     backend = _backend(True)
     backend.prefill_sets = {size: [] for size in (2048, 16)}
-    backend.prefill(list(range(2048 + 1000)))  # 1000 rows would need a 2048-row tail (> 1023 valid rows)
-    assert all(kind == "decode" or size <= 0x3ff or valid == size for kind, valid, size, _ in backend.calls)
-    assert sum(valid for kind, valid, size, _ in backend.calls) == 3048
+    backend.prefill(list(range(2048 + rest)))
+    # The launch field has 10 bits: it holds the valid rows, whatever the chunk's size.
+    assert all(kind == "decode" or valid <= 0x3ff or valid == size for kind, valid, size, _ in backend.calls)
+    assert any(size == 2048 and valid == rest for kind, valid, size, _ in backend.calls) == padded
+    assert sum(valid for kind, valid, size, _ in backend.calls) == 2048 + rest
 
 
 def test_shared_session_wire_and_launch_chain():
