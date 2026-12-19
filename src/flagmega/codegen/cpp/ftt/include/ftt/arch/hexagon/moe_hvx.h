@@ -3237,9 +3237,16 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
             g_moe_hmx_stats.init_us += HAP_perf_get_time_us() - ti0;
         }
 
+        static unsigned s_act_ready[4096];
+        const bool stream = total_rt_all <= 4096 && max_e_rt <= max_batch_rt;
+        const int64_t act_cap = max_batch_rt;  // row tiles of the activation ring
         for (int b0 = 0; b0 < n_active;) {
             int b1 = b0, tot_rt = 0;
-            while (b1 < n_active) {
+            if (stream) {
+                for (; b1 < n_active; ++b1) active[b1].rt0 = active[b1].g_rt0;
+                tot_rt = total_rt_all;
+                memset(s_act_ready, 0, size_t(total_rt_all) * sizeof(s_act_ready[0]));
+            } else while (b1 < n_active) {
                 if (tot_rt > 0 && tot_rt + active[b1].n_rt > max_batch_rt) break;
                 if (active[b1].n_rt > max_batch_rt) { release_vtcm(); return false; }
                 active[b1].rt0 = tot_rt;
@@ -3252,17 +3259,12 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
 
             // Step 2a: Direct 4-deep 32 KB linear UDMA of pre-packed FP16 HMX tiles straight into vtcm + act_off,
             // followed by ultra-fast in-place VTCM FP16 row_amax & conditional scaling (only when |act| > 16.0).
-            auto pack_fn = [&](unsigned part, unsigned parts) {
-                const int64_t rt0 = int64_t(tot_rt) * part / parts;
-                const int64_t rt1 = int64_t(tot_rt) * (part + 1) / parts;
-                if (rt0 >= rt1) return;
-                const uint64_t rt_bytes = uint64_t(k_tiles) * hmx_tile_bytes;  // 32 KB for F=512
-                const unsigned char *const batch_act_src =
-                    reinterpret_cast<const unsigned char *>(s.act) + size_t(active[b0].g_rt0) * size_t(rt_bytes);
-                udma_ring &ring = g_udma_rings[part];
-                auto push_rt = [&](int64_t grt) -> udma_descriptor * {
+            const uint64_t rt_bytes = uint64_t(k_tiles) * hmx_tile_bytes;  // 32 KB for F=512
+            const unsigned char *const batch_act_src =
+                reinterpret_cast<const unsigned char *>(s.act) + size_t(active[b0].g_rt0) * size_t(rt_bytes);
+                auto push_rt = [&](udma_ring &ring, int64_t grt) -> udma_descriptor * {
                     const unsigned char *src = batch_act_src + size_t(grt) * size_t(rt_bytes);
-                    unsigned char *dst = vtcm + act_off + size_t(grt) * size_t(rt_bytes);
+                    unsigned char *dst = vtcm + act_off + size_t(grt % act_cap) * size_t(rt_bytes);
                     if (rt_bytes <= 0xffffu)
                         return p2_bypass ? udma_push(ring, src, dst, unsigned(rt_bytes))
                                          : udma_push_l2(ring, src, dst, unsigned(rt_bytes));
@@ -3274,16 +3276,10 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     }
                     return last;
                 };
-                constexpr int64_t U_DEEP = 4;
-                udma_descriptor *pend[U_DEEP] = {};
-                for (int64_t i = 0; i < U_DEEP && rt0 + i < rt1; ++i) pend[i] = push_rt(rt0 + i);
-                const HVX_Vector abs16 = Q6_Vh_vsplat_R(0x7fff);
-                const int kt_n = int(k_tiles);
-                int cur_bi = b0;
-                for (int64_t grt = rt0; grt < rt1; ++grt) {
-                    const unsigned slot = unsigned((grt - rt0) & (U_DEEP - 1));
-                    udma_wait(pend[slot]);
-                    if (grt + U_DEEP < rt1) pend[slot] = push_rt(grt + U_DEEP);
+            const HVX_Vector abs16 = Q6_Vh_vsplat_R(0x7fff);
+            const int kt_n = int(k_tiles);
+            // Row tile grt is in VTCM: scale the rows whose |act| would overflow FP16.
+            auto finish_rt = [&](int64_t grt, int &cur_bi) {
                     while (cur_bi + 1 < b1 && active[cur_bi + 1].rt0 <= grt) ++cur_bi;
                     while (cur_bi > b0 && active[cur_bi].rt0 > grt) --cur_bi;
                     const auto &ae = active[cur_bi];
@@ -3291,7 +3287,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     const int32_t nr = (ae.n_rows - row_base < 32) ? (ae.n_rows - row_base) : 32;
                     const int32_t *slots_e = s.expert_slots + s.expert_start[ae.expert] + ae.slot_off + row_base;
                     HVX_Vector *__restrict grt_base = reinterpret_cast<HVX_Vector *>(
-                        vtcm + act_off + size_t(grt) * size_t(rt_bytes));
+                        vtcm + act_off + size_t(grt % act_cap) * size_t(rt_bytes));
                     const int n_pairs = (nr + 1) >> 1;
                     if (n_pairs < 16) {
                         const HVX_Vector zv = Q6_V_vzero();
@@ -3313,7 +3309,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                                     dst_base[kt_s * 16] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vmpy_VhfVhf(dst_base[kt_s * 16], inv_v));
                             }
                         }
-                        continue;
+                        return;
                     }
                     for (int p = 0; p < n_pairs; ++p) {
                         HVX_Vector *__restrict dst_base = grt_base + p;
@@ -3355,10 +3351,45 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         }
                         if (hs == 0 && use_cached_inv) s_dn_inv_pair[g_rt * 16 + p] = inv_u32;
                     }
+            };
+            auto pack_fn = [&](unsigned part, unsigned parts) {
+                const int64_t rt0 = int64_t(tot_rt) * part / parts;
+                const int64_t rt1 = int64_t(tot_rt) * (part + 1) / parts;
+                udma_ring &ring = g_udma_rings[part];
+                constexpr int64_t U_DEEP = 4;
+                udma_descriptor *pend[U_DEEP] = {};
+                for (int64_t i = 0; i < U_DEEP && rt0 + i < rt1; ++i) pend[i] = push_rt(ring, rt0 + i);
+                int cur_bi = b0;
+                for (int64_t grt = rt0; grt < rt1; ++grt) {
+                    const unsigned slot = unsigned((grt - rt0) & (U_DEEP - 1));
+                    udma_wait(pend[slot]);
+                    if (grt + U_DEEP < rt1) pend[slot] = push_rt(ring, grt + U_DEEP);
+                    finish_rt(grt, cur_bi);
                 }
             };
+            // The stream's loads: a worker claims the next row tile once its ring slot is free (act_free: every tile
+            // below it has been multiplied) and keeps one more transfer in flight.
+            unsigned act_claim = 0, act_free = 0;
+            struct act_worker { int64_t grt[2]; udma_descriptor *d[2]; int n, bi; } act_w[pool_parts] = {};
+            auto load_act = [&](unsigned part) -> bool {
+                act_worker &a = act_w[part];
+                while (a.n < 2) {
+                    unsigned c = __atomic_load_n(&act_claim, __ATOMIC_ACQUIRE);
+                    if (c >= unsigned(tot_rt) || c >= __atomic_load_n(&act_free, __ATOMIC_ACQUIRE) + unsigned(act_cap)) break;
+                    if (!__atomic_compare_exchange_n(&act_claim, &c, c + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+                    a.grt[a.n] = c;
+                    a.d[a.n++] = push_rt(g_udma_rings[part], c);
+                }
+                if (a.n == 0) return false;
+                udma_wait(a.d[0]);
+                const int64_t grt = a.grt[0];
+                finish_rt(grt, a.bi);
+                __atomic_store_n(&s_act_ready[grt], 1u, __ATOMIC_RELEASE);
+                a.grt[0] = a.grt[1]; a.d[0] = a.d[1]; --a.n;
+                return true;
+            };
             uint64_t tp0 = HAP_perf_get_time_us();
-            parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(pack_fn) *>(o))(p, ps); }, &pack_fn);
+            if (!stream) parallel_parts([](void *o, unsigned p, unsigned ps) { (*static_cast<decltype(pack_fn) *>(o))(p, ps); }, &pack_fn);
             g_moe_hmx_stats.pack_dn_us += HAP_perf_get_time_us() - tp0;
 
             moe_hmx_prod_state prods[n_prods] = {};
@@ -3619,6 +3650,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         unsigned ow, sl, head_next;
                         moe_hmx_dn_item item;
                         int64_t rel_g0, rel_g1;
+                        unsigned act_rel;  // row tiles below it are no longer read
                     };
                     dn_pend_entry pfifo[DN_DELAY] = {};
                     unsigned pf_head = 0, pf_tail = 0;
@@ -3632,10 +3664,17 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                         __atomic_store_n(&queues[e.ow].head, e.head_next, __ATOMIC_RELEASE);
                         for (int64_t gg = e.rel_g0; gg < e.rel_g1; ++gg)
                             __atomic_fetch_add(&prods[unsigned(gg % n_prods)].consumed, 1u, __ATOMIC_RELEASE);
+                        if (e.act_rel) __atomic_store_n(&act_free, e.act_rel, __ATOMIC_RELEASE);
                     };
                     auto drain_all_dn = [&]() { while (pf_tail < pf_head) pop_one_dn(); };
                     for (int bi = b0; bi < b1; ++bi) {
                         const auto &ae = active[bi];
+                        if (stream)
+                            for (int32_t rt = 0; rt < ae.n_rt; ++rt)
+                                while (!__atomic_load_n(&s_act_ready[ae.g_rt0 + rt], __ATOMIC_ACQUIRE)) {
+                                    if (pf_tail < pf_head) pop_one_dn();
+                                    else hmx2_spin();
+                                }
                         for (int64_t grp = 0; grp < dn_groups; ++grp) {
                             const int64_t g0_cur = g;
                             for (int64_t ck = 0; ck < chunks_panel; ++ck, ++g) {
@@ -3663,7 +3702,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                                     }
                                 }
                                 const unsigned sl = head % q_cap;
-                                const uint32_t x_off = act_off + uint32_t((ae.rt0 + rt) * k_tiles) * hmx_tile_bytes;
+                                const uint32_t x_off = act_off + uint32_t(((ae.rt0 + rt) % act_cap) * k_tiles) * hmx_tile_bytes;
                                 const uint32_t dst_base = q_off + (ow * dn_q_sz + sl * unsigned(panel_batch)) * hmx_tile_bytes;
                                 uint32_t last_dst = dst_base;
                                 for (int64_t pb = 0; pb < panel_batch; ++pb) {
@@ -3678,7 +3717,8 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                                 if (pf_head - pf_tail == DN_DELAY) pop_one_dn();
                                 pfifo[pf_head++ % DN_DELAY] = {
                                     last_dst, ow, sl, head + 1, {ae.expert, int32_t(p0), (ae.slot_off >> 5) + rt},
-                                    is_last_of_grp ? g0_cur : 0, is_last_of_grp ? g1_cur : 0
+                                    is_last_of_grp ? g0_cur : 0, is_last_of_grp ? g1_cur : 0,
+                                    is_last_of_grp && grp + 1 == dn_groups ? unsigned(ae.rt0 + ae.n_rt) : 0u
                                 };
                                 local_head[ow] = head + 1;
                             }
@@ -3701,11 +3741,12 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                     pend[i] = udma_push(ring, chunk_src(w + i * n_prods), stage + i * udma_unit, udma_unit);
                 for (int64_t i = 0; i < n_my; ++i) {
                     const unsigned idx = unsigned(i);
+                    if (stream) load_act(part);
                     if (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers) {
                         const uint64_t tc0 = MOE_TR_PC();
                         while (idx >= __atomic_load_n(&prods[w].consumed, __ATOMIC_ACQUIRE) + buffers) {
                             const uint64_t td1 = MOE_TR_PC();
-                            const bool dr = drain_any(w);
+                            const bool dr = (stream && load_act(part)) || drain_any(w);
                             if (!dr) hmx2_spin();
                         }
                     }
@@ -3732,7 +3773,7 @@ __attribute__((noinline)) inline bool moe_hmx_q4k_prefill(
                 const uint64_t ttail0 = MOE_TR_PC();
                 while (!__atomic_load_n(&hmx_done, __ATOMIC_ACQUIRE) || any_q_pending()) {
                     const uint64_t td1 = MOE_TR_PC();
-                    const bool dr = drain_any(w);
+                    const bool dr = (stream && load_act(part)) || drain_any(w);
                     if (!dr) hmx2_spin();
                 }
             };
@@ -4975,14 +5016,17 @@ inline void routed_experts_rows(int64_t T, const float *router, const unsigned c
             }
         }
     }, &qj);
-    // Group slots (row * K + k) by expert (counting sort, rows ascending).
+    // Group slots (row * K + k) by expert (counting sort, rows ascending). A padded call's rows after the valid ones
+    // go to no expert (their result is the shared expert's alone): as copies of one row they would all load the same
+    // K experts. They are the last rows, so the valid rows keep their places in the experts' tiles.
+    const int64_t routed_slots = valid_rows(T) * K;
     for (int64_t e = 0; e <= E; ++e) s.expert_start[e] = 0;
-    for (int64_t sl = 0; sl < T * K; ++sl) ++s.expert_start[s.slot_expert[sl] + 1];
+    for (int64_t sl = 0; sl < routed_slots; ++sl) ++s.expert_start[s.slot_expert[sl] + 1];
     for (int64_t e = 0; e < E; ++e) s.expert_start[e + 1] += s.expert_start[e];
     {
         int32_t fill[moe_max_experts];
         for (int64_t e = 0; e < E; ++e) fill[e] = s.expert_start[e];
-        for (int64_t sl = 0; sl < T * K; ++sl) s.expert_slots[fill[s.slot_expert[sl]]++] = int32_t(sl);
+        for (int64_t sl = 0; sl < routed_slots; ++sl) s.expert_slots[fill[s.slot_expert[sl]]++] = int32_t(sl);
     }
 #if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     if (hmx_vtcm) {
