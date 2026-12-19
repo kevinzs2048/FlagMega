@@ -95,7 +95,7 @@ int fmr_plan_prefill(int64_t n, int64_t room, const fmr_prefill_program * progra
             int tail = -1; /* the smallest program holding the rest */
             for (int j = 0; j < n_sizes; ++j) {
                 const int r = programs[order[j]].rows;
-                if (rest <= r && r <= FMR_VALID_ROWS_MAX && (tail < 0 || r < programs[tail].rows)) tail = order[j];
+                if (rest <= r && rest <= FMR_VALID_ROWS_MAX && (tail < 0 || r < programs[tail].rows)) tail = order[j];
             }
             if (rest > 1 && (tail < 0 || whole * top->rows + programs[tail].rows > room)) continue;
             const int     use_tail = rest > 1, last = rest == 1;

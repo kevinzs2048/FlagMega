@@ -1341,7 +1341,7 @@ class HexagonPipelineBackend:
             for top in sizes:
                 whole = len(tokens) // top
                 rest = len(tokens) - whole * top
-                fits = [size for size in sizes if rest <= size <= 0x3ff]  # valid rows: a 10-bit field
+                fits = [size for size in sizes if rest <= size and rest <= 0x3ff]  # valid rows: a 10-bit field
                 if rest > 1 and (not fits or whole * top + min(fits) > self.capacity):
                     continue  # a rest no padded chunk may take: the exact plan
                 tail = min(fits) if rest > 1 else 0  # one last token runs on the decode parts

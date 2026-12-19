@@ -56,6 +56,17 @@ def test_measured_costs_pick_the_cheaper_plan(plan):
     assert plan(256, 8192, progs, 40.0, measured=True, padding=True, logits=True) == [(128, 128), (128, 128)]
 
 
+def test_valid_rows_not_chunk_size_are_limited_to_ten_bits(plan):
+    # a 1024-row chunk may hold a padded rest (at most 1023 valid rows)
+    progs = [(1024, 833.0), (512, 438.0)]
+    flags = dict(measured=True, padding=True, logits=True)
+    assert plan(789, 4096, progs, 31.0, **flags) == [(1024, 789)]
+    assert plan(1813, 4096, progs, 31.0, **flags) == [(1024, 1024), (1024, 789)]
+    assert plan(500, 4096, progs, 31.0, **flags) == [(512, 500)]
+    # a larger chunk cannot say that 1500 of its rows are valid
+    assert plan(1500, 4096, [(2048, 1.0), (512, 438.0)], 31.0, **flags) == [(512, 512), (512, 512), (512, 476)]
+
+
 def test_one_token_is_a_decode_step(plan):
     assert plan(1, 8192, [(s, 0.0) for s in SIZES], padding=True, logits=True) == [(None, 1)]
 
