@@ -370,8 +370,7 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         }
 {% if call.w8a8_core_fp16_out | default(false) %}
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-        if (ftt_chunked && ftt_core_at(1) == {{ call.value_heads * call.value_dim }}LL
-            && ftt::hexagon::valid_rows({{ call.tokens }}LL) == {{ call.tokens }}LL)
+        if (ftt_chunked && ftt_core_at(1) == {{ call.value_heads * call.value_dim }}LL)
             ftt::hexagon::hmx_w8a8::g_gdn_core_fp16_arm = true;
 #endif
 {% endif %}

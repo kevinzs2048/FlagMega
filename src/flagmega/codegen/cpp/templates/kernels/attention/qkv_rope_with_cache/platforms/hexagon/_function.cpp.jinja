@@ -202,8 +202,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                         k_inl = true; k_slot = si;
                     }
                 }
-                const bool want_q_fp16 = {{ "true" if call.w8a8_q_fp16_out | default(false) else "false" }}
-                                         && (ftt::hexagon::valid_rows({{ call.num_tokens }}LL) == {{ call.num_tokens }}LL);
+                const bool want_q_fp16 = {{ "true" if call.w8a8_q_fp16_out | default(false) else "false" }};
                 if (ftt::hexagon::hmx_w8a8::qkv_rope_udma_qkv_impl<int(f_dim), int(f_rot)>(
                         fq_in + f_qin0, fq_st + f_qsq0, fq_sc, fq_bi, fq_out + f_qdst0,
                         f_qh, {{ call.q.epsilon }}f, f_q_bias, q_inl,

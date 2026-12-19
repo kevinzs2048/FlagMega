@@ -47,7 +47,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
 {% if call.w8a8_fp16_out | default(false) %}
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-        if (ftt_dense > 0 && ftt_tokens == {{ call.tokens }}LL && ftt_r_rows == {{ call.local_capacity }}LL)
+        if (ftt_dense > 0 && ftt_r_rows == {{ call.local_capacity }}LL)
             ftt::hexagon::hmx_w8a8::g_gdn_conv_fp16_out_arm = true;
 #endif
 {% endif %}
@@ -60,6 +60,21 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     {{ call.local_capacity }}LL, ftt_weight_at(1) - ftt_weight_at(0), {{ call.weight_kernel_stride }}LL, 1LL, 0LL, 0LL))
                 __builtin_trap();
         return;
+{% endif %}
+{% if call.tokens > 1 %}
+        if (ftt_dense > 0 && ftt_tokens != {{ call.tokens }}LL) {
+            if (ftt::hexagon::gdn_conv_padded<{{ call.history }}, {{ "true" if call.current_first else "false" }},
+                    {{ "true" if call.round_products else "false" }}, {{ "true" if call.round_before_activation else "false" }}>(
+                    ftt_gdn_qkv, ftt_gdn_state, ftt_gdn_weight + ftt_weight_at(0), ftt_gdn_result,
+                    {{ call.local_capacity }}LL, ftt_weight_at(1) - ftt_weight_at(0), {{ call.weight_kernel_stride }}LL,
+                    {{ call.tokens }}LL, ftt_x_rows, ftt_r_rows, ftt_tokens))
+                return;
+{% if call.w8a8_fp16_out | default(false) %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+            ftt::hexagon::hmx_w8a8::g_gdn_conv_fp16_out_arm = false;
+#endif
+{% endif %}
+        }
 {% endif %}
         if (ftt_dense > 0
             && ftt::hexagon::gdn_conv_decode<{{ call.history }}, {{ "true" if call.current_first else "false" }},

@@ -177,3 +177,25 @@ def test_shared_session_wire_and_launch_chain():
     assert int(p0.views["input_ids"][0]) == 7
     assert p0.dsp_us == 1234 and p1.dsp_us == 0.0
     assert int(rest[0][0]) == 5 and float(logits[0, 0]) == 3.0
+
+
+@pytest.mark.parametrize("template", [
+    "attention/paged_attention_combine", "attention/qkv_rope_with_cache", "quantized/block_fp8",
+    "recurrent/gdn_convolution", "recurrent/gdn_recurrent"])
+def test_padded_chunk_keeps_the_fp16_handoffs(template):
+    """A kernel that hands FP16 rows to the next one must not stop doing so for a padded chunk: a chunk four rows short
+    of full once took 150 ms more than a full one that way."""
+    from pathlib import Path
+
+    import flagmega.codegen.cpp as cpp
+
+    text = "".join(path.read_text() for path in
+                   (Path(cpp.__file__).parent / "templates" / "kernels" / template / "platforms" / "hexagon").glob("*.jinja"))
+    # The statement that arms the hand-off, with the lines before it that hold its condition.
+    armed = [" ".join(text[:at].split("\n")[-lines:]) + text[at:text.index(";", at)] for name, lines in (
+                 ("g_attn_combine_arm = {", 10), ("want_q_fp16 =", 1), ("g_fp16_out_arm =", 1),
+                 ("g_gdn_conv_fp16_out_arm = true", 3), ("g_gdn_core_fp16_arm = true", 3))
+             for at in [text.find(name)] if at >= 0]
+    assert armed
+    for statement in armed:
+        assert "valid_rows" not in statement and "ftt_tokens ==" not in statement, statement

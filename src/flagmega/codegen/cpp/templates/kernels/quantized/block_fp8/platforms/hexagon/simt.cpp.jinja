@@ -29,7 +29,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
 {% if call.w8a8_fp16_out | default(false) and plan.name.startswith("hmx") %}
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-    ftt::hexagon::hmx_w8a8::g_fp16_out_arm = {{ "true" if plan.stride == call.local_n_capacity else "false" }} && ftt::hexagon::valid_rows({{ rows }}LL) == {{ rows }}LL;
+    ftt::hexagon::hmx_w8a8::g_fp16_out_arm = {{ "true" if plan.stride == call.local_n_capacity else "false" }};
 #endif
 {% endif %}
     if (!ftt::hexagon::{{ plan.entry }}<{{ plan.arguments }}>(ftt_source_at, ftt_row_at, ftt_active, {{ call.local_n_capacity }}LL,
@@ -74,8 +74,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
 {% if call.w8a8_fp16_out | default(false) %}
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
-        ftt::hexagon::hmx_w8a8::g_fp16_out_arm = (ftt_direct > 0) && (ftt_direct_stride == {{ call.local_n_capacity }}LL)
-                                                 && (ftt::hexagon::valid_rows({{ rows }}LL) == {{ rows }}LL);
+        ftt::hexagon::hmx_w8a8::g_fp16_out_arm = (ftt_direct > 0) && (ftt_direct_stride == {{ call.local_n_capacity }}LL);
 #endif
 {% endif %}
         if (ftt_direct > 0 && ftt::hexagon::{{ ftt_pfx }}hmx_rows<{{ ftt_targ }}{{ call.k }}, {{ rows }}>(ftt_source_at,

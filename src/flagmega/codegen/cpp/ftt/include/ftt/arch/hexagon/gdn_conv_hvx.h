@@ -302,14 +302,14 @@ inline bool gdn_conv_dma_cb(const float *x, float *state, const float *weight, f
 template <int64_t CB, int64_t T_TILE, int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation>
 inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight, float *result, int64_t channels,
                                int64_t channel_stride, int64_t tap_stride, int64_t tokens, int64_t x_stride,
-                               int64_t r_stride) {
+                               int64_t r_stride, int64_t state_tokens = -1) {
     constexpr int V = 4;
     constexpr int64_t n_sub = CB / 128;
     constexpr int64_t cb_vecs = CB / 32;
     constexpr unsigned nbuf = 3;
     const int64_t t_step = tokens < T_TILE ? tokens : T_TILE;
     const uint64_t block_bytes = uint64_t(t_step) * CB * 4;
-    const uint64_t meta_bytes = (uint64_t((2 * History + 1) * cb_vecs) * 128u + 2047u) & ~2047u;
+    const uint64_t meta_bytes = (uint64_t((3 * History + 1) * cb_vecs) * 128u + 2047u) & ~2047u;
     const uint64_t per_part = nbuf * block_bytes + meta_bytes;
     if (channels % CB || CB % 128 || CB * 4 > 0xffff || t_step > 0xffff || x_stride * 4 > 0xffff || r_stride * 4 > 0xffff
         || per_part * pool_parts > hmx_vtcm_bytes)
@@ -363,8 +363,10 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
         unsigned char *vtcm;
         uint64_t block_bytes, per_part;
         bool use_bypass, packed, in_fp16, out_fp16;
+        int64_t state_tokens;  // the state is left as these first tokens leave it
     } job{x, state, weight, result, channel_stride, tap_stride, tokens, eff_t_step, x_stride, r_stride, channels / CB, conv_vtcm,
-          block_bytes, per_part, use_bypass, (History == 3 && channel_stride == 4 && tap_stride == 1), in_fp16, out_fp16};
+          block_bytes, per_part, use_bypass, (History == 3 && channel_stride == 4 && tap_stride == 1), in_fp16, out_fp16,
+          state_tokens < 0 ? tokens : state_tokens};
 
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {
         const job_t &job = *static_cast<const job_t *>(opaque);
@@ -377,6 +379,8 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
         };
         HVX_Vector *const vtcm_tap = reinterpret_cast<HVX_Vector *>(area + nbuf * job.block_bytes);
         HVX_Vector *const vtcm_past = vtcm_tap + (History + 1) * cb_vecs;
+        HVX_Vector *const vtcm_keep = vtcm_past + History * cb_vecs;  // padded rows: the state after state_tokens
+        const bool keep = job.state_tokens != job.tokens;
         udma_descriptor *in_dma[nbuf] = {nullptr, nullptr, nullptr};
         udma_descriptor *out_dma[nbuf] = {nullptr, nullptr, nullptr};
         const int64_t n_strips = (job.tokens + job.t_step - 1) / job.t_step;
@@ -432,6 +436,9 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
                 }
             }
 
+            if (keep)  // fewer tokens than taps: the old state shifted by them
+                for (int64_t h = 0; h + job.state_tokens < History; ++h)
+                    for (int64_t v = 0; v < cb_vecs; ++v) vtcm_keep[h * cb_vecs + v] = vtcm_past[(h + job.state_tokens) * cb_vecs + v];
             auto fetch_strip = [&](int64_t s, unsigned b) {
                 const int64_t t0 = s * job.t_step;
                 const int64_t nt = (job.tokens - t0 < job.t_step) ? (job.tokens - t0) : job.t_step;
@@ -480,6 +487,24 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
                     }
                 }
                 const bool direct_h_in = job.in_fp16 && job.out_fp16;
+                if (keep) {  // the last History valid inputs, before the strip is overwritten in place
+                    for (int h = 0; h < History; ++h) {
+                        const int64_t t = job.state_tokens - History + h - t0;
+                        if (t < 0 || t >= nt) continue;
+                        HVX_Vector *const to = vtcm_keep + h * cb_vecs;
+                        if (direct_h_in) {
+                            const HVX_Vector *row = reinterpret_cast<const HVX_Vector *>(reinterpret_cast<const _Float16 *>(buf[b]) + t * CB);
+                            for (int64_t k = 0; k < CB / 64; ++k) {
+                                const HVX_VectorPair w = Q6_Wsf_vcvt_Vhf(Q6_Vh_vshuff_Vh(row[k]));
+                                to[2 * k] = Q6_V_lo_W(w);
+                                to[2 * k + 1] = Q6_V_hi_W(w);
+                            }
+                        } else {
+                            const HVX_Vector *row = reinterpret_cast<const HVX_Vector *>(buf[b] + t * CB);
+                            for (int64_t v = 0; v < cb_vecs; ++v) to[v] = row[v];
+                        }
+                    }
+                }
                 const _Float16 *in_h_base = direct_h_in ? reinterpret_cast<const _Float16 *>(buf[b])
                                                         : (reinterpret_cast<const _Float16 *>(buf[b]) + job.t_step * CB);
                 _Float16 *out_h_base = reinterpret_cast<_Float16 *>(buf[b]);
@@ -699,11 +724,12 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
                 }
             }
 
+            const HVX_Vector *const new_state = keep ? vtcm_keep : vtcm_past;
             if (!gdn_spec_verify_active()) {
                 if constexpr (History == 3) {
                     for (int64_t v = 0; v < cb_vecs; ++v) {
                         HVX_Vector sh[3], sx[3];
-                        for (int i = 0; i < 3; ++i) sh[i] = vtcm_past[i * cb_vecs + v];
+                        for (int i = 0; i < 3; ++i) sh[i] = new_state[i * cb_vecs + v];
                         conv_state3_join(sh, sx);
                         auto *sp = reinterpret_cast<HVX_UVector *>(job.state + (blk_base + 32 * v) * 3);
                         for (int i = 0; i < 3; ++i) sp[i] = sx[i];
@@ -714,7 +740,7 @@ inline bool gdn_conv_dma_tiled(const float *x, float *state, const float *weight
                         alignas(128) float history[History][128];
                         for (int v = 0; v < V; ++v)
                             for (int h = 0; h < History; ++h)
-                                *reinterpret_cast<HVX_Vector *>(&history[h][32 * v]) = vtcm_past[h * cb_vecs + sub * V + v];
+                                *reinterpret_cast<HVX_Vector *>(&history[h][32 * v]) = new_state[h * cb_vecs + sub * V + v];
                         for (int g = 0; g < 16; ++g) {
                             float *group = job.state + (base / 8 + g) * History * 8;
                             for (int h = 0; h < History; ++h) memcpy(group + h * 8, &history[h][8 * g], 32);
@@ -793,6 +819,25 @@ inline bool gdn_conv_dma(const float *x, float *state, const float *weight, floa
         x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride);
 }
 #endif
+
+// A padded chunk: all `tokens` rows convolved (the padded ones are finite rows nobody reads), the state left as the
+// first `valid` ones leave it. false, with nothing written: the caller runs the valid rows alone.
+template <int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation, class X, class S, class W,
+          class R>
+inline bool gdn_conv_padded(const X *x, S *state, const W *weight, R *result, int64_t channels, int64_t channel_stride,
+                            int64_t tap_stride, int64_t tokens, int64_t x_stride, int64_t r_stride, int64_t valid) {
+#if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    if constexpr (std::is_same_v<std::remove_cv_t<X>, float> && std::is_same_v<std::remove_cv_t<S>, float>
+                  && std::is_same_v<std::remove_cv_t<W>, float> && std::is_same_v<std::remove_cv_t<R>, float>) {
+        if (tokens < 64 || gdn_spec_verify_active()) return false;
+        return gdn_conv_dma_tiled<1024, 64, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
+                   x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride, valid)
+            || gdn_conv_dma_tiled<512, 128, History, CurrentFirst, RoundProducts, RoundBeforeActivation>(
+                   x, state, weight, result, channels, channel_stride, tap_stride, tokens, x_stride, r_stride, valid);
+    }
+#endif
+    return false;
+}
 
 template <int History, bool CurrentFirst, bool RoundProducts, bool RoundBeforeActivation, class X, class S, class W,
           class R>

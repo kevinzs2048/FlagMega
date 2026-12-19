@@ -20,23 +20,18 @@ static FTT_DEVICE void {{ call.symbol }}__arm_combine({{ entry.device_signature(
     if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
         constexpr ftt::dim_t ftt_ho_rows = {{ call.handoff_rows }}LL;
         constexpr ftt::dim_t ftt_ho_width = {{ call.handoff_width }}LL;
-        if (ftt::hexagon::valid_rows(ftt_ho_rows) == ftt_ho_rows) {
-            const ftt::dim_t attention_output_offsets = 0;
-            const ftt::dim_t attention_part = 0;
-            const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
-            (void)attention_output_offsets; (void)attention_part; (void)attention_index;
-            const ftt::dim_t ftt_rbase = {{ call.result_offset | cppexpr }};
-            ftt::hexagon::hmx_w8a8::g_attn_combine_arm = {
-                ftt_result + ftt_rbase, ftt_ho_rows, ftt_ho_width,
-                {{ "true" if call.w8a8_skip_ddr_write | default(false) else "false" }},
-                {{ "true" if call.w8a8_handoff_fwht | default(false) else "false" }},
-                {{ "true" if call.fuse_into_partial_fp16_ddr | default(false) else "false" }},
-                true, false
-            };
-        } else {
-            ftt::hexagon::hmx_w8a8::g_attn_combine_arm.armed = false;
-            ftt::hexagon::hmx_w8a8::g_attn_combine_arm.consumed = false;
-        }
+        const ftt::dim_t attention_output_offsets = 0;
+        const ftt::dim_t attention_part = 0;
+        const ftt::dim_t attention_index = {{ call.partial_owner | cppexpr }};
+        (void)attention_output_offsets; (void)attention_part; (void)attention_index;
+        const ftt::dim_t ftt_rbase = {{ call.result_offset | cppexpr }};
+        ftt::hexagon::hmx_w8a8::g_attn_combine_arm = {
+            ftt_result + ftt_rbase, ftt_ho_rows, ftt_ho_width,
+            {{ "true" if call.w8a8_skip_ddr_write | default(false) else "false" }},
+            {{ "true" if call.w8a8_handoff_fwht | default(false) else "false" }},
+            {{ "true" if call.fuse_into_partial_fp16_ddr | default(false) else "false" }},
+            true, false
+        };
     }
 #else
     (void)ftt_result;
