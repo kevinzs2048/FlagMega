@@ -12,6 +12,36 @@
 extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
 {% endif %}
 
+{# Hexagon: what its call fusions put around a call (hexagon_fusion.py): a hyper-connection mix run as one job, whose
+   operators then only are its fallback, and the weights the call starts loading for the product after it. #}
+{% macro hexagon_before(fused) -%}
+{% if fused.hc_decode is defined %}
+{% set hc = fused.hc_decode %}
+    const bool {{ hc.name }} = {% if hc.previous is defined %}{{ hc.previous }} && {% endif %}ftt::hexagon::hc_decode({
+        .streams = {{ hc.streams | cppexpr }},
+{% if hc.previous is defined %}
+        .block = {{ hc.block | cppexpr }}, .gates = ftt::hexagon::g_hcd.gates, .after = {{ hc.after | cppexpr }},
+{% else %}
+        .block = nullptr, .gates = nullptr, .after = nullptr,
+{% endif %}
+        .scale = {{ hc.scale | cppexpr }}, .bias = {{ hc.bias | cppexpr }}, .tile = {{ hc.tile | cppexpr }},
+        .eps = {{ hc.epsilon }}f, .inject = {{ hc.inject | cppexpr }},
+        .down = {{ hc.down | cppexpr }}, .up = {{ hc.up | cppexpr }}, .mixed = {{ hc.mixed | cppexpr }}});
+{% endif %}
+{% if fused.weights_next is defined %}
+{% set load = fused.weights_next %}
+{% if load.kind == "rows" %}
+    ftt::hexagon::weights_next_rows({{ load.weight | cppexpr }}, {{ load.rows }}LL, {{ load.columns }}LL{% if load.second is defined %}, {{ load.second | cppexpr }}{% endif %});
+{% else %}
+    ftt::hexagon::weights_next<{{ load.columns }}>({{ load.weight | cppexpr }}, {{ load.rows }}LL);
+{% endif %}
+{% endif %}
+{%- endmacro %}
+{% macro hexagon_after(fused) -%}
+{% if fused.hc_decode_gates is defined %}
+    if ({{ fused.hc_decode_gates.name }}) ftt::hexagon::hc_decode_gates({{ fused.hc_decode_gates.gates | cppexpr }}, ftt::hexagon::g_hcd.gates);
+{% endif %}
+{%- endmacro %}
 
 {% macro entry_events_body(events) -%}
 {% if not events %}
@@ -57,14 +87,15 @@ extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
 {% endif %}
 {% endif %}
     // tir.call {{ event.call }} -> {{ event.family }}/{{ event.variant }} ({{ event.execution_kind }})
-{% if event.participation_active | default("True") != "True" %}
+{% set fused = (hexagon_calls | default({})).get(event.symbol, {}) %}
+{{ hexagon_before(fused) }}{% if event.participation_active | default("True") != "True" %}
     if ({{ event.participation_active | cppexpr }}) {
         {% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if platform | default("") == "hexagon" and ("_logits" in event.symbol or "_next_token" in event.symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
     }
 {% else %}
-    {% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if platform | default("") == "hexagon" and ("_logits" in event.symbol or "_next_token" in event.symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
+    {% if fused.hc_decode_covers is defined %}if (!{{ fused.hc_decode_covers }}) {% endif %}{% if event.arm_epilogue_symbol | default(none) %}{{ event.arm_epilogue_symbol }}({{ event.arm_epilogue_arguments }}); {% endif %}{% if platform | default("") == "hexagon" and ("_logits" in event.symbol or "_next_token" in event.symbol) %}if (!(ftt_hexagon_launch_flags & 1)) {% endif %}{{ event.symbol }}({{ event.arguments }}{% if platform == "nvidia" and (barrier_abi | default(distributed_entry)) %}{{ ", " if event.arguments }}ftt_grid_barrier{% endif %}{% if program_trace | default(false) %}{{ ", " if event.arguments or (barrier_abi | default(distributed_entry)) }}ftt_program_trace{% endif %});
 {% endif %}
-{% endif %}
+{{ hexagon_after(fused) }}{% endif %}
 {% if program_trace | default(false) %}
     flagmega_program_event(ftt_program_trace, {{ event.cpp_trace_after }});
 {% endif %}
@@ -263,6 +294,14 @@ extern "C" int hexagon_forward_buffers(const unsigned char *in, int in_len, unsi
     unsigned int count;
     __builtin_memcpy(&count, in, 4);
     if (count != {{ signature_arguments | length }}u || in_len < static_cast<int>(4 + 16 * count)) return 91;
+{% if hexagon_hc_matrices | default(0) %}
+    static ftt::hexagon::hcd_inject_memory ftt_hcd_memory;
+    ftt::hexagon::hcd_inject_reserve(ftt_hcd_memory, {{ hexagon_hc_matrices }});
+{% endif %}
+{% for shape in hexagon_moe_rows | default(()) %}
+    // Memory that stays, before the weights are mapped: beside them it would split the address space they need.
+    ftt::hexagon::moe_rows_reserve({{ shape | join("LL, ") }}LL);
+{% endfor %}
     void *arguments[{{ signature_arguments | length }}];
     int mapped[{{ signature_arguments | length }}];
     void *delayed_base[{{ signature_arguments | length }}] = {};

@@ -788,23 +788,9 @@ inline const unsigned char *kq_plan_tail(RowAt row_at, Active active, int64_t ca
 // ---- Q6_K int8_block32 vrmpy path (v79+): shared by MoE I8 stacks and large Q6_K LM heads (>=32K rows) ----
 // Matches llama.cpp Q6_K (Q8_K) activation precision with 8x finer block32 granularity while eliminating
 // vunpack and -32 vsub (3x fewer VMPY/VPERM ops -> saturates 151 GB/s DDR bandwidth).
-struct kq_q6k_i8_entry {
-    uintptr_t rel;
-    unsigned int tag;
-    bool valid;
-};
-inline kq_q6k_i8_entry g_kq_q6k_i8_mats[1024];
+inline panel_set g_kq_q6k_i8_set;
 
-inline bool kq_q6k_is_i8(const unsigned char *base) {
-    uintptr_t rel = 0;
-    unsigned int tag = 0;
-    panel_identity(base, rel, tag);
-    for (const auto &e : g_kq_q6k_i8_mats) {
-        if (!e.valid) break;
-        if (e.rel == rel && e.tag == tag) return true;
-    }
-    return false;
-}
+inline bool kq_q6k_is_i8(const unsigned char *base) { return g_kq_q6k_i8_set.has(base); }
 
 inline void kq_q6k_relayout_i8_units(unsigned char *base, int64_t u0, int64_t u1) {
     using fmt = kq_format<kq_encoding::q6_k>;
@@ -822,12 +808,7 @@ inline void kq_q6k_relayout_i8_units(unsigned char *base, int64_t u0, int64_t u1
 }
 
 inline void kq_q6k_i8_prepare(const unsigned char *base, int64_t rows, int64_t k) {
-    if (kq_q6k_is_i8(base)) return;
-    uintptr_t rel = 0;
-    unsigned int tag = 0;
-    panel_identity(base, rel, tag);
-    for (auto &e : g_kq_q6k_i8_mats)
-        if (!e.valid) { e = {rel, tag, true}; break; }
+    if (!g_kq_q6k_i8_set.add(base)) return;
     const int64_t total_units = (rows / 32) * (k / 512);
     struct rel_job { unsigned char *base; int64_t units; } rj{const_cast<unsigned char *>(base), total_units};
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {

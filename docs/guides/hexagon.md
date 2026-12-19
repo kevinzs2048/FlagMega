@@ -103,6 +103,9 @@ How to choose the split:
 
 - A part is mapped and called as a unit. Larger parts mean fewer calls per token; smaller parts fit tighter mapping
   limits.
+- The decode programs of a chained call share a sliding window of weight mappings (`ftt/arch/hexagon/map_window.h`): a
+  helper thread unmaps a chunk behind its last reader and maps the next part's chunks meanwhile. A host library must
+  send a chain of no segments before it unmaps a buffer, as `unmap_buffer` in the X2 Elite Extreme example does.
 - Every prefill size adds one program per part, which costs build time and library size. A prompt remainder that
   matches no size is padded into a chunk or run token by token.
 

@@ -143,7 +143,7 @@ def split_weights(spec: ModelSpec, gguf, out: Path, prefill: list[int]) -> tuple
             sources.append(work / f"ck-s{index}" / name / "generated_kernels.cpp")
             sources[-1].parent.mkdir(parents=True, exist_ok=True)
             # One library holds every part, so it cannot carry one part's chunk table.
-            sources[-1].write_text(transform(text, chunks, emit_table=False)[0], encoding="utf-8")
+            sources[-1].write_text(transform(text, chunks, emit_table=False, report_chunks=name == "decode")[0], encoding="utf-8")
         chunk_files.append(work / f"chunks-s{index}.txt")
         chunk_files[-1].write_text("".join(f"{lo} {hi}\n" for lo, hi in chunks), encoding="utf-8")
     return sources, chunk_files

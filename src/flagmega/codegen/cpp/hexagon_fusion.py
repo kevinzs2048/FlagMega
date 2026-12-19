@@ -957,6 +957,193 @@ def _pair_hc_fusions(descriptor) -> None:
     descriptor["render_calls"] = calls
 
 
+# The weights a Q8_0 product streams, as weights_next<K>(weight, rows) names them: the fields of one matrix.
+def _next_load(call) -> dict | None:
+    """What the product before ``call`` loads ahead for it; None when its kernel cannot take a stash."""
+    family, variant = call.get("family"), call.get("variant")
+    if family == "block_fp8" and variant == "simt" and call.get("weight_encoding") == "Q8_0":
+        rows = call.get("local_n_capacity")
+        if isinstance(rows, int) and rows >= 32 and rows % 32 == 0 and call["k"] % 64 == 0:
+            return {"kind": "q8_0", "weight": call["weight"], "rows": rows, "columns": call["k"]}
+    elif family == "matmul_glu" and variant == "simt" and call.get("weight_encoding") == "Q8_0":
+        rows = call.get("local_n_capacity")
+        if isinstance(rows, int) and rows >= 32 and rows % 32 == 0 and call["k"] % 64 == 0:
+            return {"kind": "q8_0", "weight": call["gate_weight"], "rows": rows, "columns": call["k"]}
+    elif family == "routed_experts" and variant == "hvx" and call.get("has_shared_gate"):
+        return {"kind": "rows", "weight": call["pointers"]["router_weight"], "rows": call["experts"],
+                "columns": call["hidden"]}
+    elif family == "gdn_recurrent" and call.get("b_weight_encoding") is None and call.get("a_weight_encoding") is None:
+        return {"kind": "rows", "weight": call["b_weight"], "rows": call["value_heads"],
+                "columns": call["projection_dim"], "second": call["a_weight"]}
+    return None
+
+
+def _streams_weights(call) -> bool:
+    """Whether ``call`` starts the loads of weights_next behind its own."""
+    return call.get("family") == "gdn_recurrent" or (
+        call.get("family") in ("block_fp8", "matmul_glu") and _next_load(call) is not None)
+
+
+def _weightless(call) -> bool:
+    """Vector work between two products that leaves the stash and the DMA queue alone."""
+    return call.get("family") in ("elementwise", "broadcast_to", "gdn_convolution", "qkv_rope_with_cache")
+
+
+def _hc_mix(calls, start):
+    """The operators of one hyper-connection mix from its RMS statistics at ``start``, or None.
+
+    norm_stats, norm_apply, tile, mul | down, scale, silu | up, sigmoid, mul, sum, scale | and, anywhere later,
+    inject, scale, pad, sigmoid, scale, broadcast. Returns (mix positions, inject positions).
+    """
+    def shape(position, family, variant=None, **fields):
+        if position >= len(calls):
+            return False
+        call = calls[position]
+        return (call.get("family") == family and (variant is None or call.get("variant") == variant)
+                and not call.get("fusion_lines") and all(call.get(key) == value for key, value in fields.items()))
+
+    if not (shape(start, "norm_stats", "local", outer_capacity=4, reduction_capacity=2048)
+            and shape(start + 1, "norm_apply", "local", local_capacity=8192, normalization_size=2048)
+            and shape(start + 2, "broadcast_to", "local", capacity=8192)
+            and shape(start + 3, "elementwise", "mul", local_capacity=8192)):
+        return None
+    normed = calls[start + 3]["result"]
+
+    def product(position, rows, columns, source):
+        call = calls[position] if position < len(calls) else {}
+        return (shape(position, "block_fp8", "simt", weight_encoding="Q8_0", local_m=1, local_n_capacity=rows, k=columns)
+                and call.get("activation_quantization") == "int16_block32" and source in str(call.get("value")))
+
+    def injects(position):
+        return (product(position, 4, 8192, normed)
+                and shape(position + 1, "elementwise", "scale", scale=0.25) and shape(position + 2, "pad")
+                and shape(position + 3, "elementwise", "sigmoid") and shape(position + 4, "elementwise", "scale", scale=2.0)
+                and shape(position + 5, "broadcast_to", "local", capacity=8192))
+
+    down = start + 4
+    inject = None
+    if injects(down):  # the block-inject product may run before the mix
+        inject, down = down, down + 6
+    if not (product(down, 256, 8192, normed)
+            and shape(down + 1, "elementwise", "scale", scale=0.25) and shape(down + 2, "elementwise", "silu")
+            and product(down + 3, 8192, 256, str(calls[down + 2].get("result")))
+            and shape(down + 4, "elementwise", "sigmoid") and shape(down + 5, "elementwise", "mul")
+            and shape(down + 6, "reduce_sum", "local", rows=2048) and shape(down + 7, "elementwise", "scale", scale=0.25)):
+        return None
+    end = down + 8
+    if inject is None:
+        inject = next((position for position in range(end, len(calls)) if injects(position)), None)
+        if inject is None:
+            return None
+        # Nothing between may replace the normed streams the late product reads.
+        if any(call.get("result") == normed for call in calls[end:inject]):
+            return None
+    mix = [position for position in range(start, end) if not inject <= position < inject + 6]
+    return mix, list(range(inject, inject + 6))
+
+
+def _block_is_closed(body, covered, outputs) -> bool:
+    """No call outside ``covered`` reads an intermediate of it (a result that is not one of ``outputs``)."""
+    inside = set(covered)
+    for position in covered:
+        result = body[position].get("result")
+        if result in outputs:
+            continue
+        for later in range(position + 1, len(body)):
+            if later in inside:
+                continue
+            if result in _call_input_refs(body[later]):
+                return False
+            if body[later].get("result") == result:
+                break
+    return all(str(body[position].get("participation_active", "True")) == "True" for position in covered)
+
+
+def _fuse_hc_decode(descriptor) -> None:
+    """Hexagon decode: a hyper-connection mix (4 streams x 2048, one token) runs as one pool job (hc_decode.h).
+
+    The calls stay as the fallback of a program whose VTCM lease or weights the job cannot take; hc_decode writes
+    their final results only, so every intermediate must die inside the block.
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+    functions: dict[str, list[int]] = {}
+    for index, call in enumerate(calls):
+        owner = _call_owner(call)
+        if owner is not None:
+            functions.setdefault(owner, []).append(index)
+    for order in functions.values():
+        order.sort(key=lambda index: int(calls[index].get("ordinal", 0)))
+        body = [calls[index] for index in order]
+        previous = None
+        for start in range(len(body)):
+            found = _hc_mix(body, start)
+            if found is None:
+                continue
+            mix, inject = found
+            stats, norm, tile, _ = (body[position] for position in mix[:4])
+            down, up, last = body[mix[4]], body[mix[7]], body[mix[-1]]
+            name = f"ftt_hcd_{start}"
+            block = {"name": name, "streams": norm["source"], "scale": norm["scale"], "bias": norm["bias"],
+                     "tile": tile["source"], "epsilon": norm["epsilon"], "inject": body[inject[0]]["weight"],
+                     "down": down["weight"], "up": up["weight"], "mixed": last["result"],
+                     "gates": body[inject[-1]]["result"]}
+            covered = sorted(mix + inject)
+            # The residual of the block before (broadcast, gates x block, streams + it) joins the phase over the rows.
+            if previous is not None and start >= 3:
+                spread, scaled, added = body[start - 3:start]
+                operands = {added.get("lhs"), added.get("rhs")}
+                if (previous["gates"] in (scaled.get("lhs"), scaled.get("rhs"))
+                        and spread.get("family") == "broadcast_to" and spread.get("result") in (scaled.get("lhs"), scaled.get("rhs"))
+                        and scaled.get("variant") == "mul" and added.get("variant") == "add"
+                        and scaled.get("result") in operands and added.get("result") == norm["source"]
+                        and added.get("local_capacity") == 8192):
+                    block.update(streams=(operands - {scaled["result"]}).pop(), block=spread["source"],
+                                 after=added["result"], previous=previous["name"])
+                    covered = [start - 3, start - 2, start - 1] + covered
+            if previous is not None and "previous" not in block:
+                continue
+            if not _block_is_closed(body, covered, {block["mixed"], block["gates"], block.get("after")}):
+                continue
+            body[covered[0]]["hc_decode"] = block
+            for position in covered:
+                body[position]["hc_decode_covers"] = name
+            body[inject[-1]]["hc_decode_gates"] = block
+            previous = block
+    descriptor["render_calls"] = calls
+
+
+def _chain_weight_loads(descriptor) -> None:
+    """Hexagon decode: each product starts loading the weights of the product after it (weights_next).
+
+    A hyper-connection job neither hosts nor takes such loads: its own two matrices keep the DMA busy.
+    """
+    calls = [dict(call) for call in descriptor.get("render_calls", ())]
+    functions: dict[str, list[dict]] = {}
+    for call in calls:
+        owner = _call_owner(call)
+        if owner is not None:
+            functions.setdefault(owner, []).append(call)
+    for body in functions.values():
+        body.sort(key=lambda call: int(call.get("ordinal", 0)))
+        host = None
+        for call in body:
+            if call.get("hc_decode_covers"):
+                if call.get("hc_decode"):
+                    host = None
+                continue
+            one_row = int(call.get("local_m", call.get("tokens", 1)) or 1) == 1
+            load = _next_load(call) if one_row else None
+            if host is not None and load is not None:
+                host["weights_next"] = load
+                if call["family"] == "gdn_recurrent":
+                    call["gate_rows_ahead"] = True
+            if one_row and _streams_weights(call):
+                host = call
+            elif not _weightless(call):
+                host = None
+    descriptor["render_calls"] = calls
+
+
 def _pair_matmul_residual(descriptor) -> None:
     """Hexagon: a multi-row HMX block_fp8/simt projection (o_proj, mlp_down,
     gdn_out_proj) immediately followed by an FP32 elementwise/add (residual)
@@ -1045,13 +1232,40 @@ _PASSES = (
     _pair_combine_handoff,
     _pair_matmul_residual,
     _pair_hc_fusions,
+    _fuse_hc_decode,
+    _chain_weight_loads,
 )
+
+
+_SCHEDULE_FIELDS = ("hc_decode", "hc_decode_covers", "hc_decode_gates", "weights_next")
+
+
+def _hc_inject_matrices(descriptor) -> int:
+    """The block-inject matrices of one launch: hc_decode's calls, once for every layer that runs their function."""
+    blocks = {symbol for symbol, call in descriptor["hexagon_calls"].items() if "hc_decode" in call}
+    functions = {function["function"]: function for function in descriptor.get("device_functions", ())}
+
+    def count(events) -> int:
+        return sum(count(functions[event["callee"]]["schedule"]["consumer_events"])
+                   if event.get("kind") == "function_call" else event.get("symbol") in blocks for event in events)
+
+    return count(descriptor.get("entry_events", ())) if blocks else 0
 
 
 def apply_hexagon_fusions(descriptor: dict) -> None:
     """Run every fusion pass on one entry descriptor, in place."""
     for fusion in _PASSES:
         fusion(descriptor)
+    # What the schedule emits around a call, by symbol (entrypoints/call_graph.cpp.jinja).
+    descriptor["hexagon_calls"] = {
+        call["symbol"]: {key: call[key] for key in _SCHEDULE_FIELDS if key in call}
+        for call in descriptor.get("render_calls", ()) if any(key in call for key in _SCHEDULE_FIELDS)}
+    descriptor["hexagon_hc_matrices"] = _hc_inject_matrices(descriptor)
+    # The row memory of its routed experts, which a program of several rows reserves at its entry (moe_rows_reserve).
+    descriptor["hexagon_moe_rows"] = sorted({
+        tuple(call[key] for key in ("tokens", "hidden", "intermediate", "top_k", "experts"))
+        for call in descriptor.get("render_calls", ())
+        if call.get("family") == "routed_experts" and call.get("variant") == "hvx" and call.get("tokens", 1) > 1})
 
 
 def hexagon_launch_flags(descriptor) -> list[str]:

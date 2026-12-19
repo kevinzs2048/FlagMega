@@ -521,7 +521,8 @@ __attribute__((noinline)) inline void gdn_delta_chunk32_k128_v81_asm(
     const HVX_Vector *__restrict kn_p, const HVX_Vector *__restrict qn_p,
     float decay, float beta, const float *__restrict tgt_base, float *__restrict core_base, int64_t n_rows) {
     const HVX_Vector decay_v = hvx_splat_sf(decay);
-    alignas(128) float lanes[32];
+    // All recalls, then all updates, then the results: a scalar load right behind the vector store it reads stalls.
+    alignas(128) float recalls[8][32], cores[8][32];
     for (int64_t r = 0; r < n_rows; r += 4) {
         HVX_Vector rec0, rec1, rec2, rec3;
         float *r0_p = chunk_p + (r + 0) * 128;
@@ -562,7 +563,14 @@ __attribute__((noinline)) inline void gdn_delta_chunk32_k128_v81_asm(
             : "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "memory"
         );
         HVX_Vector rec_arr[4] = {rec0, rec1, rec2, rec3};
-        *reinterpret_cast<HVX_Vector *>(lanes) = hvx_sum_rows_sf<4>(rec_arr);
+        *reinterpret_cast<HVX_Vector *>(recalls[r / 4]) = hvx_sum_rows_sf<4>(rec_arr);
+    }
+    for (int64_t r = 0; r < n_rows; r += 4) {
+        float *r0_p = chunk_p + (r + 0) * 128;
+        float *r1_p = chunk_p + (r + 1) * 128;
+        float *r2_p = chunk_p + (r + 2) * 128;
+        float *r3_p = chunk_p + (r + 3) * 128;
+        const float *const lanes = recalls[r / 4];
         const float *tgt = tgt_base + r;
         const HVX_Vector dl0 = hvx_splat_sf((tgt[0] - lanes[gdn_row_lane<4>(0)]) * beta);
         const HVX_Vector dl1 = hvx_splat_sf((tgt[1] - lanes[gdn_row_lane<4>(1)]) * beta);
@@ -592,7 +600,10 @@ __attribute__((noinline)) inline void gdn_delta_chunk32_k128_v81_asm(
         }
         HVX_Vector core_arr[4] = {Q6_Vsf_equals_Vqf32(c0), Q6_Vsf_equals_Vqf32(c1),
                                   Q6_Vsf_equals_Vqf32(c2), Q6_Vsf_equals_Vqf32(c3)};
-        *reinterpret_cast<HVX_Vector *>(lanes) = hvx_sum_rows_sf<4>(core_arr);
+        *reinterpret_cast<HVX_Vector *>(cores[r / 4]) = hvx_sum_rows_sf<4>(core_arr);
+    }
+    for (int64_t r = 0; r < n_rows; r += 4) {
+        const float *const lanes = cores[r / 4];
         float *core_out = core_base + r;
         core_out[0] = lanes[gdn_row_lane<4>(0)];
         core_out[1] = lanes[gdn_row_lane<4>(1)];
@@ -602,6 +613,21 @@ __attribute__((noinline)) inline void gdn_delta_chunk32_k128_v81_asm(
 }
 #endif
 
+// The gates' FP32 rows (in_proj_b, in_proj_a) of each part's heads, loaded into the stash behind the product before the
+// recurrence (weights_next_rows): the generated gate reads them through gdn_gate_row.
+struct gdn_gate_rows_state {
+    const float *b;  // null: read the weights where they are
+    int64_t heads, width;
+};
+inline gdn_gate_rows_state g_gdn_gate_rows;
+inline const float *gdn_gate_row(const float *weight, int64_t head, int64_t width) {
+    const gdn_gate_rows_state &g = g_gdn_gate_rows;
+    if (!g.b) return weight + head * width;
+    const int64_t share = g.heads / pool_parts, part = head / share;
+    const float *const at = reinterpret_cast<const float *>(g_ahead.stash + part * ahead_slot_bytes);
+    return at + ((weight == g.b ? 0 : share) + head % share) * width;
+}
+
 template <int KeyDim>
 inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
     const auto &job = *static_cast<const gdn_delta_job *>(opaque);
@@ -609,8 +635,13 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
     const int64_t first = job.value_heads * part / parts, last = job.value_heads * (part + 1) / parts;
     if (first >= last) return;
     constexpr int64_t dma_rows = 32;
-    constexpr int nbuf = 4;
     constexpr unsigned chunk_bytes = unsigned(dma_rows * KeyDim * 4);
+    // Chunks a part reads ahead, and its buffers: the reads ahead, the chunk in work and the write-backs under way.
+#if !defined(FTT_GDN_DEPTH)
+#define FTT_GDN_DEPTH 5
+#endif
+    constexpr int depth = FTT_GDN_DEPTH, nbuf = int(q8_0_slot_bytes / chunk_bytes) < 2 * depth ? int(q8_0_slot_bytes / chunk_bytes) : 2 * depth;
+    static_assert(nbuf > depth, "a slot holds the reads ahead and a write-back");
     unsigned char *const slots = job.vtcm + part * q8_0_slot_bytes;
     float *const part_state = job.state + first * job.value_dim * KeyDim;
     const int64_t chunks = (last - first) * job.value_dim / dma_rows;
@@ -629,8 +660,8 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
         x->dst_bypass = bypass;
         x->order = order ? 1u : 0u;
         x->src = src; x->dst = dst;
-        x->row_size = unsigned(KeyDim * 4); x->nrows = unsigned(dma_rows);
-        x->src_stride = unsigned(KeyDim * 4); x->dst_stride = unsigned(KeyDim * 4);
+        x->row_size = chunk_bytes; x->nrows = 1;
+        x->src_stride = chunk_bytes; x->dst_stride = chunk_bytes;
         __asm__ __volatile__(" release(%0):at" : : "r"(x) : "memory");
         __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(x) : "memory");
         ring.tail = x;
@@ -641,15 +672,14 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
     auto do_read = [&](int64_t c) {
         reads[c % nbuf] = push_dma(part_state + c * dma_rows * KeyDim, buf_of(c), false);
     };
-    do_read(0);
-    if (chunks > 1) do_read(1);
+    for (int64_t c = 0; c < depth && c < chunks; ++c) do_read(c);
     int64_t chunk = -1;
     float *dma_ptr = nullptr;
     auto next_chunk = [&]() {
         if (chunk >= 0) {
             __asm__ __volatile__(" syncht" ::: "memory");
-            writes[chunk % nbuf] = push_dma(buf_of(chunk), part_state + chunk * dma_rows * KeyDim, true);
-            const int64_t ahead = chunk + 2;
+            writes[chunk % nbuf] = push_dma(buf_of(chunk), part_state + chunk * dma_rows * KeyDim, false);
+            const int64_t ahead = chunk + depth;
             if (ahead < chunks) {
                 if (writes[ahead % nbuf]) { udma_wait(writes[ahead % nbuf]); writes[ahead % nbuf] = nullptr; }
                 do_read(ahead);
@@ -664,6 +694,8 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
     const gdn_output_norm *const norm = job.norm;
     int64_t cached_kh = -1;
     alignas(128) HVX_Vector kn[NV], qn[NV], knd[NV];
+    if (g_gdn_gate_rows.b)
+        for (unsigned u = 0; u < g_ahead.count[part]; ++u) udma_wait(&g_ahead.descriptors[g_ahead.bank][part][u]);
     for (int64_t head = first; head < last; ++head) {
         const int64_t kh = gdn_key_head(job, head);
         if (kh != cached_kh) {
@@ -808,7 +840,8 @@ inline void gdn_delta_part_v81(void *opaque, unsigned part, unsigned parts) {
     }
     if (chunk >= 0) {
         __asm__ __volatile__(" syncht" ::: "memory");
-        writes[chunk % nbuf] = push_dma(buf_of(chunk), part_state + chunk * dma_rows * KeyDim, true);
+        writes[chunk % nbuf] = push_dma(buf_of(chunk), part_state + chunk * dma_rows * KeyDim, false);
+        weights_tail(part, parts);  // the output projection's first chunks
         for (int b = 0; b < nbuf; ++b) if (writes[b]) udma_wait(writes[b]);
         for (int b = 0; b < nbuf; ++b) if (reads[b] && !reads[b]->done) udma_wait(reads[b]);
     }
@@ -1026,7 +1059,17 @@ inline bool gdn_delta_rule(const Q *qkv_any, S *state_any, C *core_any, const fl
             if (norm_fused) *norm_fused = norm != nullptr;
             gdn_delta_job job{qkv_any, state_any, core_any, gates, value_heads, key_heads, repeats, KeyDim, value_dim,
                               tiled, norm_add, epsilon, query_scale, norm, vtcm, gate, gate_context};
+            if (value_heads < int64_t(pool_parts)) g_next.base = nullptr;
+            // The rows behind the previous product are the gates' (gdn_gate_row); anything else in the stash is dropped.
+            if (g_ahead.base && g_ahead.rows && g_ahead.panels == value_heads && value_heads % pool_parts == 0
+                && value_heads / pool_parts * g_ahead.k == ahead_rows_chunk && g_ahead.count[0] == 2)
+                g_gdn_gate_rows = {reinterpret_cast<const float *>(g_ahead.base), value_heads, g_ahead.k / 4};
+            else
+                weights_ahead_drop();
             parallel_parts(gdn_delta_part_v81<KeyDim>, &job);
+            if (g_gdn_gate_rows.b) g_ahead.base = nullptr;
+            g_gdn_gate_rows.b = nullptr;
+            weights_next_started();
             return true;
         }
     }

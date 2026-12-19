@@ -52,6 +52,7 @@ typedef struct {
     unsigned char *bounce;
     size_t bounce_cap;
     int skip_out_sync_once;
+    int chained; /* a chain ran since the library last gave its mappings back (unmap_buffer) */
 } fmh_session;
 
 static unsigned char *ensure_scratch(unsigned char **buf, size_t *cap, size_t need) {
@@ -159,6 +160,7 @@ FMH_EXPORT int fmh_open(int index, const char *library, unsigned int stack_bytes
     }
     s->domain = domain;
     s->buffer_count = 0;
+    s->chained = 0;
     s->open = 1;
     return 0;
 }
@@ -222,6 +224,22 @@ static void sync_host_buffers_for_fds(fmh_session *s, const int *fds, int n_fds,
     }
 }
 
+/* Unmap a buffer from the session. Between chained launches the library keeps looked-up buffers and mapped weights
+ * by fd (ftt/arch/hexagon/map_window.h), and a later buffer may get this fd: a chain of no segments drops them first. */
+static int unmap_buffer(fmh_session *s, const fmh_buffer *buffer) {
+    if (s->chained) {
+        const uint32_t request[2] = {0xC4A1C4A1u, 0u};
+        unsigned char reply[16] = {0};
+        uint64 us = 0, a = 0, b = 0, c = 0;
+        unsigned int x = 0, y = 0;
+        int entry = -1;
+        (void)hexagon_buffer_runner_invoke_buffers(s->handle, (const unsigned char *)request, (int)sizeof(request), reply,
+                                                   (int)sizeof(reply), &us, &entry, &x, &y, &a, &b, &c);
+        s->chained = 0;
+    }
+    return fastrpc_munmap(s->domain, buffer->fd, buffer->address, buffer->bytes);
+}
+
 FMH_EXPORT int fmh_alloc(int index, size_t bytes, int *fd_out, void **address_out) {
     fmh_session *s = session_at(index);
     if (!s || s->buffer_count >= FMH_MAX_BUFFERS || bytes == 0) return -1;
@@ -260,7 +278,7 @@ FMH_EXPORT int fmh_free(int index, void *address) {
         if (s->buffers[i].address != address) continue;
         fmh_buffer buffer = s->buffers[i];
         s->buffers[i] = s->buffers[--s->buffer_count];
-        int rc = fastrpc_munmap(s->domain, buffer.fd, buffer.address, buffer.bytes);
+        int rc = unmap_buffer(s, &buffer);
         if (!buffer.imported) {
             remote_register_buf_attr(buffer.address, (int)buffer.bytes, -1, 0);
             rpcmem_free(buffer.address);
@@ -309,7 +327,7 @@ FMH_EXPORT int fmh_set_host_access(int index, void *address, int host) {
             if (mode != 2) sync_one_buffer(s, buffer, 1);
         }
         if (mode == 0 && buffer->delayed == 1) {
-            fastrpc_munmap(s->domain, buffer->fd, buffer->address, buffer->bytes);
+            unmap_buffer(s, buffer);
             int rc = fastrpc_mmap(s->domain, buffer->fd, buffer->address, 0, buffer->bytes, FASTRPC_MAP_FD_DELAYED);
             if (rc != 0) return rc;
             buffer->delayed = 2;
@@ -330,7 +348,7 @@ FMH_EXPORT int fmh_set_delayed(int index, void *address, int delayed) {
         if (delayed == 2) {
             /* Fast delayed transition for freshly allocated empty weight buffers: skip syncing zeros to DSP. */
             if (buffer->delayed != 2) {
-                fastrpc_munmap(s->domain, buffer->fd, buffer->address, buffer->bytes);
+                unmap_buffer(s, buffer);
                 int rc = fastrpc_mmap(s->domain, buffer->fd, buffer->address, 0, buffer->bytes, FASTRPC_MAP_FD_DELAYED);
                 if (rc != 0) return rc;
                 buffer->delayed = 2;
@@ -341,13 +359,13 @@ FMH_EXPORT int fmh_set_delayed(int index, void *address, int delayed) {
         if (buffer->host) return -2;
         if (delayed) {
             if (buffer->delayed == 2) return 0;
-            fastrpc_munmap(s->domain, buffer->fd, buffer->address, buffer->bytes);
+            unmap_buffer(s, buffer);
             int rc = fastrpc_mmap(s->domain, buffer->fd, buffer->address, 0, buffer->bytes, FASTRPC_MAP_FD_DELAYED);
             if (rc != 0) return rc;
             buffer->delayed = 2;
         } else {
             if (buffer->delayed == 0) return 0;
-            fastrpc_munmap(s->domain, buffer->fd, buffer->address, buffer->bytes);
+            unmap_buffer(s, buffer);
             int rc = fastrpc_mmap(s->domain, buffer->fd, buffer->address, 0, buffer->bytes, FASTRPC_MAP_FD);
             if (rc != 0) return rc;
             buffer->delayed = 0;
@@ -601,6 +619,7 @@ FMH_EXPORT int fmh_launch_chain_reply(int index, int segments, const unsigned *p
     const int skip_sync = ((programs[0] & 0x80000000u) != 0);
     int entry = -1;
     double elapsed_us = 0.0;
+    s->chained = 1;
     int rc = invoke_buffers_synced(s, fds, argument, skip_sync, request, at,
                                    reply_buf, reply_size, &entry, &elapsed_us);
     free(request);

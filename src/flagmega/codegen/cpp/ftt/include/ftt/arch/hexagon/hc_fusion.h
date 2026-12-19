@@ -949,7 +949,7 @@ inline bool hc_try_mix_scale(const float *lhs, float *res, float scale, int64_t 
 #endif
     const _Float16 *const up_hf = reinterpret_cast<const _Float16 *>(up);
     const _Float16 *const norm_hf = reinterpret_cast<const _Float16 *>(norm);
-    auto mix_body = [&](int64_t t0, int64_t t1) {
+    auto mix_body = [&](int64_t t0, int64_t t1, int64_t v0, int64_t v1) {
         const HVX_Vector vsc = hvx_f32(scale);
         const uint64_t row_bytes = uint64_t(K * D) * 4ull;
         auto fetch = [&](int64_t t) {
@@ -969,8 +969,8 @@ inline bool hc_try_mix_scale(const float *lhs, float *res, float scale, int64_t 
             const _Float16 *const uth = up_hf + t * K * D;
             const _Float16 *const nth = norm_hf + t * K * D;
             float *const ot = dst + t * D;
-            int64_t v = 0;
-            for (; v + 4 <= nv; v += 4) {
+            int64_t v = v0;
+            for (; v + 4 <= v1; v += 4) {
                 HVX_Vector acc[4] = {Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero(), Q6_V_vzero()};
                 for (int64_t k = 0; k < K; ++k) {
                     HVX_Vector sv[4];
@@ -1004,7 +1004,7 @@ inline bool hc_try_mix_scale(const float *lhs, float *res, float scale, int64_t 
                 for (int i = 0; i < 4; ++i)
                     *reinterpret_cast<HVX_UVector *>(ot + 32 * (v + i)) = Q6_Vsf_vmpy_VsfVsf(acc[i], vsc);
             }
-            for (; v < nv; ++v) {
+            for (; v < v1; ++v) {
                 HVX_Vector acc = Q6_V_vzero();
                 for (int64_t k = 0; k < K; ++k) {
                     HVX_Vector sv[4];
@@ -1028,7 +1028,14 @@ inline bool hc_try_mix_scale(const float *lhs, float *res, float scale, int64_t 
             }
         }
     };
-    parallel_for(T, [&](int64_t a, int64_t b) { mix_body(a, b); });
+    if (T >= int64_t(pool_parts)) {
+        parallel_for(T, [&](int64_t a, int64_t b) { mix_body(a, b, 0, nv); });
+    } else {  // decode: one row, its columns over the pool
+        for (int64_t t = 0; t < T; ++t)
+            parallel_for((nv + 3) / 4, [&](int64_t a, int64_t b) {
+                mix_body(t, t + 1, 4 * a, 4 * b < nv ? 4 * b : nv);
+            });
+    }
     if (need_tmp) {
         const int64_t total_v = total / 32;
         parallel_for(total_v, [&](int64_t b0, int64_t b1) {
@@ -1297,7 +1304,7 @@ inline bool hc_try_inj_add(const float *lhs, const float *rhs, float *res, int64
         });
         blk = delta_scratch;
     }
-    auto inj_body = [&](int64_t t0, int64_t t1) {
+    auto inj_body = [&](int64_t t0, int64_t t1, int64_t c0, int64_t c1) {
         const uint64_t s_bytes = uint64_t(R * W) * 4ull;
         const uint64_t b_bytes = uint64_t(W) * 4ull;
         auto fetch = [&](int64_t t) {
@@ -1312,7 +1319,7 @@ inline bool hc_try_inj_add(const float *lhs, const float *rhs, float *res, int64
         for (int64_t t = t0; t < t1; ++t) {
             fetch(t + 1);
             const float *const bt = blk + t * W;
-            for (int64_t c = 0; c < R; ++c) {
+            for (int64_t c = c0; c < c1; ++c) {
                 const int64_t row = t * R + c;
                 const HVX_Vector sv = hvx_f32(inj[row]);
                 const float *const sp = streams + row * W;
@@ -1351,7 +1358,12 @@ inline bool hc_try_inj_add(const float *lhs, const float *rhs, float *res, int64
             }
         }
     };
-    parallel_for(T, [&](int64_t a, int64_t b) { inj_body(a, b); });
+    if (T >= int64_t(pool_parts)) {
+        parallel_for(T, [&](int64_t a, int64_t b) { inj_body(a, b, 0, R); });
+    } else {  // decode: one row, its streams over the pool
+        for (int64_t t = 0; t < T; ++t)
+            parallel_for(R, [&](int64_t a, int64_t b) { inj_body(t, t + 1, a, b); });
+    }
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     hmx_w8a8::ddr_bypass_drop_overlap(res, out_bytes);
     hmx_w8a8::fp16_buf_drop(res);

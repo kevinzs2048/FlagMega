@@ -79,8 +79,28 @@ def add_table(text, chunks):
 SIZE = {"float": 4, "unsigned char": 1}
 REF = re.compile(r"reinterpret_cast<(float|unsigned char) \*>\(rdata\)(?: \+ (\d+)LL)?")  # no offset: byte 0
 
-def transform(text, chunks, emit_table=True):
-    """``(rewritten source, number of rdata references)``."""
+def report_finished_chunks(text):
+    """Call ``ftt_hexagon_chunk_done`` behind the last call of the entry that reads each chunk (its last chunks excepted:
+    the program's end frees them). A chained library then maps the next program's weights in their place early
+    (ftt/arch/hexagon/map_window.h)."""
+    lines = text.split("\n")
+    first = next(i for i, line in enumerate(lines) if line.startswith("FTT_GLOBAL void flagmega_main("))
+    end = next(i for i in range(first, len(lines)) if lines[i] == "}")
+    last = {}
+    for i in range(first, end):
+        for k in re.findall(r"ftt_rdata_chunk\[(\d+)\]", lines[i]):
+            last[int(k)] = i
+    final = max(last.values(), default=0)
+    for k, i in sorted(last.items(), key=lambda item: -item[1]):
+        if i != final:
+            lines.insert(i + 1, f"    if (ftt_hexagon_chunk_done) ftt_hexagon_chunk_done(ftt_rdata_chunk[{k}]);")
+    at = next(i for i, line in enumerate(lines) if line.startswith("static unsigned char *ftt_rdata_chunk["))
+    lines.insert(at, 'extern "C" __attribute__((weak)) void ftt_hexagon_chunk_done(const void *base);')
+    return "\n".join(lines)
+
+
+def transform(text, chunks, emit_table=True, report_chunks=False):
+    """``(rewritten source, number of rdata references)``. ``report_chunks``: see ``report_finished_chunks``."""
     nch = len(chunks) - 1  # chunks after the head
     def sub(m):
         t, n = m.group(1), int(m.group(2) or 0)
@@ -153,4 +173,6 @@ def transform(text, chunks, emit_table=True):
         )
         assert text.count(assign_anchor) == 1, assign_anchor
         text = text.replace(assign_anchor, assign_anchor + assign_add, 1)
+    if report_chunks:
+        text = report_finished_chunks(text)
     return (add_table(text, chunks) if emit_table else text), nref

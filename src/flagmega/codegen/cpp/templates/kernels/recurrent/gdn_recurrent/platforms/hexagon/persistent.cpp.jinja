@@ -23,7 +23,11 @@
                 "ftt_gdn_projection_input", weight ~ "_row", call.projection_dim ~ "LL") }};
 {% else %}
             float {{ weight }}_projection = ftt::hexagon::gdn_f32_dot(
+{% if call.gate_rows_ahead | default(false) %}
+                ftt::hexagon::gdn_gate_row(ftt_gdn_{{ weight }}_weight, value_head, {{ call.projection_dim }}LL),
+{% else %}
                 ftt_gdn_{{ weight }}_weight + value_head * {{ call.projection_dim }}LL,
+{% endif %}
                 ftt_gdn_projection_input, {{ call.projection_dim }}LL);
 {% endif %}
             {{ weight }}_projection = ftt::to_float(ftt::to_bfloat16({{ weight }}_projection));

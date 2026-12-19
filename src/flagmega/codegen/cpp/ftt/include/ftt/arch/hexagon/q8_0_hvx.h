@@ -101,6 +101,46 @@ struct q8_0_range {
 constexpr unsigned q8_0_max_ranges = 4096;
 inline q8_0_range g_q8_0_ranges[q8_0_max_ranges];
 inline unsigned g_q8_0_range_count = 0;
+constexpr unsigned panel_hint_count = 1024;
+inline uint16_t g_panel_hints[panel_hint_count];
+inline unsigned panel_hint_slot(uintptr_t rel, unsigned tag) {
+    return ((rel >> 7) ^ (rel >> 16) ^ (tag * 2654435761u >> 20)) % panel_hint_count;
+}
+
+// Matrices with a further rearrangement done once, by identity.
+struct panel_set {
+    struct entry {
+        uintptr_t rel;
+        unsigned int tag;
+        bool valid;
+    } entries[panel_hint_count];
+    // The matrix's entry, or the free one it would take; null when the set is full.
+    entry *find(const void *base, uintptr_t &rel, unsigned int &tag) {
+        panel_identity(base, rel, tag);
+        const unsigned home = panel_hint_slot(rel, tag);
+        for (unsigned i = 0; i < panel_hint_count; ++i) {
+            entry &e = entries[(home + i) % panel_hint_count];
+            if (!e.valid || (e.rel == rel && e.tag == tag)) return &e;
+        }
+        return nullptr;
+    }
+    bool has(const void *base) {
+        uintptr_t rel = 0;
+        unsigned int tag = 0;
+        const entry *e = find(base, rel, tag);
+        return e && e->valid;
+    }
+    // False when it was there already. A full set cannot remember the rearrangement: stop rather than do it twice.
+    bool add(const void *base) {
+        uintptr_t rel = 0;
+        unsigned int tag = 0;
+        entry *e = find(base, rel, tag);
+        if (!e) __builtin_trap();
+        if (e->valid) return false;
+        *e = {rel, tag, true};
+        return true;
+    }
+};
 
 inline int64_t q8_0_row_bytes(int64_t k) { return k / 32 * 34; }
 
@@ -110,9 +150,18 @@ inline q8_0_range *panel_find(const unsigned char *base, int64_t bytes) {
     unsigned int tag = 0;
     panel_identity(base, rel, tag);
     const uintptr_t end = rel + static_cast<uintptr_t>(bytes);
+    const auto overlaps = [&](const q8_0_range &range) {
+        return range.tag == tag && rel < range.rel + static_cast<uintptr_t>(range.bytes) && range.rel < end;
+    };
+    // Every product looks its weights up, and the ranges of a whole model fill hundreds of cache lines: start at the
+    // range this address had last time (ranges never overlap each other, so any hit is the one).
+    uint16_t &hint = g_panel_hints[panel_hint_slot(rel, tag)];
+    const unsigned at = __atomic_load_n(&hint, __ATOMIC_RELAXED);
+    if (at < g_q8_0_range_count && overlaps(g_q8_0_ranges[at])) return &g_q8_0_ranges[at];
     for (unsigned i = 0; i < g_q8_0_range_count; ++i) {
-        q8_0_range &range = g_q8_0_ranges[i];
-        if (range.tag == tag && rel < range.rel + static_cast<uintptr_t>(range.bytes) && range.rel < end) return &range;
+        if (!overlaps(g_q8_0_ranges[i])) continue;
+        __atomic_store_n(&hint, static_cast<uint16_t>(i), __ATOMIC_RELAXED);
+        return &g_q8_0_ranges[i];
     }
     return nullptr;
 }
@@ -409,6 +458,50 @@ inline udma_descriptor *udma_push(udma_ring &ring, const void *source, void *tar
     return descriptor;
 }
 
+// n transfers of `bytes` consecutive bytes through descriptors of the caller's, which outlive the ring's reuse of its
+// own, linked as one chain.
+inline void udma_push_chain(udma_ring &ring, udma_descriptor *d, unsigned n, const unsigned char *source,
+                            unsigned char *target, unsigned bytes) {
+    if (bytes > 0xffffu) __builtin_trap();
+    if (!n) return;
+    if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
+    for (unsigned i = 0; i < n; ++i) {
+        memset(&d[i], 0, sizeof(d[i]));
+        d[i].next = i + 1 < n ? &d[i + 1] : nullptr;
+        d[i].desc_size = 1;
+        d[i].src_bypass = 1;
+        d[i].dst_bypass = 1;
+        d[i].src = source + i * bytes;
+        d[i].dst = target + i * bytes;
+        d[i].row_size = bytes;
+        d[i].nrows = 1;
+        d[i].src_stride = bytes;
+        d[i].dst_stride = bytes;
+    }
+    __asm__ __volatile__(" release(%0):at" : : "r"(d) : "memory");
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(d) : "memory");
+    ring.tail = &d[n - 1];
+}
+// One transfer through a descriptor of the caller's: `rows` rows of `bytes` bytes, packed at the target.
+__attribute__((always_inline)) inline void udma_push_at(udma_ring &ring, udma_descriptor *descriptor, const void *source, void *target, unsigned bytes,
+                                                        unsigned rows = 1, unsigned source_stride = 0) {
+    if (bytes > 0xffffu) __builtin_trap();
+    if (!ring.tail) ring.tail = &ring.descriptors[udma_ring_size - 1];
+    memset(descriptor, 0, sizeof(*descriptor));
+    descriptor->desc_size = 1;
+    descriptor->src_bypass = 1;
+    descriptor->dst_bypass = 1;
+    descriptor->src = source;
+    descriptor->dst = target;
+    descriptor->row_size = bytes;
+    descriptor->nrows = rows;
+    descriptor->src_stride = rows > 1 ? source_stride : bytes;
+    descriptor->dst_stride = bytes;
+    __asm__ __volatile__(" release(%0):at" : : "r"(descriptor) : "memory");
+    __asm__ __volatile__(" dmlink(%0, %1)" : : "r"(ring.tail), "r"(descriptor) : "memory");
+    ring.tail = descriptor;
+}
+
 // L2-coherent UDMA transfer (src_bypass=0, dst_bypass=0): safe for activations recently written by HVX/HMX.
 inline udma_descriptor *udma_push_l2(udma_ring &ring, const void *source, void *target, unsigned bytes) {
     unsigned nrows = 1, row_size = bytes;
@@ -558,6 +651,8 @@ struct q8_0_matvec_job {
     const float *scales;    // activation scale per 32-block
     float *out;
     unsigned char *vtcm;    // pool_parts slots of q8_0_slot_bytes, or null
+    bool ahead = false;     // g_ahead holds this matrix's first chunks
+    bool tail = false;      // start the transfers of g_next behind this matrix's
 };
 
 // acc += tile pair `pair` of a panel (the pair's 2176 bytes at `vectors`).
@@ -589,22 +684,121 @@ __attribute__((always_inline)) inline HVX_Vector q8_0_pair(const q8_0_matvec_job
 #endif
 }
 
+// ---- weights ahead ------------------------------------------------------------
+// The generated code names the matrix after the next product (weights_next). That product's parts start its first
+// transfers behind their own last one (weights_tail), into a stash of the 8 MB VTCM lease above the streaming slots,
+// and the matrix's product begins on them instead of on an idle DMA. Only the order of loads changes, never the
+// arithmetic.
+#ifndef FTT_HEXAGON_AHEAD_SLOT_CHUNKS
+#define FTT_HEXAGON_AHEAD_SLOT_CHUNKS 8
+#endif
+constexpr unsigned ahead_chunks_max = 32;  // transfers of one part
+constexpr unsigned ahead_slot_bytes = FTT_HEXAGON_AHEAD_SLOT_CHUNKS * q8_0_chunk_pairs_max * q8_0_pair_bytes;
+struct weights_ahead_state {
+    const unsigned char *base;  // the matrix whose first chunks are in the stash; null: none
+    int64_t panels, k;
+    unsigned char *stash;
+    bool rows;  // FP32 rows (weights_next_rows): `panels` rows of `k` bytes
+    unsigned count[pool_parts];
+    // Two sets in turn: the ring's tail may be the last descriptor of one, and linking it to itself breaks the chain.
+    unsigned bank;
+    alignas(64) udma_descriptor descriptors[2][pool_parts][ahead_chunks_max];
+};
+inline weights_ahead_state g_ahead;
+
+inline unsigned q8_0_chunk_pairs_of(int64_t pairs) {  // the largest chunk of whole tile pairs dividing a panel
+    unsigned chunk_pairs = q8_0_chunk_pairs_max;
+    while (pairs % chunk_pairs) --chunk_pairs;
+    return chunk_pairs;
+}
+
+inline void weights_ahead_wait_part(void *, unsigned part, unsigned) {
+    for (unsigned u = 0; u < g_ahead.count[part]; ++u) udma_wait(&g_ahead.descriptors[g_ahead.bank][part][u]);
+    g_ahead.count[part] = 0;
+}
+
+// Forget the stash; its transfers must have landed before the memory or the descriptors are used again.
+inline void weights_ahead_drop() {
+    if (!g_ahead.base) return;
+    parallel_parts(weights_ahead_wait_part, nullptr);
+    g_ahead.base = nullptr;
+}
+
+struct weights_next_state {
+    const unsigned char *base;
+    int64_t panels, k;
+    unsigned char *stash;
+    bool rows;  // FP32 rows: `panels` rows of `k` bytes
+    const unsigned char *second;  // rows: another matrix of the same shape, each part's share behind the first's
+};
+constexpr unsigned ahead_rows_chunk = 32768;
+inline weights_next_state g_next;
+inline void weights_tail(unsigned part, unsigned parts) {
+    if (!g_next.base) return;
+    const int64_t first = g_next.panels * part / parts, last = g_next.panels * (part + 1) / parts;
+    if (g_next.rows) {
+        unsigned n = unsigned((last - first) * g_next.k / ahead_rows_chunk);
+        if (n > ahead_slot_bytes / ahead_rows_chunk) n = ahead_slot_bytes / ahead_rows_chunk;
+        udma_descriptor *const d = g_ahead.descriptors[g_ahead.bank ^ 1][part];
+        unsigned char *const to = g_next.stash + part * ahead_slot_bytes;
+        udma_push_chain(g_udma_rings[part], d, n, g_next.base + first * g_next.k, to, ahead_rows_chunk);
+        if (g_next.second) {
+            udma_push_chain(g_udma_rings[part], d + n, n, g_next.second + first * g_next.k, to + n * ahead_rows_chunk, ahead_rows_chunk);
+            n *= 2;
+        }
+        g_ahead.count[part] = n;
+        return;
+    }
+    const unsigned chunk_pairs = q8_0_chunk_pairs_of(g_next.k / 64), chunk_bytes = chunk_pairs * q8_0_pair_bytes;
+    const int64_t units = (last - first) * (g_next.k / 64) / chunk_pairs;
+    unsigned n = ahead_slot_bytes / chunk_bytes;
+    if (n > ahead_chunks_max) n = ahead_chunks_max;
+    if (units < int64_t(n)) n = unsigned(units);
+    udma_push_chain(g_udma_rings[part], g_ahead.descriptors[g_ahead.bank ^ 1][part], n, g_next.base + first * q8_0_row_bytes(g_next.k) * 32,
+                    g_next.stash + part * ahead_slot_bytes, chunk_bytes);
+    g_ahead.count[part] = n;
+}
+inline void weights_next_started() {  // after the join of the parts that ran weights_tail
+    if (!g_next.base) return;
+    g_ahead.base = g_next.base;
+    g_ahead.panels = g_next.panels;
+    g_ahead.k = g_next.k;
+    g_ahead.stash = g_next.stash;
+    g_ahead.rows = g_next.rows;
+    g_ahead.bank ^= 1;
+    g_next.base = nullptr;
+}
+
 // One part's panels streamed through its VTCM slots.
 inline void q8_0_matvec_stream(const q8_0_matvec_job &job, unsigned part, int64_t first, int64_t last) {
     const int64_t pairs = job.k / 64, panel_bytes = q8_0_row_bytes(job.k) * 32;
-    // The largest chunk of whole tile pairs dividing a panel.
-    unsigned chunk_pairs = q8_0_chunk_pairs_max;
-    while (pairs % chunk_pairs) --chunk_pairs;
+    const unsigned chunk_pairs = q8_0_chunk_pairs_of(pairs);
     const unsigned chunk_bytes = chunk_pairs * q8_0_pair_bytes;
     const unsigned char *source = job.base + first * panel_bytes;
-    const int64_t units = (last - first) * pairs / chunk_pairs;
+    int64_t units = (last - first) * pairs / chunk_pairs;
     unsigned char *slots = job.vtcm + part * q8_0_slot_bytes;
     udma_ring &ring = g_udma_rings[part];
     udma_descriptor *pending[udma_in_flight] = {};
+    const unsigned ahead = job.ahead ? g_ahead.count[part] : 0;  // the first chunks, already on their way
+    units -= ahead;
+    source += ahead * chunk_bytes;
     for (int64_t u = 0; u < udma_in_flight && u < units; ++u)
         pending[u] = udma_push(ring, source + u * chunk_bytes, slots + u * chunk_bytes, chunk_bytes);
+    bool tail = job.tail;
     HVX_Vector acc = Q6_V_vzero();
     int64_t panel = first, pair = 0;
+    for (unsigned a = 0; a < ahead; ++a) {
+        const unsigned char *buffer = g_ahead.stash + part * ahead_slot_bytes + a * chunk_bytes;
+        udma_wait(&g_ahead.descriptors[g_ahead.bank][part][a]);
+        for (unsigned p = 0; p < chunk_pairs; ++p, ++pair)
+            acc = q8_0_pair<true>(job, buffer + p * q8_0_pair_bytes, pair, acc);
+        if (pair == pairs) {
+            *reinterpret_cast<HVX_UVector *>(job.out + panel * 32) = acc;
+            acc = Q6_V_vzero();
+            ++panel;
+            pair = 0;
+        }
+    }
     for (int64_t u = 0; u < units; ++u) {
         unsigned char *buffer = slots + (u % udma_in_flight) * chunk_bytes;
         udma_wait(pending[u % udma_in_flight]);
@@ -614,11 +808,17 @@ inline void q8_0_matvec_stream(const q8_0_matvec_job &job, unsigned part, int64_
             pending[u % udma_in_flight] = udma_push(ring, source + (u + udma_in_flight) * chunk_bytes, buffer, chunk_bytes);
         if (pair == pairs) {
             *reinterpret_cast<HVX_UVector *>(job.out + panel * 32) = acc;
+            // Between two panels only: a call with `acc` live spills it without its qfloat bits.
+            if (tail && u + udma_in_flight + 1 >= units) {
+                weights_tail(part, pool_parts);
+                tail = false;
+            }
             acc = Q6_V_vzero();
             ++panel;
             pair = 0;
         }
     }
+    if (tail) weights_tail(part, pool_parts);  // the whole share was in the stash
 }
 
 
@@ -628,6 +828,7 @@ inline void q8_0_matvec_part(void *opaque, unsigned part, unsigned parts) {
     const int64_t first = job.panels * part / parts, last = job.panels * (part + 1) / parts;
     if (job.vtcm) {
         if (first < last) q8_0_matvec_stream(job, part, first, last);
+        else if (job.tail) weights_tail(part, parts);
         return;
     }
     const uint64_t fetch = (uint64_t(q8_0_pair_bytes) << 32) | (uint64_t(q8_0_pair_bytes) << 16) | uint64_t(pairs);
@@ -1007,12 +1208,51 @@ inline bool q8_0_rows(const T *source, RowAt row_at, Active active, int64_t capa
     q8_0_activation<K>(source, words, scales);
     FTT_ROWS_MARK(1);
     q8_0_matvec_job job{base, rows / q8_0_panel_rows, K, words, scales, out, q8_0_vtcm()};
+    if (g_ahead.base) {
+        job.ahead = job.vtcm && !g_ahead.rows && g_ahead.base == base && g_ahead.panels == job.panels && g_ahead.k == K;
+        if (!job.ahead) weights_ahead_drop();
+    }
+    if (g_next.base == base || !job.vtcm) g_next.base = nullptr;
+    job.tail = g_next.base != nullptr;
     parallel_parts(q8_0_matvec_part, &job);
+    if (job.ahead) g_ahead.base = nullptr;
+    weights_next_started();
     FTT_ROWS_MARK(2);
 #if defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
     oplib_unstage(staged, staged_bytes);
 #endif
     return true;
+}
+
+// The product after the next one (q8_0_rows<K> or hc_decode) multiplies the `rows` x K matrix at `weight`.
+template <int64_t K>
+inline void weights_next(const unsigned char *weight, int64_t rows) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    static_assert(K % 64 == 0, "whole tile pairs");
+    g_next.base = nullptr;
+    if (rows < q8_0_panel_rows || rows % q8_0_panel_rows || !prepare_q8_0(weight, rows, K)) return;
+    unsigned char *const vtcm = q8_0_vtcm();
+    if (!vtcm || !g_vtcm_call_lease_ptr || g_vtcm_call_lease_ptr() != vtcm) return;
+    g_next = {weight, rows / q8_0_panel_rows, K, vtcm + q8_0_vtcm_bytes, false, nullptr};
+#else
+    (void)weight;
+    (void)rows;
+#endif
+}
+
+// The same for FP32 rows (the experts' router).
+inline void weights_next_rows(const float *weight, int64_t rows, int64_t width, const float *second = nullptr) {
+#if defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_HEXAGON_OPLIB_STAGE_WEIGHTS)
+    g_next.base = nullptr;
+    unsigned char *const vtcm = q8_0_vtcm();
+    if (!vtcm || !g_vtcm_call_lease_ptr || g_vtcm_call_lease_ptr() != vtcm) return;
+    g_next = {reinterpret_cast<const unsigned char *>(weight), rows, width * 4, vtcm + q8_0_vtcm_bytes, true, reinterpret_cast<const unsigned char *>(second)};
+#else
+    (void)weight;
+    (void)rows;
+    (void)width;
+    (void)second;
+#endif
 }
 
 struct q8_0_matvec_pair_job {
@@ -1097,7 +1337,15 @@ inline bool q8_0_rows_pair(const T *source, RowAtA a_at, RowAtB b_at, Active act
     } else {
         q8_0_matvec_pair_job job{{a, panels, K, words, scales, out_a, vtcm},
                                  {b, panels, K, words, scales, out_b, vtcm}};
+        if (g_ahead.base) {
+            job.first.ahead = vtcm && !g_ahead.rows && g_ahead.base == a && g_ahead.panels == panels && g_ahead.k == K;
+            if (!job.first.ahead) weights_ahead_drop();
+        }
+        if (!vtcm) g_next.base = nullptr;
+        job.second.tail = g_next.base != nullptr;
         parallel_parts(q8_0_matvec_pair_part, &job);
+        if (job.first.ahead) g_ahead.base = nullptr;
+        weights_next_started();
     }
     FTT_ROWS_MARK(2);
     return true;

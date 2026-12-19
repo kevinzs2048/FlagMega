@@ -127,15 +127,18 @@ The server returns the model's reasoning in `reasoning_content`. It counts towar
 
 | Test | Tokens/s |
 | --- | ---: |
-| pp512 | 872.3 ± 10.0 |
-| pp1024 | 994.6 ± 7.2 |
-| pp4096 | 992.1 ± 0.2 |
-| pp16384 | 954.9 ± 6.4 |
-| pp32768 | 913.0 ± 9.4 |
-| tg128 | 22.83 ± 0.40 |
+| pp512 | 882.0 ± 1.8 |
+| pp1024 | 993.8 ± 17.3 |
+| pp2048 | 993.0 ± 14.9 |
+| pp4096 * | 992.1 ± 0.2 |
+| pp16384 * | 954.9 ± 6.4 |
+| pp32768 * | 913.0 ± 9.4 |
+| tg128 | 28.62 ± 0.35 |
+
+\* Measured before the decode schedule (fused hyper-connections, weights loaded ahead) was added; not repeated since.
 
 llama-bench uses random tokens, the worst case for reading the n-gram embedding from the SSD. With a 2243-token
-English prompt and 200 generated tokens (identical output):
+English prompt and 200 generated tokens (identical output), also before the decode schedule:
 
 | n-gram embedding | Prompt, tokens/s | Generation, tokens/s | Load | Least free memory while loading |
 | --- | ---: | ---: | ---: | ---: |

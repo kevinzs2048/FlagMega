@@ -306,7 +306,7 @@ _HEXAGON_DISPATCH = """// Generated: the FastRPC entry of a multi-program FlagMe
 #if defined(FTT_HEXAGON_FASTRPC)
 #include "HAP_mem.h"
 #endif
-extern "C" {{
+{window_include}extern "C" {{
 {declarations}
 // Launch flags (high 16 bits of the program word; bit 0: skip the next-token head).
 int ftt_hexagon_launch_flags = 0;
@@ -469,13 +469,13 @@ int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *
                             unsigned long long *us) {{
     unsigned magic = 0;
     if (in_len >= 8) memcpy(&magic, in, 4);
-    if (magic != 0xC4A1C4A1u) return ftt_dispatch_one(in, in_len, out, out_len, us);
+{window_release}    if (magic != 0xC4A1C4A1u) return ftt_dispatch_one(in, in_len, out, out_len, us);
     unsigned segments = 0;
     memcpy(&segments, in + 4, 4);
     int at = 8;
     unsigned long long total = 0;
     static unsigned char request[4 + 64 * 16];
-    for (unsigned segment = 0; segment < segments; ++segment) {{
+{window_chain}    for (unsigned segment = 0; segment < segments; ++segment) {{
         unsigned word = 0, count = 0;
         if (at + 8 > in_len) return 97;
         memcpy(&word, in + at, 4);
@@ -488,7 +488,7 @@ int hexagon_forward_buffers(const unsigned char *in, int in_len, unsigned char *
         at += int(16 * count);
         unsigned long long segment_us = 0;
         ftt_hexagon_chain_flags = (segment > 0 ? 1 : 0) | (segment + 1 < segments ? 2 : 0);
-        const int rc = ftt_dispatch_one(request, int(4 + 16 * count), out, out_len, &segment_us);
+{window_enter}        const int rc = ftt_dispatch_one(request, int(4 + 16 * count), out, out_len, &segment_us);
         ftt_hexagon_chain_flags = 0;
         total += segment_us;
         int status = 0;
@@ -526,6 +526,25 @@ static int ftt_dispatch_one(const unsigned char *in, int in_len, unsigned char *
 }}
 }}
 """
+
+# The chained request's sliding window of weight mappings (ftt/arch/hexagon/map_window.h), in a library with programs
+# that report the weight chunks they are done with: the programs' own mapping calls are wrapped to take the window's.
+_HEXAGON_MAP_CALLS = ("HAP_mmap", "HAP_munmap", "HAP_mmap_get", "HAP_mmap_put")
+_HEXAGON_MAP_WINDOW = {
+    "window_include": """#include <ftt/arch/hexagon/map_window.h>
+// Programs that report their weight chunks.
+static const bool ftt_reports_chunks[] = {@};
+static bool ftt_reports(const unsigned char *in, int in_len) {
+    unsigned program = ~0u;
+    if (in_len >= 12) memcpy(&program, in + 8, 4);
+    program &= 0xffffu;
+    return program < sizeof(ftt_reports_chunks) / sizeof(ftt_reports_chunks[0]) && ftt_reports_chunks[program];
+}
+""",
+    "window_release": "    if (magic != 0xC4A1C4A1u) ftt_window_release();\n",
+    "window_chain": "    ftt_window_chain window(in, in_len, segments, ftt_reports(in, in_len));\n",
+    "window_enter": "        window.enter(segment);\n",
+}
 
 
 def build_hexagon_program_library(sources, output: str | Path, *, target: str, defines=(), extra_objects=()) -> Path:
@@ -586,10 +605,15 @@ def _link_hexagon_programs(toolchain, sources, output, work, extra_flags, extra_
                             f" int, unsigned long long *);")
         cases.append(f"    case {index}: rc = hexagon_forward_buffers__program{index}(in, in_len, out, out_len, us); break;")
     dispatch = work / "dispatch.cpp"
-    dispatch.write_text(_HEXAGON_DISPATCH.format(declarations="\n".join(declarations), cases="\n".join(cases)))
+    reports = ["ftt_hexagon_chunk_done(" in source.read_text(encoding="utf-8") for source in sources]
+    window = {name: text if any(reports) else "" for name, text in _HEXAGON_MAP_WINDOW.items()}
+    window["window_include"] = window["window_include"].replace("@", ", ".join("true" if r else "false" for r in reports))
+    if any(reports):
+        extra_link_flags = (*extra_link_flags, *(f"-Wl,--wrap={name}" for name in _HEXAGON_MAP_CALLS))
+    dispatch.write_text(_HEXAGON_DISPATCH.format(declarations="\n".join(declarations), cases="\n".join(cases), **window))
     dispatch_object = work / "dispatch.o"
     commands.append((str(toolchain.compiler), *toolchain.target_flags, *extra_flags, "-std=c++20", "-O2",
-                     *toolchain.host_flags, "-c", str(dispatch), "-o", str(dispatch_object)))
+                     *toolchain.host_flags, f"-I{FTT_INCLUDE_DIR}", "-c", str(dispatch), "-o", str(dispatch_object)))
     max_jobs = int(os.environ.get("FLAGMEGA_HEXAGON_BUILD_JOBS", str(min(os.cpu_count() or 4, 10))))
     with ThreadPoolExecutor(max_workers=max(1, min(len(commands), max_jobs))) as pool:
         for future in [pool.submit(_run_build, cmd, toolchain) for cmd in commands]:

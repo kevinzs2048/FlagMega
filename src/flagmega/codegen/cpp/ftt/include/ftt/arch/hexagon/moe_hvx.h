@@ -264,22 +264,9 @@ __attribute__((always_inline)) inline void kq_unit_dot_q4k_i8_4x(
 }
 
 // Each prepared Q4_K expert stack rearranged once per library (decode and prefill programs share it).
-struct moe_i8_entry {
-    uintptr_t rel;
-    unsigned int tag;
-    bool valid;
-};
-inline moe_i8_entry g_moe_i8_stacks[1024];
+inline panel_set g_moe_i8_set;
 inline void moe_i8_prepare(const unsigned char *stack, int64_t rows, int64_t k) {
-    uintptr_t rel = 0;
-    unsigned int tag = 0;
-    panel_identity(stack, rel, tag);
-    for (const auto &e : g_moe_i8_stacks) {
-        if (!e.valid) break;
-        if (e.rel == rel && e.tag == tag) return;
-    }
-    for (auto &e : g_moe_i8_stacks)
-        if (!e.valid) { e = {rel, tag, true}; break; }
+    if (!g_moe_i8_set.add(stack)) return;
     moe_i8_relayout_units(const_cast<unsigned char *>(stack), rows / 32 * (k / 256));
     const size_t bytes = size_t(rows) * static_cast<size_t>(kq_row_bytes<kq_encoding::q4_k>(k));
     qurt_mem_cache_clean(reinterpret_cast<qurt_addr_t>(stack), bytes, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
@@ -443,6 +430,7 @@ struct moe_router_job {
     float *logits, *shared_weight_out;
     int64_t rows, h;
     unsigned char *vtcm;
+    bool ahead = false;  // g_ahead holds each part's first chunks
 };
 // Router rows through the part's VTCM slot (UDMA), exact 23-bit qf32 FP32 dots on HVX,
 // plus part 0 computes shared_weight in the same barrier (zero extra sync).
@@ -465,9 +453,11 @@ inline void moe_router_part(void *opaque, unsigned part, unsigned parts) {
         udma_descriptor *pending[5] = {};
         const int64_t chunks = (last - first + rows_per_chunk - 1) / rows_per_chunk;
         auto rows_of = [&](int64_t c) { return first + (c + 1) * rows_per_chunk <= last ? rows_per_chunk : last - first - c * rows_per_chunk; };
-        for (int i = 0; i < in_flight && i < chunks; ++i)
-            pending[i] = udma_push(ring, job.w + (first + i * rows_per_chunk) * job.h, slots + i * chunk_bytes,
-                                   unsigned(rows_of(i) * row_bytes));
+        const int64_t ahead = job.ahead ? int64_t(g_ahead.count[part]) : 0;
+        if (ahead && chunk_bytes != ahead_rows_chunk) __builtin_trap();
+        for (int64_t i = ahead; i < ahead + in_flight && i < chunks; ++i)
+            pending[i % in_flight] = udma_push(ring, job.w + (first + i * rows_per_chunk) * job.h, slots + (i % in_flight) * chunk_bytes,
+                                               unsigned(rows_of(i) * row_bytes));
         // Overlap shared_gate dot + sigmoid on part 0 behind the initial router UDMA burst (zero stall)
         if (part == 0 && job.shared_gate && job.shared_weight_out) {
             const HVX_Vector *__restrict xv = reinterpret_cast<const HVX_Vector *>(job.x);
@@ -492,14 +482,15 @@ inline void moe_router_part(void *opaque, unsigned part, unsigned parts) {
         };
         for (int64_t c = 0; c < chunks; ++c) {
             const int b = int(c % in_flight);
-            udma_wait(pending[b]);
+            const unsigned char *const chunk = c < ahead ? g_ahead.stash + part * ahead_slot_bytes + c * chunk_bytes : slots + b * chunk_bytes;
+            udma_wait(c < ahead ? &g_ahead.descriptors[g_ahead.bank][part][c] : pending[b]);
             const int64_t r0 = first + c * rows_per_chunk, rows = rows_of(c);
             int64_t r = 0;
             for (; r + 3 < rows; r += 4) {
-                const HVX_Vector *__restrict w0 = reinterpret_cast<const HVX_Vector *>(slots + b * chunk_bytes + (r + 0) * row_bytes);
-                const HVX_Vector *__restrict w1 = reinterpret_cast<const HVX_Vector *>(slots + b * chunk_bytes + (r + 1) * row_bytes);
-                const HVX_Vector *__restrict w2 = reinterpret_cast<const HVX_Vector *>(slots + b * chunk_bytes + (r + 2) * row_bytes);
-                const HVX_Vector *__restrict w3 = reinterpret_cast<const HVX_Vector *>(slots + b * chunk_bytes + (r + 3) * row_bytes);
+                const HVX_Vector *__restrict w0 = reinterpret_cast<const HVX_Vector *>(chunk + (r + 0) * row_bytes);
+                const HVX_Vector *__restrict w1 = reinterpret_cast<const HVX_Vector *>(chunk + (r + 1) * row_bytes);
+                const HVX_Vector *__restrict w2 = reinterpret_cast<const HVX_Vector *>(chunk + (r + 2) * row_bytes);
+                const HVX_Vector *__restrict w3 = reinterpret_cast<const HVX_Vector *>(chunk + (r + 3) * row_bytes);
                 const HVX_Vector *__restrict xp = x;
                 HVX_Vector vx = *xp++;
                 HVX_Vector a0 = Q6_Vqf32_vmpy_VsfVsf(*w0++, vx);
@@ -522,7 +513,7 @@ inline void moe_router_part(void *opaque, unsigned part, unsigned parts) {
                 job.logits[r0 + r + 3] = extract_f32(sum, gdn_row_lane<4>(3));
             }
             for (; r < rows; ++r) {
-                const HVX_Vector *__restrict w = reinterpret_cast<const HVX_Vector *>(slots + b * chunk_bytes + r * row_bytes);
+                const HVX_Vector *__restrict w = reinterpret_cast<const HVX_Vector *>(chunk + r * row_bytes);
                 HVX_Vector a0 = Q6_Vqf32_vmpy_VsfVsf(w[0], x[0]);
                 for (int i = 1; i < n_vec; ++i)
                     a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(w[i], x[i]));
@@ -561,6 +552,13 @@ inline void moe_select(const float *logits, int64_t E, int K, bool normalize, in
                        bool scoring_sigmoid = false, const float *router_bias = nullptr, float routed_scale = 1.0f);
 
 // One token row. x, shared and out: hidden floats; router: [E][H] FP32; *_stack: native K-quant/Q8_0 stacks.
+// The down panels a part already loads behind its last gate/up panel (the experts are known by then).
+struct moe_down_ahead {
+    udma_descriptor *pending[8];
+    int n;
+};
+inline moe_down_ahead g_moe_down_ahead[pool_parts];
+
 template <kq_encoding Fg, kq_encoding Fu, kq_encoding Fd, bool I8 = false>
 inline void routed_experts_token(const float *x_in, const float *router, const unsigned char *gate_stack,
                                  const unsigned char *up_stack, const unsigned char *down_stack, const float *shared,
@@ -610,6 +608,11 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
         int64_t h;
         bool need_quant;
     } s1j{{router, x_aligned, shared_gate, s.logits, &shared_weight, E, H, vtcm}, H, !reuse_x_i16};
+    if (g_ahead.base) {
+        s1j.rj.ahead = g_ahead.rows && g_ahead.base == reinterpret_cast<const unsigned char *>(router) && H * 16 == ahead_rows_chunk
+            && g_ahead.panels == E && E % (4 * int64_t(pool_parts)) == 0;
+        if (!s1j.rj.ahead) weights_ahead_drop();
+    }
     parallel_parts([](void *opaque, unsigned part, unsigned parts) {
         auto &j = *static_cast<step1_job *>(opaque);
         moe_router_part(&j.rj, part, parts);
@@ -624,6 +627,7 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             moe_quantize_for_at<Fg, I8>(sc.x, elem0, elem_n, sc.x_codes, sc.x_scales, sc.x_sums, sc.x_bias16);
         }
     }, &s1j);
+    if (s1j.rj.ahead) g_ahead.base = nullptr;
     int ids[moe_max_top_k];
     float weights[moe_max_top_k];
     moe_select(s.logits, E, K, normalize, ids, weights, scoring_sigmoid, router_bias, routed_scale);
@@ -648,9 +652,12 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             int64_t H, F, g_row, u_row, g_units, u_units;
             unsigned g_bytes, u_bytes, slot_stride;
             unsigned char *vtcm;
+            const unsigned char *down_stack;
+            int64_t down_row, down_panel;
         } guj{gate_stack, up_stack, ids, x_codes_use, x_scales_use, x_sums_use, x_bias16_use, K, H, F, g_row, u_row,
               H / kq_unit_k<Fg>(), H / kq_unit_k<Fu>(), unsigned(g_panel_bytes), unsigned(u_panel_bytes),
-              unsigned(gu_slot_stride), vtcm};
+              unsigned(gu_slot_stride), vtcm, down_stack, down_row,
+              F / kq_unit_k<Fd>() * int64_t(kq_format<Fd>::unit_bytes)};
         parallel_parts([](void *opaque, unsigned part, unsigned parts) {
             const auto &j = *static_cast<const fused_gu_job *>(opaque);
             using gfmt = kq_format<Fg>;
@@ -664,6 +671,12 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
             udma_ring &ring = g_udma_rings[part];
             const kq_matvec_job mj{nullptr, 0, 0, reinterpret_cast<const uint32_t *>(j.x_codes), j.x_scales, j.x_sums, nullptr, nullptr, j.x_bias16};
             const int64_t n_panels = j.F / 32;
+            // The down phase's first bursts take the slots the last gate/up panels leave, when both use the same slots.
+            const int64_t down_p0 = j.H / 32 * part / parts, down_np = j.H / 32 * (part + 1) / parts - down_p0;
+            moe_down_ahead &ahead = g_moe_down_ahead[part];
+            ahead.n = 0;
+            const bool down_ahead = down_np > 0 && down_np <= 16 && down_np % 4 == 0 && 4 * j.down_panel == int64_t(stride)
+                && in_flight <= 6 && n_panels * 2 % in_flight == 0 && in_flight <= j.K * (down_np / 4);
             for (int k = int(part); k < j.K; k += int(parts)) {
                 const int64_t exp_base = int64_t(j.ids[k]) * j.F;
                 const int64_t total_p = n_panels * 2;
@@ -692,6 +705,13 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                         : moe_dot_panel<Fu, I8>(mj, buf, j.u_units);
                     if (idx + in_flight < total_p)
                         pending[b] = udma_push(ring, ptr_of(idx + in_flight), const_cast<unsigned char *>(buf), bytes_of(idx + in_flight));
+                    else if (down_ahead && k + int(parts) >= j.K) {
+                        const int64_t bursts = down_np / 4;
+                        const int64_t p = down_p0 + (b % bursts) * 4;
+                        ahead.pending[b] = udma_push(ring, j.down_stack + (int64_t(j.ids[b / bursts]) * j.H + p * 32) * j.down_row,
+                                                     const_cast<unsigned char *>(buf), stride);
+                        ahead.n = b + 1;
+                    }
                     const int64_t off = (idx >> 3) * 128;
                     const int64_t sub = idx & 3;
                     if (!is_up) {
@@ -835,8 +855,11 @@ inline void routed_experts_token(const float *x_in, const float *router, const u
                 return j.down_stack + (int64_t(j.ids[k]) * j.H + p * 32) * j.down_row;
             };
             udma_descriptor *pending[6] = {};
+            moe_down_ahead &ahead = g_moe_down_ahead[part];
+            const int started = ahead.n;
+            ahead.n = 0;
             for (int i = 0; i < in_flight && i < total_b; ++i)
-                pending[i] = udma_push(ring, bptr_of(i), slots + i * burst_bytes, burst_bytes);
+                pending[i] = i < started ? ahead.pending[i] : udma_push(ring, bptr_of(i), slots + i * burst_bytes, burst_bytes);
             for (int64_t i = 0; i < np; ++i)
                 *reinterpret_cast<HVX_UVector *>(j.out + (p0 + i) * 32) =
                     Q6_Vsf_vmpy_VsfVsf(ws, *reinterpret_cast<const HVX_UVector *>(j.shared + (p0 + i) * 32));
