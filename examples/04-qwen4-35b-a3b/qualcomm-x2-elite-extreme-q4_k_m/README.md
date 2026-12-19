@@ -64,13 +64,14 @@ To undo it later, run `bcdedit /set testsigning off` and delete the certificate 
 
 ```powershell
 $Root = "D:\fm"; mkdir $Root; cd $Root
-git clone https://github.com/flagos-ai/FlagMega.git
-git clone https://github.com/flagos-ai/ggml-flagos.git
+git clone -b x2ee https://github.com/kevinzs2048/FlagMega.git
+git clone -b x2ee https://github.com/kevinzs2048/ggml-flagos.git
 git clone https://github.com/ggml-org/llama.cpp.git
 git -C llama.cpp checkout d264076
 mkdir out\models
 ```
 
+This work is on the `x2ee` branches of these two forks until it is merged into `flagos-ai`.
 llama.cpp changes its backend interface often; `d264076` is the revision this was checked with. The NPU device comes
 from the `hexagon` provider of ggml-flagos; `setup.ps1` stops if your clone does not have it.
 
@@ -115,38 +116,36 @@ process at a time. After one exits, Windows can take several minutes to return i
 
 | Option | Effect |
 | --- | --- |
-| `-Extra '-lzm','off'` (not for `bench`) | Loads the 13.4 GB n-gram (per-layer) embedding into RAM. By default its rows are read from the SSD on demand. |
-| `-Extra '--ctx-checkpoints','0'` (`server`) | A 34-token chat prompt takes 0.55 s instead of 2.07 s. Later turns may have to process the whole history again. |
+| `-Extra '--ctx-checkpoints','0'` (`server`) | A 41-token chat prompt takes 0.47 s instead of 1.17 s. Later turns may have to process the whole history again. |
 
 The server returns the model's reasoning in `reasoning_content`. It counts towards `max_tokens`: with a small limit,
 `content` is empty.
 
 ## Results
 
-`.\run.ps1 bench` on the machine above, on AC power, two repetitions:
+llama-bench with the settings of `.\run.ps1 bench` on the machine above, on AC power, two repetitions:
 
 | Test | Tokens/s |
 | --- | ---: |
-| pp512 | 884.2 ± 1.4 |
-| pp1024 | 1011.5 ± 3.4 |
-| pp2048 | 1008.5 ± 5.4 |
-| pp4096 * | 992.1 ± 0.2 |
-| pp16384 * | 954.9 ± 6.4 |
-| pp32768 * | 913.0 ± 9.4 |
-| tg128 | 29.01 ± 0.05 |
+| pp512 | 873.9 |
+| pp1024 | 1014.2 |
+| pp4096 | 1005.9 |
+| pp16384 | 971.3 |
+| pp32768 | 929.6 |
+| tg128 | 28.8 |
 
-\* Measured before the decode schedule (fused hyper-connections, weights loaded ahead) was added; not repeated since.
+llama-server with a 2243-token English prompt and 200 generated tokens:
 
-llama-bench uses random tokens, the worst case for reading the n-gram embedding from the SSD. With a 2243-token
-English prompt and 200 generated tokens (identical output), also before the decode schedule:
+| Context checkpoints | Prompt, first run | Prompt, later runs | Generation |
+| --- | ---: | ---: | ---: |
+| On (default) | 739 tokens/s | 823, 822 tokens/s | 30 tokens/s |
+| Off (`--ctx-checkpoints 0`) | 887 tokens/s | 1005, 1005 tokens/s | 30 tokens/s |
 
-| n-gram embedding | Prompt, tokens/s | Generation, tokens/s | Load | Least free memory while loading |
-| --- | ---: | ---: | ---: | ---: |
-| On the SSD (default), two runs | 845, 847 | 22.6, 22.7 | 156 s, 151 s | 13.1 GB, 13.7 GB |
-| In RAM (`-lzm off`), one run | 929 | 22.9 | 192 s | 1.8 GB |
-
-- With the embedding on the SSD, the server's working set is 25.5 GB, and 13.6 GB of memory stay available.
-- Prompt speed rises during the first minutes, as more of the embedding is in memory.
+- The 13.4 GB n-gram (per-layer) embedding stays on the SSD and its rows are read on demand. Loading it into RAM
+  (`-lzm off`) gave the same text at the same speed (820, 813 tokens/s), and leaves little free memory.
+- How a prompt is cut into chunks changes the rounding, so checkpoints on and off can give different text.
+  Against llama.cpp on the CPU, at 48 places in English, Chinese and Python text, the most likely next token
+  was the same at 46; the mean KL divergence was 0.013.
 - [NPU against CPU](#check-the-npu-against-the-cpu), all 15 subparts: median relative error per token 0.004 to 0.056,
   largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes.
 
