@@ -1449,42 +1449,6 @@ inline float gdn_f32_dot(const W *w_row, const X *x, int64_t K) {
 // Exact FP32 HVX batched gate projection for prefill chunks (T x K activations against H_v x K FP32 b/a weights):
 // parallelizes over 4-token blocks and tiles K in 512-float L1D-hot slices across all heads so x is read ONCE
 // from DDR (2 MB instead of 64 MB for 32 heads) while wb/wa stay shared in L2 across all threads.
-inline void gdn_transpose32_sf(HVX_Vector *r) {
-    HVX_Vector t[32];
-    for (unsigned g = 0; g < 4; ++g) {
-        const unsigned b = 8 * g;
-        HVX_Vector r0 = r[b + 0], r1 = r[b + 1], r2 = r[b + 2], r3 = r[b + 3];
-        HVX_Vector r4 = r[b + 4], r5 = r[b + 5], r6 = r[b + 6], r7 = r[b + 7];
-        const HVX_VectorPair p01 = Q6_W_vshuff_VVR(r1, r0, -4);
-        const HVX_VectorPair p23 = Q6_W_vshuff_VVR(r3, r2, -4);
-        const HVX_VectorPair p45 = Q6_W_vshuff_VVR(r5, r4, -4);
-        const HVX_VectorPair p67 = Q6_W_vshuff_VVR(r7, r6, -4);
-        const HVX_VectorPair q0 = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -8);
-        const HVX_VectorPair q1 = Q6_W_vshuff_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -8);
-        const HVX_VectorPair q2 = Q6_W_vshuff_VVR(Q6_V_lo_W(p67), Q6_V_lo_W(p45), -8);
-        const HVX_VectorPair q3 = Q6_W_vshuff_VVR(Q6_V_hi_W(p67), Q6_V_hi_W(p45), -8);
-        const HVX_VectorPair u0 = Q6_W_vshuff_VVR(Q6_V_lo_W(q2), Q6_V_lo_W(q0), -16);
-        const HVX_VectorPair u1 = Q6_W_vshuff_VVR(Q6_V_hi_W(q2), Q6_V_hi_W(q0), -16);
-        const HVX_VectorPair u2 = Q6_W_vshuff_VVR(Q6_V_lo_W(q3), Q6_V_lo_W(q1), -16);
-        const HVX_VectorPair u3 = Q6_W_vshuff_VVR(Q6_V_hi_W(q3), Q6_V_hi_W(q1), -16);
-        t[0 * 4 + g] = Q6_V_lo_W(u0); t[1 * 4 + g] = Q6_V_hi_W(u0);
-        t[2 * 4 + g] = Q6_V_lo_W(u1); t[3 * 4 + g] = Q6_V_hi_W(u1);
-        t[4 * 4 + g] = Q6_V_lo_W(u2); t[5 * 4 + g] = Q6_V_hi_W(u2);
-        t[6 * 4 + g] = Q6_V_lo_W(u3); t[7 * 4 + g] = Q6_V_hi_W(u3);
-    }
-    for (unsigned cg = 0; cg < 8; ++cg) {
-        const unsigned p0 = 4 * cg;
-        const HVX_VectorPair pab = Q6_W_vshuff_VVR(t[p0 + 1], t[p0 + 0], -32);
-        const HVX_VectorPair pcd = Q6_W_vshuff_VVR(t[p0 + 3], t[p0 + 2], -32);
-        const HVX_VectorPair out0 = Q6_W_vshuff_VVR(Q6_V_lo_W(pcd), Q6_V_lo_W(pab), -64);
-        const HVX_VectorPair out1 = Q6_W_vshuff_VVR(Q6_V_hi_W(pcd), Q6_V_hi_W(pab), -64);
-        r[p0 + 0] = Q6_V_lo_W(out0);
-        r[p0 + 1] = Q6_V_hi_W(out0);
-        r[p0 + 2] = Q6_V_lo_W(out1);
-        r[p0 + 3] = Q6_V_hi_W(out1);
-    }
-}
-
 template <int64_t K, int64_t T, class RowAt, class W>
 inline bool gdn_f32_gate_rows_pair(RowAt x_at, const W *wb, const W *wa, int64_t heads, float *out_b, float *out_a) {
     using X = std::remove_cv_t<std::remove_pointer_t<decltype(x_at(0))>>;
@@ -1492,6 +1456,16 @@ inline bool gdn_f32_gate_rows_pair(RowAt x_at, const W *wb, const W *wa, int64_t
         return false;
     } else {
 #if defined(FTT_HEXAGON_HMX)
+        // The FP16 tiles of all rows, two weight tile rows and the outputs share VTCM: more rows than fit (2048 rows
+        // of 2048 values fill it) run as two halves. Scales are per row, so the split leaves every value unchanged.
+        constexpr int64_t vtcm_need = 2048 + (T / 32) * (K / 32) * hmx_tile_bytes + 2 * (K / 32) * hmx_tile_bytes
+                                      + 2 * (T / 32) * hmx_tile_bytes;
+        if constexpr (vtcm_need > int64_t(hmx_vtcm_bytes) && T >= 128 && (T % 64) == 0) {
+            constexpr int64_t half = T / 2;
+            return gdn_f32_gate_rows_pair<K, half>(x_at, wb, wa, heads, out_b, out_a)
+                && gdn_f32_gate_rows_pair<K, half>([&](int64_t row) { return x_at(half + row); }, wb, wa, heads,
+                                                   out_b + half * heads, out_a + half * heads);
+        }
         if (T >= 64 && (T % 32) == 0 && heads > 0 && heads <= 32) {
             const int64_t row_tiles = T / 32;
             const int64_t k_tiles = K / 32;
@@ -1649,8 +1623,8 @@ inline bool gdn_f32_gate_rows_pair(RowAt x_at, const W *wb, const W *wa, int64_t
                                     ra[h] = Q6_V_vzero();
                                 }
                             }
-                            gdn_transpose32_sf(rb);
-                            gdn_transpose32_sf(ra);
+                            hvx_transpose32_sf(rb);
+                            hvx_transpose32_sf(ra);
                             HVX_Vector *const db = reinterpret_cast<HVX_Vector *>(vtcm + wt_b_off + kt * hmx_tile_bytes);
                             HVX_Vector *const da = reinterpret_cast<HVX_Vector *>(vtcm + wt_a_off + kt * hmx_tile_bytes);
                             for (int p = 0; p < 16; ++p) {

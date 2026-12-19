@@ -28,7 +28,9 @@ struct row_stats_board {
     long long rows, columns;
 };
 inline row_stats_board g_row_stats_board;
-alignas(128) inline float g_row_stats[4096];
+// Rows of one program (2048) times the four hyper-connection streams; HEXAGON_STREAM_ROWS in hexagon_fusion.py.
+constexpr int64_t stream_rows_max = 8192;
+alignas(128) inline float g_row_stats[stream_rows_max];
 
 inline int32_t hvx_f32_bits(float value) {
     int32_t bits;
@@ -427,6 +429,58 @@ inline void norm_i16_act_publish(const float *ptr, int64_t n) {
 inline void norm_i16_act_invalidate() {
     g_norm_i16_act.source = nullptr;
     g_norm_i16_act.ready = false;
+}
+
+// 32 x 32 FP32 words in place: r[i] becomes column i.
+inline void hvx_transpose32_sf(HVX_Vector *r) {
+    HVX_Vector t[32];
+    for (unsigned g = 0; g < 4; ++g) {
+        const unsigned b = 8 * g;
+        HVX_Vector r0 = r[b + 0], r1 = r[b + 1], r2 = r[b + 2], r3 = r[b + 3];
+        HVX_Vector r4 = r[b + 4], r5 = r[b + 5], r6 = r[b + 6], r7 = r[b + 7];
+        const HVX_VectorPair p01 = Q6_W_vshuff_VVR(r1, r0, -4);
+        const HVX_VectorPair p23 = Q6_W_vshuff_VVR(r3, r2, -4);
+        const HVX_VectorPair p45 = Q6_W_vshuff_VVR(r5, r4, -4);
+        const HVX_VectorPair p67 = Q6_W_vshuff_VVR(r7, r6, -4);
+        const HVX_VectorPair q0 = Q6_W_vshuff_VVR(Q6_V_lo_W(p23), Q6_V_lo_W(p01), -8);
+        const HVX_VectorPair q1 = Q6_W_vshuff_VVR(Q6_V_hi_W(p23), Q6_V_hi_W(p01), -8);
+        const HVX_VectorPair q2 = Q6_W_vshuff_VVR(Q6_V_lo_W(p67), Q6_V_lo_W(p45), -8);
+        const HVX_VectorPair q3 = Q6_W_vshuff_VVR(Q6_V_hi_W(p67), Q6_V_hi_W(p45), -8);
+        const HVX_VectorPair u0 = Q6_W_vshuff_VVR(Q6_V_lo_W(q2), Q6_V_lo_W(q0), -16);
+        const HVX_VectorPair u1 = Q6_W_vshuff_VVR(Q6_V_hi_W(q2), Q6_V_hi_W(q0), -16);
+        const HVX_VectorPair u2 = Q6_W_vshuff_VVR(Q6_V_lo_W(q3), Q6_V_lo_W(q1), -16);
+        const HVX_VectorPair u3 = Q6_W_vshuff_VVR(Q6_V_hi_W(q3), Q6_V_hi_W(q1), -16);
+        t[0 * 4 + g] = Q6_V_lo_W(u0); t[1 * 4 + g] = Q6_V_hi_W(u0);
+        t[2 * 4 + g] = Q6_V_lo_W(u1); t[3 * 4 + g] = Q6_V_hi_W(u1);
+        t[4 * 4 + g] = Q6_V_lo_W(u2); t[5 * 4 + g] = Q6_V_hi_W(u2);
+        t[6 * 4 + g] = Q6_V_lo_W(u3); t[7 * 4 + g] = Q6_V_hi_W(u3);
+    }
+    for (unsigned cg = 0; cg < 8; ++cg) {
+        const unsigned p0 = 4 * cg;
+        const HVX_VectorPair pab = Q6_W_vshuff_VVR(t[p0 + 1], t[p0 + 0], -32);
+        const HVX_VectorPair pcd = Q6_W_vshuff_VVR(t[p0 + 3], t[p0 + 2], -32);
+        const HVX_VectorPair out0 = Q6_W_vshuff_VVR(Q6_V_lo_W(pcd), Q6_V_lo_W(pab), -64);
+        const HVX_VectorPair out1 = Q6_W_vshuff_VVR(Q6_V_hi_W(pcd), Q6_V_hi_W(pab), -64);
+        r[p0 + 0] = Q6_V_lo_W(out0);
+        r[p0 + 1] = Q6_V_hi_W(out0);
+        r[p0 + 2] = Q6_V_lo_W(out1);
+        r[p0 + 3] = Q6_V_hi_W(out1);
+    }
+}
+
+// The sums of ``rows`` (<= 32) rows of ``terms`` (a multiple of 32) values, one lane per row. Each lane adds its row
+// from the first value to the last, as the scalar loop does: the same bits.
+inline HVX_Vector hvx_row_sums_in_order_sf(const float *src, int64_t stride, int rows, int64_t terms) {
+    HVX_Vector acc = Q6_V_vzero(), block[32];
+    for (int64_t k = 0; k < terms; k += 32) {
+        if ((k & 255) == 0 && k + 256 < terms && stride * 4 <= 0xffff)  // the next 1 KB of every row
+            Q6_l2fetch_AP(const_cast<float *>(src + k + 256), (uint64_t(stride * 4) << 32) | (uint64_t(1024) << 16) | uint64_t(rows));
+        for (int r = 0; r < 32; ++r)
+            block[r] = r < rows ? *reinterpret_cast<const HVX_UVector *>(src + r * stride + k) : Q6_V_vzero();
+        hvx_transpose32_sf(block);
+        for (int i = 0; i < 32; ++i) acc = Q6_Vsf_vadd_VsfVsf(acc, block[i]);
+    }
+    return acc;
 }
 
 } // namespace hexagon

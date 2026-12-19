@@ -23,6 +23,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     {
         // A dense [token][head_dim] table (checked once): each (token, frequency) once, stored at d and
         // d + head_dim / 2 (the same frequency, angle, cosine and sine).
+{% if call.hexagon_layout is defined %}
+        constexpr int ftt_dense = 1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
         if (!ftt_dense) {
             bool ok = true;
@@ -35,6 +38,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     && static_cast<ftt::dim_t>({{ call.sine_offset | cppexpr }}) == rotary_offsets;
             ftt_dense = ok ? 1 : -1;
         }
+{% endif %}
         if (ftt_dense > 0) {
             constexpr ftt::dim_t ftt_half = {{ call.head_dim }}LL / 2LL;
             ftt::hexagon::parallel_for({{ call.local_capacity // call.head_dim }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {

@@ -84,6 +84,14 @@ def test_v81_defaults_and_overrides(tmp_path, monkeypatch):
     assert "-DFTT_POOL_PARTS=6" in build.resolve_toolchain("hexagon-v81").target_flags
 
 
+def test_v81_refuses_prefill_without_int8_projections(tmp_path, monkeypatch):
+    monkeypatch.setenv("HEXAGON_SDK_ROOT", str(tmp_path / "sdk"))
+    monkeypatch.setenv("FLAGMEGA_HEXAGON_W8A8_HMX", "0")
+    build.resolve_toolchain("hexagon-v73")
+    with pytest.raises(CodegenError, match="NaN"):
+        build.resolve_toolchain("hexagon-v81")
+
+
 def test_the_old_architecture_variable_cannot_contradict_the_target(monkeypatch):
     monkeypatch.setenv("FLAGMEGA_HEXAGON_ARCH", "v81")
     build.resolve_toolchain("hexagon-v81")

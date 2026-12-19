@@ -16,6 +16,8 @@ def _block(slot):
 
 def _calls(gap=0, **stats):
     local = {"variant": "local"}
+    tile = {"active": "True", "writer_active": "True", "result_offset": "_fm_offsets",
+            "source_offset": f"_fm_offsets % {COLUMNS}"}
     calls = [
         {"family": "broadcast_to", **local, "source": "inject", "result": _block(0), "capacity": SIZE},
         {"family": "broadcast_to", **local, "source": "hidden", "result": _block(1), "capacity": SIZE},
@@ -27,7 +29,7 @@ def _calls(gap=0, **stats):
          "reduction_capacity": COLUMNS, "row_stats_from_add": True, **stats},
         {"family": "norm_apply", **local, "source": _block(3), "stats": _block(4), "result": _block(5),
          "local_capacity": SIZE, "normalization_size": COLUMNS},
-        {"family": "broadcast_to", **local, "source": "gate", "result": _block(6), "capacity": SIZE},
+        {"family": "broadcast_to", **local, "source": "gate", "result": _block(6), "capacity": SIZE, **tile},
         {"family": "elementwise", "variant": "mul", "lhs": _block(5), "rhs": _block(6), "result": _block(7),
          "local_capacity": SIZE},
     ]
@@ -63,3 +65,15 @@ def test_add_runs_in_place_when_a_call_lies_between():
     paired = _pair(_calls(gap=1))
     assert paired[3]["hc_consume_inj_add"]
     assert not any(call.get("hc_defer_inj_add") or call.get("hc_defer_pending_stats") for call in paired)
+
+
+@pytest.mark.parametrize("source_offset", [
+    f"_fm_offsets // {4 * COLUMNS} * {COLUMNS} + _fm_offsets % {COLUMNS}",  # one tile per token, repeated over its streams
+    f"_fm_offsets // {COLUMNS}",                                             # one value per row
+])
+def test_the_fused_mul_takes_only_one_tile_for_every_token(source_offset):
+    calls = _calls()
+    calls[6]["source_offset"] = source_offset
+    paired = _pair(calls)
+    assert not any(call.get("hc_defer_to_mul") or call.get("hc_consume_tile_mul")
+                   or call.get("hc_defer_norm_to_tile_mul") for call in paired)

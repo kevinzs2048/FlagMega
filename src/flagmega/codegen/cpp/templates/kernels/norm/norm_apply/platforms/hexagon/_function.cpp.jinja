@@ -13,7 +13,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     {
         // Hexagon: the call is {{ ftt_rows }} whole row(s) in order: statistics once
         // per row, each row on HVX. The offsets are fixed per call site: checked once.
+{% if call.hexagon_layout | default(none) %}
+        constexpr int ftt_dense = 1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_dense;  // 0 unchecked, 1 dense rows, -1 not
+{% endif %}
         auto ftt_square_at = [&](ftt::dim_t norm_apply_local_offsets) {
             return static_cast<ftt::dim_t>({{ call.stats_square_sum_offset | cppexpr }}); };
 {% if call.use_mean %}
@@ -21,6 +25,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             return static_cast<ftt::dim_t>({{ call.stats_sum_offset | cppexpr }}); };
 {% endif %}
         constexpr ftt::dim_t ftt_n = {{ call.normalization_size }}LL;
+{% if not call.hexagon_layout | default(none) %}
         if (!ftt_dense) {
             bool ok = true;
             for (ftt::dim_t norm_apply_local_offsets = 0; ok && norm_apply_local_offsets < {{ call.local_capacity }}LL;
@@ -39,6 +44,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
             ftt_dense = ok ? 1 : -1;
         }
+{% endif %}
         if (ftt_dense > 0) {
             auto *const ftt_stats = {{ call.stats | cppexpr }};
             const ftt::dim_t norm_apply_local_offsets = 0;
@@ -54,6 +60,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                           && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_stats)>>, float>
                           && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
                           && (ftt_n % 32 == 0)) {
+{% if call.hexagon_layout | default(none) %}
+                constexpr int ftt_hc_na_lin = {{ 1 if call.hexagon_layout.stats_by_row else -1 }};
+{% else %}
                 static int ftt_hc_na_lin;
                 if (!ftt_hc_na_lin) {
                     bool ok_lin = true;
@@ -61,6 +70,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                         ok_lin = (ftt_square_at(r * ftt_n) == r);
                     ftt_hc_na_lin = ok_lin ? 1 : -1;
                 }
+{% endif %}
                 if (ftt_hc_na_lin > 0) {
                     const bool need_stats = (ftt::hexagon::g_hc_norm_stats.stats_dst == ftt_stats
                                              && ftt::hexagon::g_hc_norm_stats.src == ftt_source
@@ -112,6 +122,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                           && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>
                           && ({{ ftt_rows }}LL >= 128) && (({{ ftt_rows }}LL % 64) == 0) && ((ftt_n % 64) == 0)) {
                 alignas(128) float ftt_inv_arr[{{ ftt_rows }}];
+{% if call.hexagon_layout | default(none) %}
+                constexpr int ftt_stats_lin = {{ 1 if call.hexagon_layout.stats_by_row else -1 }};
+{% else %}
                 static int ftt_stats_lin;
                 if (!ftt_stats_lin) {
                     bool ok_s = true;
@@ -119,6 +132,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                         ok_s = (ftt_square_at(ftt_r * ftt_n) == ftt_r);
                     ftt_stats_lin = ok_s ? 1 : -1;
                 }
+{% endif %}
                 if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_stats)>>, float>) {
                     if (ftt_stats_lin > 0) {
                         const HVX_Vector v_inv_n = ftt::hexagon::hvx_f32(1.0f / norm_apply_inner_count);

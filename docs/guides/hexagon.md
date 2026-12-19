@@ -129,6 +129,11 @@ Break one of these and the kernel still compiles, and often still looks right on
   accumulators in an array indexed by a loop variable, because the compiler keeps those in memory. v73 has no extra
   bits, so a kernel that is correct there can fail on v81.
 - **One deep HMX product takes at most 32 tile pairs** (`hmx_deep_tiles`). Split longer ones.
+- **Choose the kernel when the program is generated.** `hexagon_kernel_plan.py` evaluates each call's index expressions
+  and hands the template constants. A template does not test a layout at run time. For a new kernel family, add its
+  planner to `LAYOUTS`; a call that no planner covers stops the build.
+- **Pair calls by their planned layout, not by their size.** Two broadcasts of the same size can repeat one row for
+  every token or a different row for each. A fused call that finds its partner missing stops the program.
 - **A deferred call must not outlive its inputs.** The memory plan reuses a buffer after its last planned use. If
   `hexagon_fusion.py` moves a call into a later one, no call in between may write to the buffers it still reads.
 
@@ -138,10 +143,11 @@ The target chooses the defaults. These variables override them for experiments:
 
 | Variable | Effect |
 | --- | --- |
-| `FLAGMEGA_HEXAGON_NATIVE_HMX`, `FLAGMEGA_HEXAGON_W8A8_HMX` | `1` or `0`: the fields of the same name above |
+| `FLAGMEGA_HEXAGON_NATIVE_HMX`, `FLAGMEGA_HEXAGON_W8A8_HMX` | `1` or `0`: the fields of the same name above. v81 refuses `FLAGMEGA_HEXAGON_W8A8_HMX=0`: those prefill kernels return NaN |
 | `FLAGMEGA_HEXAGON_POOL_PARTS` | HVX worker count |
 | `FLAGMEGA_HEXAGON_BUILD_JOBS` | Parallel compiler processes |
 | `FLAGMEGA_HEXAGON_LONG_CALLS` | `1` forces long calls; they are automatic from 20 programs |
+| `FLAGMEGA_HEXAGON_REQUIRE_KERNELS` | `1` stops the build when a call has no vector kernel and would run scalar loops; `build_model.py` sets it, `0` accepts them |
 | `FLAGMEGA_HEXAGON_KERNEL_PROFILE` | `1` adds per-kernel cycle counters |
 | `HEXKL_ROOT` | Use the HexKL add-on at this path for HMX |
 | `FLAGMEGA_HEXAGON_Q4K_VRMPY` | `1` enables a faster Q4_K path that changes results; off by default |

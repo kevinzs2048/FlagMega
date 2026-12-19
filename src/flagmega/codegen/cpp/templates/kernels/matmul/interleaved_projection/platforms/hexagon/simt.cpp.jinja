@@ -13,6 +13,39 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_weight = {{ call.weight | cppexpr }};
     auto *const ftt_result_0 = {{ call.result_0 | cppexpr }};
     auto *const ftt_result_1 = {{ call.result_1 | cppexpr }};
+{% set plan = call.hexagon_kernel | default(none) %}
+{% if plan %}
+    // {{ plan.name }}: where each 32-column block goes was settled when the program was generated.
+    static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result_0)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result_1)>>, float>);
+    static constexpr unsigned char ftt_block_field[] = { {{ plan.blocks | map(attribute=0) | join(", ") }} };
+    static constexpr ftt::dim_t ftt_block_offset[] = { {{ plan.blocks | map(attribute=1) | join(", ") }} };
+    float *ftt_blocks[{{ plan.blocks | length }}];
+    for (int block = 0; block < {{ plan.blocks | length }}; ++block)
+        ftt_blocks[block] = (ftt_block_field[block] ? ftt_result_1 : ftt_result_0) + ftt_block_offset[block];
+    auto ftt_source_at = [&](ftt::dim_t interleaved_m) { (void)interleaved_m; return ftt_source + ({{ call.source_row_offset | cppexpr }}); };
+    auto ftt_row_at = [&](ftt::dim_t interleaved_offsets) { const ftt::dim_t interleaved_m = 0; (void)interleaved_m;
+        return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); };
+    auto ftt_active = [](ftt::dim_t) { return true; };
+{% if plan.name == "hmx_interleaved" %}
+{% if call.act_handoff_in | default(false) %}
+    ftt::hexagon::g_act_handoff.consume = true;  // the norm before may have left the rows packed
+{% endif %}
+    if (!ftt::hexagon::{{ plan.entry }}<{{ plan.arguments }}>(ftt_source_at, ftt_row_at, ftt_active,
+            {{ call.local_n_capacity }}LL, nullptr, {{ plan.stride }}LL, ftt_blocks))
+        __builtin_trap();
+{% else %}
+    alignas(128) static float ftt_rows[{{ call.local_m * call.local_n_capacity }}];
+    if (!ftt::hexagon::{{ plan.entry }}<{{ plan.arguments }}>({{ "ftt_source_at(0)" if call.local_m == 1 else "ftt_source_at" }}, ftt_row_at, ftt_active,
+            {{ call.local_n_capacity }}LL, ftt_rows))
+        __builtin_trap();
+    for (ftt::dim_t m = 0; m < {{ call.local_m }}LL; ++m)
+        for (int block = 0; block < {{ plan.blocks | length }}; ++block)
+            *reinterpret_cast<HVX_UVector *>(ftt_blocks[block] + m * {{ plan.stride }}LL) =
+                *reinterpret_cast<const HVX_Vector *>(ftt_rows + m * {{ call.local_n_capacity }}LL + block * 32);
+{% endif %}
+}
+{% else %}
 {% set ftt_kq = {"Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k"}.get(call.weight_encoding) %}
 {% set ftt_pfx = "kq_" if ftt_kq else "q8_0_" %}
 {% set ftt_targ = ("ftt::quantized::encoding::" ~ ftt_kq ~ ", ") if ftt_kq else "" %}
@@ -141,6 +174,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.parallel_loop_end() }}
     }
 }
+{% endif %}
 {% endif %}
 {% endfor %}
 {% endif %}

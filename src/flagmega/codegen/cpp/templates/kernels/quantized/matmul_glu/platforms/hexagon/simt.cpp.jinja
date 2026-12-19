@@ -10,6 +10,39 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
 {% set rows = call.local_m | default(1) %}
+{% if call.hexagon_kernel is defined %}
+{% set plan = call.hexagon_kernel %}
+    // {{ plan.name }}: the one kernel of this product, chosen with the program (hexagon_kernel_plan.py).
+    auto *const ftt_gate = {{ call.gate_weight | cppexpr }};
+    auto *const ftt_up = {{ call.up_weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    static_assert(std::is_same_v<std::remove_pointer_t<decltype(ftt_result)>, float>, "FP32 results");
+    const auto ftt_gate_at = [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_gate) + ({{ call.weight_row_offset | cppexpr }}); };
+    const auto ftt_up_at = [&](ftt::dim_t local_n_offsets) { return reinterpret_cast<const unsigned char *>(ftt_up) + ({{ call.up_weight_row_offset | cppexpr }}); };
+    const auto ftt_active = [](ftt::dim_t) { return true; };
+{% if rows > 1 %}
+    const auto ftt_source_at = [&](ftt::dim_t native_m) { const ftt::dim_t linear_row = native_m; (void)linear_row; return {{ call.value | cppexpr }} + ({{ call.source_row_offset | cppexpr }}); };
+{% else %}
+    auto *const ftt_source_at = {{ call.value | cppexpr }};
+{% endif %}
+{% if call.act_handoff_out | default(false) and plan.name == "hmx_rows" %}
+    ftt::hexagon::g_act_handoff.produce = true;  // the next projection may take the output tiles
+{% endif %}
+{% if call.act_handoff_in | default(false) and plan.name == "hmx_rows" %}
+    ftt::hexagon::g_act_handoff.consume = true;  // the norm before may have left the rows packed
+{% endif %}
+{% if plan.name == "hmx_rows" %}
+    if (!ftt::hexagon::{{ plan.entry }}<{{ plan.arguments }}>(ftt_source_at, ftt_gate_at, ftt_up_at, ftt_active, {{ call.local_n_capacity }}LL,
+            ftt_result + {{ plan.base }}LL, {{ plan.stride }}LL))
+        __builtin_trap();  // the plan and the kernel disagree
+{% else %}
+    alignas(128) static float ftt_gates[{{ rows * call.local_n_capacity }}], ftt_ups[{{ rows * call.local_n_capacity }}];
+    if (!ftt::hexagon::{{ plan.entry }}<{{ plan.arguments }}>(ftt_source_at, ftt_gate_at, ftt_up_at, ftt_active, {{ call.local_n_capacity }}LL, ftt_gates, ftt_ups))
+        __builtin_trap();  // the plan and the kernel disagree
+    ftt::hexagon::glu_combine(ftt_gates, ftt_ups, ftt_result + {{ plan.base }}LL, {{ rows * call.local_n_capacity }}LL);
+{% endif %}
+}
+{% else %}
 {% set ftt_kq = {"Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k"}.get(call.weight_encoding) %}
 {% set ftt_pfx = "kq_" if ftt_kq else "q8_0_" %}
 {% set ftt_targ = ("ftt::quantized::encoding::" ~ ftt_kq ~ ", ") if ftt_kq else "" %}
@@ -140,6 +173,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.parallel_loop_end() }}
 {% endif %}
 }
+{% endif %}
 {% endif %}
 {% endfor %}
 {% endif %}

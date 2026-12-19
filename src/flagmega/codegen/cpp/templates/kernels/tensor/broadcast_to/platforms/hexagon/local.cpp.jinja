@@ -16,6 +16,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>
                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
         constexpr ftt::dim_t ftt_N = {{ call.capacity }}LL;
+{% if call.hexagon_layout | default(none) %}
+        // Planned (hexagon_kernel_plan.py): 1 block-splat, 2 tile-repeat.
+        constexpr int ftt_bmode = {{ call.hexagon_layout.mode }};
+        constexpr ftt::dim_t ftt_src_base = {{ call.hexagon_layout.source }}LL, ftt_dst_base = {{ call.hexagon_layout.result }}LL;
+        constexpr ftt::dim_t ftt_width = {{ call.hexagon_layout.width }}LL, ftt_rep = {{ call.hexagon_layout.repeats }}LL;
+        constexpr ftt::dim_t ftt_src_stride = {{ call.hexagon_layout.stride }}LL;
+{% else %}
         static int ftt_bmode;  // 0 unchecked, 1 block-splat, 2 tile-repeat, -1 fallback
         static ftt::dim_t ftt_src_base, ftt_dst_base, ftt_width, ftt_rep, ftt_src_stride;
         if (!ftt_bmode) {
@@ -73,6 +80,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
             ftt_bmode = mode;
         }
+{% endif %}
         if (ftt_bmode == 1) {
             const float *const src = ftt_source + ftt_src_base;
             float *const dst = ftt_result + ftt_dst_base;

@@ -653,7 +653,10 @@ struct q8_0_matvec_job {
     unsigned char *vtcm;    // pool_parts slots of q8_0_slot_bytes, or null
     bool ahead = false;     // g_ahead holds this matrix's first chunks
     bool tail = false;      // start the transfers of g_next behind this matrix's
+    int64_t steps = 1;      // activation rows sharing the pass: k codes, k / 32 scales, out_stride results apart
+    int64_t out_stride = 0;
 };
+constexpr int64_t q8_0_steps_max = 4;
 
 // acc += tile pair `pair` of a panel (the pair's 2176 bytes at `vectors`).
 template <bool Aligned = false>
@@ -821,13 +824,70 @@ inline void q8_0_matvec_stream(const q8_0_matvec_job &job, unsigned part, int64_
     if (tail) weights_tail(part, pool_parts);  // the whole share was in the stash
 }
 
+__attribute__((noinline)) inline HVX_Vector q8_0_chunk(const q8_0_matvec_job &job, const unsigned char *buffer,
+                                                       unsigned chunk_pairs, int64_t pair, HVX_Vector acc) {
+    for (unsigned p = 0; p < chunk_pairs; ++p) acc = q8_0_pair<true>(job, buffer + p * q8_0_pair_bytes, pair + p, acc);
+    return acc;
+}
+// q8_0_matvec_stream for a few rows: one pass over the weights, each row's sums those of its own product.
+inline void q8_0_matvec_stream_steps(const q8_0_matvec_job &job, unsigned part, int64_t first, int64_t last) {
+    const int64_t pairs = job.k / 64, panel_bytes = q8_0_row_bytes(job.k) * 32;
+    const unsigned chunk_pairs = q8_0_chunk_pairs_of(pairs), chunk_bytes = chunk_pairs * q8_0_pair_bytes;
+    const unsigned char *source = job.base + first * panel_bytes;
+    unsigned char *slots = job.vtcm + part * q8_0_slot_bytes;
+    udma_ring &ring = g_udma_rings[part];
+    udma_descriptor *pending[udma_in_flight] = {};
+    const int64_t ahead = job.ahead ? g_ahead.count[part] : 0, units = (last - first) * pairs / chunk_pairs - ahead;
+    source += ahead * chunk_bytes;
+    for (int64_t u = 0; u < udma_in_flight && u < units; ++u)
+        pending[u] = udma_push(ring, source + u * chunk_bytes, slots + u * chunk_bytes, chunk_bytes);
+    bool tail = job.tail;
+    q8_0_matvec_job row[q8_0_steps_max];
+    HVX_Vector acc[q8_0_steps_max];
+    for (int64_t t = 0; t < job.steps; ++t) {
+        row[t] = job;
+        row[t].words += t * job.k / 2;
+        row[t].scales += t * job.k / 32;
+        row[t].out += t * job.out_stride;
+        acc[t] = Q6_V_vzero();
+    }
+    int64_t panel = first, pair = 0;
+    for (int64_t u = -ahead; u < units; ++u) {
+        const unsigned char *buffer;
+        if (u < 0) {
+            buffer = g_ahead.stash + part * ahead_slot_bytes + (u + ahead) * chunk_bytes;
+            udma_wait(&g_ahead.descriptors[g_ahead.bank][part][u + ahead]);
+        } else {
+            buffer = slots + (u % udma_in_flight) * chunk_bytes;
+            udma_wait(pending[u % udma_in_flight]);
+        }
+        for (int64_t t = 0; t < job.steps; ++t) acc[t] = q8_0_chunk(row[t], buffer, chunk_pairs, pair, acc[t]);
+        pair += chunk_pairs;
+        if (u >= 0 && u + udma_in_flight < units)
+            pending[u % udma_in_flight] = udma_push(ring, source + (u + udma_in_flight) * chunk_bytes, slots + (u % udma_in_flight) * chunk_bytes, chunk_bytes);
+        if (tail && u >= -1 && u + udma_in_flight + 1 >= units) {  // the stash is read: the next loads may fill it
+            weights_tail(part, pool_parts);
+            tail = false;
+        }
+        if (pair == pairs) {
+            for (int64_t t = 0; t < job.steps; ++t) {
+                *reinterpret_cast<HVX_UVector *>(row[t].out + panel * 32) = acc[t];
+                acc[t] = Q6_V_vzero();
+            }
+            ++panel;
+            pair = 0;
+        }
+    }
+    if (tail) weights_tail(part, pool_parts);
+}
 
 inline void q8_0_matvec_part(void *opaque, unsigned part, unsigned parts) {
     const auto &job = *static_cast<const q8_0_matvec_job *>(opaque);
     const int64_t panel_bytes = q8_0_row_bytes(job.k) * 32, pairs = job.k / 64;
     const int64_t first = job.panels * part / parts, last = job.panels * (part + 1) / parts;
     if (job.vtcm) {
-        if (first < last) q8_0_matvec_stream(job, part, first, last);
+        if (first < last && job.steps > 1) q8_0_matvec_stream_steps(job, part, first, last);
+        else if (first < last) q8_0_matvec_stream(job, part, first, last);
         else if (job.tail) weights_tail(part, parts);
         return;
     }
@@ -1482,11 +1542,32 @@ inline void q8_0_activation_rows(const int16_t *&codes_out, const float *&scales
     scales_out = scales;
 }
 
+// Whether g_ahead holds the first chunks of the job's matrix (else it is dropped), and whether g_next follows `last`.
+inline void q8_0_join_chain(q8_0_matvec_job &first, q8_0_matvec_job &last) {
+    if (g_ahead.base) {
+        first.ahead = !g_ahead.rows && g_ahead.base == first.base && g_ahead.panels == first.panels && g_ahead.k == first.k;
+        if (!first.ahead) weights_ahead_drop();
+    }
+    if (g_next.base == first.base || g_next.base == last.base) g_next.base = nullptr;
+    last.tail = g_next.base != nullptr;
+}
+template <int64_t K, int64_t M, class SourceAt>
+inline void q8_0_step_codes(SourceAt source_at, const int16_t *&codes, const float *&scales) {
+    q8_0_activation_rows<K, M>(codes, scales);
+    for (int64_t m = 0; m < M; ++m)
+        quantize_int16_block32_pool<K>(source_at(m), const_cast<int16_t *>(codes) + m * K, const_cast<float *>(scales) + m * (K / 32), nullptr);
+}
+
 // M activation rows (SourceAt(m) -> row m) against one call's weight rows.
 // out[m * capacity + n]; false (nothing written or rearranged) as q8_0_rows.
 template <int64_t K, int64_t M, class SourceAt, class RowAt, class Active>
 inline bool q8_0_rows_m(SourceAt source_at, RowAt row_at, Active active, int64_t capacity, float *out) {
     static_assert(M >= 1 && M <= 64, "rows of one call");
+    if (capacity < q8_0_panel_rows) {  // less than a panel: each row as the one-row product computes it
+        for (int64_t m = 0; m < M; ++m)
+            if (!q8_0_rows_small<K>(source_at(m), row_at, active, capacity, out + m * capacity)) return false;
+        return true;
+    }
     int64_t rows;
     const unsigned char *base = q8_0_plan<K>(row_at, active, capacity, rows);
     unsigned char *vtcm = q8_0_vtcm();  // the row form streams through VTCM only
@@ -1501,6 +1582,19 @@ inline bool q8_0_rows_m(SourceAt source_at, RowAt row_at, Active active, int64_t
 #endif
     const int16_t *codes;
     const float *scales;
+    if constexpr (M <= q8_0_steps_max && K <= 8192) {  // a decode step of M tokens: the arithmetic of q8_0_rows
+        if (rows / q8_0_panel_rows >= int64_t(pool_parts)) {
+            q8_0_step_codes<K, M>(source_at, codes, scales);
+            q8_0_matvec_job step{base, rows / q8_0_panel_rows, K, reinterpret_cast<const uint32_t *>(codes), scales, out, vtcm, false, false, M, capacity};
+            q8_0_join_chain(step, step);
+            parallel_parts(q8_0_matvec_part, &step);
+            if (step.ahead) g_ahead.base = nullptr;
+            weights_next_started();
+            return true;
+        }
+    }
+    g_next.base = nullptr;
+    weights_ahead_drop();
     q8_0_activation_rows<K, M>(codes, scales);
     parallel_for(M, [&](int64_t begin, int64_t end) {
         for (int64_t m = begin; m < end; ++m)
@@ -1527,6 +1621,21 @@ inline bool q8_0_rows_pair_m(SourceAt source_at, RowAtA a_at, RowAtB b_at, Activ
     if (!prepare_q8_0(a, rows_a, K) || !prepare_q8_0(b, rows_b, K)) __builtin_trap();
     const int16_t *codes;
     const float *scales;
+    if constexpr (M <= q8_0_steps_max && K <= 8192) {  // as q8_0_rows_pair
+        if (rows_a / q8_0_panel_rows >= int64_t(pool_parts)) {
+            q8_0_step_codes<K, M>(source_at, codes, scales);
+            const uint32_t *const words = reinterpret_cast<const uint32_t *>(codes);
+            q8_0_matvec_pair_job step{{a, rows_a / q8_0_panel_rows, K, words, scales, out_a, vtcm, false, false, M, capacity},
+                                      {b, rows_b / q8_0_panel_rows, K, words, scales, out_b, vtcm, false, false, M, capacity}};
+            q8_0_join_chain(step.first, step.second);
+            parallel_parts(q8_0_matvec_pair_part, &step);
+            if (step.first.ahead) g_ahead.base = nullptr;
+            weights_next_started();
+            return true;
+        }
+    }
+    g_next.base = nullptr;
+    weights_ahead_drop();
     q8_0_activation_rows<K, M>(codes, scales);
     parallel_for(M, [&](int64_t begin, int64_t end) {
         for (int64_t m = begin; m < end; ++m)

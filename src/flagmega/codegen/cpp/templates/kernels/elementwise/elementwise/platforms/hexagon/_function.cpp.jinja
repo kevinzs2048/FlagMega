@@ -47,6 +47,9 @@ static FTT_DEVICE void {{ call.symbol }}__arm_epilogue({{ entry.device_signature
     auto ftt_lhs_at = [&](ftt::dim_t local_offsets) -> ftt::dim_t { return {{ call.lhs_offset | cppexpr }}; };
     auto ftt_rhs_at = [&](ftt::dim_t local_offsets) -> ftt::dim_t { return {{ call.rhs_offset | cppexpr }}; };
     auto ftt_out_at = [&](ftt::dim_t local_offsets) -> ftt::dim_t { return {{ call.result_offset | cppexpr }}; };
+{% if call.hexagon_dense | default(false) %}
+    constexpr int ftt_ep_dense = 1;  // planned: hexagon_kernel_plan.py
+{% else %}
     static int ftt_ep_dense;  // 0 unchecked, 1 dense, -1 not
     if (!ftt_ep_dense) {
         bool ok = true;
@@ -58,6 +61,7 @@ static FTT_DEVICE void {{ call.symbol }}__arm_epilogue({{ entry.device_signature
                 && ftt_out_at(local_offsets) == ftt_out_at(0) + local_offsets;
         ftt_ep_dense = ok ? 1 : -1;
     }
+{% endif %}
     if (ftt_ep_dense > 0) {
         const ftt::dim_t local_offsets = 0;
         (void)local_offsets;
@@ -99,6 +103,9 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         auto ftt_rhs_at = [&](ftt::dim_t local_offsets) -> ftt::dim_t { return {{ call.rhs_offset | cppexpr }}; };
 {% endif %}
         auto ftt_out_at = [&](ftt::dim_t local_offsets) -> ftt::dim_t { return {{ call.result_offset | cppexpr }}; };
+{% if call.hexagon_dense | default(false) %}
+        constexpr int ftt_dense = 1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
         if (!ftt_dense) {
             bool ok = true;
@@ -111,6 +118,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     && ftt_out_at(local_offsets) == ftt_out_at(0) + local_offsets;
             ftt_dense = ok ? 1 : -1;
         }
+{% endif %}
         if (ftt_dense > 0) {
             const ftt::dim_t local_offsets = 0;
             (void)local_offsets;
@@ -138,6 +146,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 if (ftt::hexagon::hc_try_inj_add<true, {{ "true" if call.hc_defer_inj_add | default(false) else "false" }}>(ftt_lhs, ftt_rhs, ftt_result, {{ call.local_capacity }}LL,
                                                        {{ call.row_stats_rows }}LL, {{ call.row_stats_columns }}LL))
                     return;
+                __builtin_trap();  // paired when generated: the calls before wrote nothing
 {% endif %}
                 // HVX by rows of the result: lhs + rhs (exact), and each row's
                 // square sum for the norm_stats call that follows (its
@@ -276,14 +285,17 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if ftt_hvx_add and call.hc_consume_inj_add | default(false) %}
                 if (ftt::hexagon::hc_try_inj_add<false>(ftt_lhs, ftt_rhs, ftt_result, {{ call.local_capacity }}LL))
                     return;
+                __builtin_trap();  // paired when generated: the calls before wrote nothing
 {% endif %}
 {% if ftt_hvx_mul and call.hc_consume_tile_mul | default(false) %}
                 if (ftt::hexagon::hc_try_tile_mul(ftt_lhs, ftt_rhs, ftt_result, {{ call.local_capacity }}LL))
                     return;
+                __builtin_trap();  // paired when generated: the calls before wrote nothing
 {% endif %}
 {% if ftt_hvx_mul and call.hc_defer_inj_mul | default(false) %}
                 if (ftt::hexagon::hc_try_defer_inj_mul(ftt_lhs, ftt_rhs, ftt_result, {{ call.local_capacity }}LL))
                     return;
+                __builtin_trap();  // paired when generated: the calls before wrote nothing
 {% endif %}
 {% if ftt_hvx_sigmoid and call.hc_defer_mix_sig | default(false) %}
                 ftt::hexagon::g_hc_mix = {ftt_lhs, ftt_result, nullptr, nullptr, nullptr, {{ call.local_capacity }}LL, 0, 0, 0, 1};
@@ -297,10 +309,12 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ftt::hexagon::g_hc_mix.stage = 2;
                     return;
                 }
+                __builtin_trap();  // paired when generated: the calls before wrote nothing
 {% endif %}
 {% if ftt_hvx_scale and call.hc_consume_mix_scale | default(false) %}
                 if (ftt::hexagon::hc_try_mix_scale(ftt_lhs, ftt_result, float({{ "%.9g" | format(call.scale) }}), {{ call.local_capacity }}LL))
                     return;
+                __builtin_trap();  // paired when generated: the calls before wrote nothing
 {% endif %}
                 // HVX, 32 lanes at a time.
 {% if ftt_hvx_add %}

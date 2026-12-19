@@ -10,6 +10,33 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.mesh_coordinates() }}
 {{ entry.thread_identity() }}
 {% set rows = call.local_m | default(1) %}
+{% if call.hexagon_kernel is defined %}
+{% set plan = call.hexagon_kernel %}
+    // {{ plan.name }}: the one kernel of this product, chosen with the program (hexagon_kernel_plan.py).
+    auto *const ftt_weight = {{ call.weight | cppexpr }};
+    auto *const ftt_result = {{ call.result | cppexpr }};
+    static_assert(std::is_same_v<std::remove_pointer_t<decltype(ftt_result)>, float>, "FP32 results");
+    const auto ftt_row_at = [&](ftt::dim_t local_n_offsets) { const ftt::dim_t native_m = 0, linear_row = 0; (void)native_m; (void)linear_row;
+        return reinterpret_cast<const unsigned char *>(ftt_weight) + ({{ call.weight_row_offset | cppexpr }}); };
+    const auto ftt_active = [](ftt::dim_t) { return true; };
+{% if rows > 1 %}
+    const auto ftt_source_at = [&](ftt::dim_t native_m) { const ftt::dim_t linear_row = native_m; (void)linear_row; return {{ (call.value_row | default(call.value)) | cppexpr }}; };
+{% else %}
+    auto *const ftt_source_at = {{ call.value | cppexpr }};
+{% endif %}
+{% if call.act_handoff_in | default(false) and plan.name.startswith("hmx") %}
+    ftt::hexagon::g_act_handoff.consume = true;  // the GLU before may have left the rows packed
+{% endif %}
+{% if call.w8a8_fp16_out | default(false) and plan.name.startswith("hmx") %}
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+    ftt::hexagon::hmx_w8a8::g_fp16_out_arm = {{ "true" if plan.stride == call.local_n_capacity else "false" }} && ftt::hexagon::valid_rows({{ rows }}LL) == {{ rows }}LL;
+#endif
+{% endif %}
+    if (!ftt::hexagon::{{ plan.entry }}<{{ plan.arguments }}>(ftt_source_at, ftt_row_at, ftt_active, {{ call.local_n_capacity }}LL,
+            ftt_result + {{ plan.base }}LL{% if plan.name.startswith("hmx") %}, {{ plan.stride }}LL{% endif %}))
+        __builtin_trap();  // the plan and the kernel disagree
+}
+{% else %}
 {% set ftt_kq = {"Q4_K": "q4_k", "Q5_K": "q5_k", "Q6_K": "q6_k"}.get(call.weight_encoding) %}
 {% set ftt_pfx = "kq_" if ftt_kq else "q8_0_" %}
 {% set ftt_targ = ("ftt::quantized::encoding::" ~ ftt_kq ~ ", ") if ftt_kq else "" %}
@@ -111,6 +138,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {{ entry.parallel_loop_end() }}
 {% endif %}
 }
+{% endif %}
 {% endif %}
 {% endfor %}
 {% endif %}

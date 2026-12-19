@@ -17,7 +17,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     {
         // Hexagon: every channel of the call, dense and in order, on HVX.
         // The offsets are fixed per call site: checked once.
+{% if call.hexagon_layout is defined %}
+        constexpr int ftt_dense = 1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
+{% endif %}
         auto ftt_weight_at = [&](ftt::dim_t local_channels) -> ftt::dim_t { return {{ call.weight_offset | cppexpr }}; };
         auto ftt_source_at = [&](ftt::dim_t token_index, ftt::dim_t local_channels) -> ftt::dim_t {
             return static_cast<ftt::dim_t>({{ call.source_offset | cppexpr }}); };
@@ -26,6 +30,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         // Token rows: offset = token * stride + channel (a chunk of tokens, dense per row).
         const ftt::dim_t ftt_x_rows = {{ call.tokens }}LL > 1 ? ftt_source_at(1, 0) : 0;
         const ftt::dim_t ftt_r_rows = {{ call.tokens }}LL > 1 ? ftt_result_at(1, 0) : 0;
+{% if call.hexagon_layout is not defined %}
         if (!ftt_dense) {
             bool ok = true;
             const ftt::dim_t token_index = 0;
@@ -39,11 +44,22 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ok = ftt_source_at(t, c) == t * ftt_x_rows + c && ftt_result_at(t, c) == t * ftt_r_rows + c;
             ftt_dense = ok ? 1 : -1;
         }
+{% endif %}
 {% if call.w8a8_fp16_out | default(false) %}
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
         if (ftt_dense > 0 && ftt_tokens == {{ call.tokens }}LL && ftt_r_rows == {{ call.local_capacity }}LL)
             ftt::hexagon::hmx_w8a8::g_gdn_conv_fp16_out_arm = true;
 #endif
+{% endif %}
+{% if call.row_steps | default(false) %}
+        if (ftt_dense <= 0 || ftt_tokens != {{ call.tokens }}LL) __builtin_trap();
+        for (ftt::dim_t t = 0; t < {{ call.tokens }}LL; ++t)  // as many one-row steps
+            if (!ftt::hexagon::gdn_conv_decode<{{ call.history }}, {{ "true" if call.current_first else "false" }},
+                    {{ "true" if call.round_products else "false" }}, {{ "true" if call.round_before_activation else "false" }}>(
+                    ftt_gdn_qkv + t * ftt_x_rows, ftt_gdn_state, ftt_gdn_weight + ftt_weight_at(0), ftt_gdn_result + t * ftt_r_rows,
+                    {{ call.local_capacity }}LL, ftt_weight_at(1) - ftt_weight_at(0), {{ call.weight_kernel_stride }}LL, 1LL, 0LL, 0LL))
+                __builtin_trap();
+        return;
 {% endif %}
         if (ftt_dense > 0
             && ftt::hexagon::gdn_conv_decode<{{ call.history }}, {{ "true" if call.current_first else "false" }},

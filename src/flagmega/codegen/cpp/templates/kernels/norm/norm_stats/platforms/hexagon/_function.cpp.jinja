@@ -41,6 +41,19 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         // from the loop's by FP32 rounding.
         auto ftt_source_at = [&](ftt::dim_t norm_outer_index, ftt::dim_t norm_reduction_offsets) -> ftt::dim_t {
             return {{ call.source_offset | cppexpr }}; };
+{% if call.hexagon_layout | default(none) %}
+        // Planned: hexagon_kernel_plan.py.
+        constexpr int ftt_dense = 1;
+        constexpr ftt::dim_t ftt_row_base = {{ call.hexagon_layout.base }}LL, ftt_row_stride = {{ call.hexagon_layout.stride }}LL;
+        struct ftt_at { ftt::dim_t base, step; constexpr ftt::dim_t operator[](ftt::dim_t row) const { return base + row * step; } };
+        constexpr ftt_at ftt_result_offset{ {{- call.hexagon_layout.results[0][0] }}LL, {{ call.hexagon_layout.results[0][1] }}LL};
+{% if call.use_mean %}
+        constexpr ftt_at ftt_result_offset_square{ {{- call.hexagon_layout.results[1][0] }}LL, {{ call.hexagon_layout.results[1][1] }}LL};
+{% endif %}
+{% set ftt_ends = [] %}
+{% for base, step in call.hexagon_layout.results %}{% set _ = ftt_ends.extend([base, base + step * (call.outer_capacity - 1)]) %}{% endfor %}
+        constexpr ftt::dim_t ftt_res_min_off = {{ ftt_ends | min }}LL, ftt_res_max_off = {{ ftt_ends | max }}LL;
+{% else %}
         static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
         static ftt::dim_t ftt_row_stride, ftt_row_base;
         static ftt::dim_t ftt_result_offset[{{ call.outer_capacity }}]{% if call.use_mean %}, ftt_result_offset_square[{{ call.outer_capacity }}]{% endif %};
@@ -72,6 +85,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
             ftt_dense = ok ? 1 : -1;
         }
+{% endif %}
         if (ftt_dense > 0) {
             const ftt::dim_t norm_outer_index = 0;
             (void)norm_outer_index;
@@ -81,6 +95,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if call.qkv_defer_norm_stats | default(false) and not call.use_mean %}
 #if defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
                 if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+{% if call.hexagon_layout | default(none) %}
+                    constexpr int ftt_qkv_ns_lin = (ftt_row_stride == {{ call.reduction_capacity }}LL && ftt_result_offset[0] == 0
+                        && ftt_result_offset[1] == 1 && {{ call.outer_capacity }}LL >= 1024LL) ? 1 : -1;
+{% else %}
                     static int ftt_qkv_ns_lin;
                     if (!ftt_qkv_ns_lin) {
                         bool ok_lin = (ftt_row_stride == {{ call.reduction_capacity }}LL) && ({{ call.outer_capacity }}LL >= 1024LL);
@@ -88,6 +106,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                             ok_lin = (ftt_result_offset[row] == row);
                         ftt_qkv_ns_lin = ok_lin ? 1 : -1;
                     }
+{% endif %}
                     if (ftt_qkv_ns_lin > 0) {
                         const int slot = (ftt::hexagon::g_qkv_defer_stats[0].stats_dst == nullptr
                                           || ftt::hexagon::g_qkv_defer_stats[0].stats_dst == ftt_result) ? 0 : 1;
@@ -102,6 +121,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
 {% if call.hc_defer_norm_stats | default(false) and not call.use_mean %}
                 if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+{% if call.hexagon_layout | default(none) %}
+                    constexpr int ftt_hc_ns_lin = (ftt_row_stride == {{ call.reduction_capacity }}LL && ftt_result_offset[0] == 0
+                        && ftt_result_offset[1] == 1) ? 1 : -1;
+{% else %}
                     static int ftt_hc_ns_lin;
                     if (!ftt_hc_ns_lin) {
                         bool ok_lin = (ftt_row_stride == {{ call.reduction_capacity }}LL);
@@ -109,6 +132,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                             ok_lin = (ftt_result_offset[row] == row);
                         ftt_hc_ns_lin = ok_lin ? 1 : -1;
                     }
+{% endif %}
                     if (ftt_hc_ns_lin > 0) {
                         ftt::hexagon::g_hc_norm_stats = {
                             ftt_source + ftt_row_base, ftt_result,
@@ -120,6 +144,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% endif %}
 {% if call.hc_defer_pending_stats | default(false) and not call.use_mean %}
                 if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+{% if call.hexagon_layout | default(none) %}
+                    constexpr int ftt_hc_pend_lin = (ftt_row_stride == {{ call.reduction_capacity }}LL && ftt_result_offset[0] == 0
+                        && ftt_result_offset[1] == 1) ? 1 : -1;
+{% else %}
                     static int ftt_hc_pend_lin;
                     if (!ftt_hc_pend_lin) {
                         bool ok_lin = (ftt_row_stride == {{ call.reduction_capacity }}LL);
@@ -127,6 +155,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                             ok_lin = (ftt_result_offset[row] == row);
                         ftt_hc_pend_lin = ok_lin ? 1 : -1;
                     }
+{% endif %}
                     if (ftt::hexagon::hc_defer_pending_norm_stats(ftt_source + ftt_row_base, ftt_result,
                                                                   {{ call.outer_capacity }}LL, {{ call.reduction_capacity }}LL,
                                                                   ftt_hc_pend_lin > 0))

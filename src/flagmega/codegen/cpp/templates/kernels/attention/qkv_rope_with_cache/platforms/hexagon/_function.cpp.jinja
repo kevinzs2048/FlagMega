@@ -97,6 +97,21 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             constexpr ftt::dim_t f_dim = {{ call.q.head_dim }}LL, f_rot = {{ ftt_q_rot }}LL;
             constexpr ftt::dim_t f_qh = {{ call.q.outer_capacity // call.num_tokens }}LL;
             constexpr ftt::dim_t f_kvh = {{ call.num_kv_heads }}LL;
+{% if call.hexagon_layout is defined %}
+            constexpr int f_checked = 1;  // planned: hexagon_kernel_plan.py
+            constexpr ftt::dim_t f_qin0 = {{ call.hexagon_layout.q.input }}LL, f_qdst0 = {{ call.hexagon_layout.q.output }}LL,
+                                 f_qsq0 = {{ call.hexagon_layout.q.stats }}LL, f_cos0 = {{ call.hexagon_layout.q.cosine }}LL,
+                                 f_cos_step = {{ call.hexagon_layout.q.cosine_step }}LL, f_kin0 = {{ call.hexagon_layout.k.input }}LL,
+                                 f_ksq0 = {{ call.hexagon_layout.k.stats }}LL, f_vin0 = {{ call.hexagon_layout.v.input }}LL;
+            static bool f_bias_read, f_q_bias, f_k_bias;  // a property of the weights: read once
+            if (!f_bias_read) {
+                for (ftt::dim_t e = 0; e < f_dim; ++e) {
+                    if (fq_bi[e] != 0.0f) f_q_bias = true;
+                    if (fk_bi[e] != 0.0f) f_k_bias = true;
+                }
+                f_bias_read = true;
+            }
+{% else %}
             static int f_checked;  // 0 unchecked, 1 ok, -1 no
             static bool f_q_bias, f_k_bias;
             static ftt::dim_t f_qin0, f_qdst0, f_qsq0, f_cos0, f_cos_step, f_kin0, f_ksq0, f_vin0;
@@ -173,6 +188,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 }
                 f_checked = ok ? 1 : -1;
             }
+{% endif %}
             if (f_checked > 0 && fq_cs == fk_cs && fq_sn == fk_sn) {
                 bool q_inl = false, k_inl = false;
                 int q_slot = -1, k_slot = -1;
@@ -232,6 +248,42 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             // active; checked once, offsets kept): the row on HVX. FP32 rounding may
             // differ from the scalar loop (no contraction across the vector ops).
             constexpr ftt::dim_t ftt_dim = {{ head.head_dim }}LL, ftt_rot = {{ ftt_rot }}LL;
+{% if call.hexagon_layout is defined %}
+{% set ftt_plan = call.hexagon_layout[prefix[-1]] %}
+            // Planned: hexagon_kernel_plan.py.
+            constexpr int ftt_dense = (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_input)>>, float>
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_scale)>>, float>
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_bias)>>, float>
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_cosine)>>, float>
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_sine)>>, float>
+{% if loop.first %}
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_{{ prefix }}_output)>>, float>
+{% endif %}
+                ) ? 1 : -1;
+            constexpr bool ftt_linear = true;
+            constexpr ftt::dim_t ftt_in0 = {{ ftt_plan.input }}LL, ftt_in_step = ftt_dim, ftt_dst0 = {{ ftt_plan.output }}LL, ftt_dst_step = ftt_dim,
+                                 ftt_sq0 = {{ ftt_plan.stats }}LL, ftt_sq_step = 1, ftt_cos0 = {{ ftt_plan.cosine }}LL,
+                                 ftt_cos_rep = {{ ftt_plan.cosine_rows }}LL, ftt_cos_step = {{ ftt_plan.cosine_step }}LL;
+            struct ftt_run {
+                ftt::dim_t base, step, rows;
+                constexpr ftt::dim_t operator[](ftt::dim_t row) const { return base + row / rows * step; }
+            };
+            constexpr ftt_run ftt_in{ftt_in0, ftt_in_step, 1}, ftt_dst{ftt_dst0, ftt_dst_step, 1}, ftt_sq{ftt_sq0, ftt_sq_step, 1},
+                              ftt_cos{ftt_cos0, ftt_cos_step, ftt_cos_rep};
+            (void)ftt_dst;
+{% if not loop.first %}
+            constexpr bool ftt_cache_rows = ftt_dim % 64 == 0
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_kv_cache)>>, _Float16>;
+            constexpr bool ftt_k_cache_lin = ftt_cache_rows;
+            (void)ftt_k_cache_lin;
+{% endif %}
+            static int ftt_bias_state;  // a property of the weights: 0 unread, 1 has one, -1 all zero
+            if (!ftt_bias_state) {
+                ftt_bias_state = -1;
+                for (ftt::dim_t e = 0; e < ftt_dim; ++e) if (ftt_{{ prefix }}_bias[e] != 0.0f) { ftt_bias_state = 1; break; }
+            }
+            const bool ftt_has_bias = ftt_bias_state > 0;
+{% else %}
             static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
             static bool ftt_has_bias;
             static bool ftt_linear;
@@ -345,6 +397,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     ftt_linear = lin;
                 }
             }
+{% endif %}
             if (ftt_dense > 0) {
                 const bool has_bias = ftt_has_bias;
                 const bool linear = ftt_linear;
@@ -705,6 +758,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                       && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_kv_cache)>>, _Float16>) {
             // Every element active and written, input and cache contiguous over
             // each 64-element segment (checked once): the segments on HVX.
+{% if call.hexagon_layout is defined %}
+            constexpr int ftt_v_dense = 1;  // planned: hexagon_kernel_plan.py
+            constexpr bool ftt_v_linear = true;
+            constexpr ftt::dim_t ftt_v_in0 = {{ call.hexagon_layout.v.input }}LL;
+{% else %}
             static int ftt_v_dense;  // 0 unchecked, 1 dense, -1 not
             static bool ftt_v_linear;
             static ftt::dim_t ftt_v_in0;
@@ -736,6 +794,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 ftt_v_dense = ok ? 1 : -1;
                 ftt_v_linear = ok && vlin && ({{ call.v.capacity }}LL % ftt_v_tok_elems == 0);
             }
+{% endif %}
             if (ftt_v_dense > 0) {
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79) && !defined(FTT_HEXAGON_KV_TOKEN_MAJOR)
                 if constexpr (({{ call.v_head_dim }}LL % 64LL) == 0) {

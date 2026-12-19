@@ -24,7 +24,8 @@ def _element(variant, lhs, result, capacity, rhs=None, **fields):
 
 
 def _spread(source, result):
-    return {"family": "broadcast_to", "variant": "local", "source": source, "result": result, "capacity": 8192}
+    return {"family": "broadcast_to", "variant": "local", "source": source, "result": result, "capacity": 8192,
+            "active": "True", "writer_active": "True", "result_offset": "_fm_offsets", "source_offset": "_fm_offsets"}
 
 
 def _mix(prefix, streams, at, mixed):
@@ -116,7 +117,7 @@ def test_products_load_the_weights_after_them():
     assert loads == {"qkv": "z", "z": "b", "gdn_recurrent": "out", "shared_gate": "shared_down", "shared_down": "router"}
 
 
-@pytest.mark.parametrize("change", [{"local_m": 4}, {"weight_encoding": "Q4_K"}])
+@pytest.mark.parametrize("change", [{"local_m": 8}, {"weight_encoding": "Q4_K"}])
 def test_other_products_neither_take_nor_start_loads(change):
     calls = _layer(i14=change)["render_calls"]
     assert "weights_next" not in calls[12] and "weights_next" not in calls[14]
@@ -140,3 +141,9 @@ def test_every_run_of_a_shared_layer_function_has_its_inject_memory():
                   "device_functions": [{"function": "layer", "schedule": {"consumer_events": events}}]}
     apply_hexagon_fusions(descriptor)
     assert descriptor["hexagon_hc_matrices"] == 6  # two mixes per layer
+
+
+@pytest.mark.parametrize("rows", [2, 4])
+def test_a_step_of_a_few_rows_loads_ahead_like_one_row(rows):
+    calls = _layer(i14={"local_m": rows})["render_calls"]
+    assert calls[12]["weights_next"]["weight"] == "z"

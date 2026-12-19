@@ -333,6 +333,7 @@ def _describe_cpp_entry(module, descriptor, *, config: CppCodegenConfig):
         raise CodegenError("C++ distributed mesh addressing requires a one-dimensional physical launch grid.")
     if platform == "hexagon":
         apply_hexagon_fusions(descriptor)
+        _require_hexagon_kernels(descriptor, module)
     # Derive the per-call GEMV knobs first: the arena size below reads the
     # weight group stride this fills in.
     _gemv_k_streams(descriptor)
@@ -1035,6 +1036,16 @@ def _grid_total_blocks(descriptor: Mapping[str, object]) -> int:
     for extent in grid:
         total *= int(extent)
     return total
+
+
+def _require_hexagon_kernels(descriptor: dict, module: IRModule) -> None:
+    """Under ``FLAGMEGA_HEXAGON_REQUIRE_KERNELS=1`` a call that would run the scalar loops stops the build."""
+    scalar = descriptor.get("hexagon_scalar_calls") or ()
+    if scalar and os.environ.get("FLAGMEGA_HEXAGON_REQUIRE_KERNELS") == "1":
+        listed = "; ".join(f"{item['call']}: {item['reason']}" for item in scalar[:8])
+        raise CodegenError(f"{len(scalar)} call(s) have no Hexagon vector kernel and would run scalar loops: {listed}. "
+                           "FLAGMEGA_HEXAGON_REQUIRE_KERNELS=0 accepts them.",
+                           stage=module.stage)
 
 
 def _reject_unsupported_constructs(

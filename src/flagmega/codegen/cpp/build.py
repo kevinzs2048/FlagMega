@@ -173,6 +173,9 @@ def hexagon_toolchain(target: str) -> CppToolchain:
             target_flags += ("-DFTT_HEXAGON_Q4K_VRMPY=1",)
         if _hexagon_flag("FLAGMEGA_HEXAGON_W8A8_HMX", defaults.w8a8_hmx):
             target_flags += ("-DFTT_HEXAGON_W8A8_HMX=1",)
+        elif defaults.w8a8_hmx:
+            raise CodegenError(f"FLAGMEGA_HEXAGON_W8A8_HMX=0 is not supported on hexagon-{arch}: its prefill kernels "
+                               "without INT8 activations return NaN.")
         if os.environ.get("FLAGMEGA_HEXAGON_KV_CELL_MAJOR") == "1":
             target_flags += ("-DFTT_KV_CELL_MAJOR=1", "-DFTT_HEXAGON_KV_TOKEN_MAJOR=1")
         elif os.environ.get("FLAGMEGA_HEXAGON_KV_TOKEN_MAJOR") == "1":

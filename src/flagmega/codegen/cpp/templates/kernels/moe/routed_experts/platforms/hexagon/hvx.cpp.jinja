@@ -37,7 +37,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     static_assert(std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_router)>>, float>
                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>,
                   "routed_experts: FP32 router and result");
-{% if call.tokens > 1 %}
+{% if call.tokens > 1 and not call.row_steps | default(false) %}
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
     ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(
         ftt_value, uint64_t({{ call.tokens }}LL) * uint64_t({{ call.hidden }}LL) * sizeof(*ftt_value));
@@ -52,6 +52,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         for (ftt::dim_t ftt_token = 0; ftt_token < {{ call.tokens }}LL; ++ftt_token)
             ftt_out_rows[ftt_token] = ftt_result + ({{ call.result_row | cppexpr }});
         // Zero-copy fast path when value and shared are contiguous FP32 rows (eliminates 4 MB/layer DDR copy)
+{% if call.hexagon_layout is defined %}
+        constexpr int ftt_dense_in = (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_value)>>, float>
+            && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_shared)>>, float>) ? 1 : -1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_dense_in;
         if (!ftt_dense_in) {
             bool ok = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_value)>>, float>
@@ -62,6 +66,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
             ftt_dense_in = ok ? 1 : -1;
         }
+{% endif %}
         if (ftt_dense_in > 0) {
             ftt_rows.x_src = reinterpret_cast<const float *>(ftt_value);
             ftt_rows.shared_src = reinterpret_cast<const float *>(ftt_shared);

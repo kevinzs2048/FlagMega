@@ -192,6 +192,7 @@ def main() -> int:
     args = parser.parse_args()
     if not args.gguf.is_file():
         parser.error(f"no such file: {args.gguf}")
+    os.environ.setdefault("FLAGMEGA_HEXAGON_REQUIRE_KERNELS", "1")  # no call may fall back to scalar loops unnoticed
     start = time.perf_counter()
     library = build(ModelSpec.load(args.model), args.gguf, args.out, target=args.target, context=args.context,
                     force=args.force, keep_weights=args.keep_weights)

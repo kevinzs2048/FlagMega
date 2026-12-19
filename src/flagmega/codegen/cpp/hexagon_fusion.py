@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import re
 
+from flagmega.codegen.cpp.hexagon_kernel_plan import STEP_ROWS, plan_hexagon_kernels, plan_layout
+
 # Kernels of a Hexagon program that keep a prefill call's rows independent of
 # each other (padded rows cannot reach a prompt row), and the stateful ones
 # whose Hexagon templates honor valid_rows (state advanced by the prompt rows only,
@@ -54,6 +56,10 @@ def _call_owner(call) -> str | None:
     return symbol.split(marker)[0] if ordinal is not None and marker in symbol else None
 
 
+# Rows of one program (2048) times the four hyper-connection streams; stream_rows_max in math_hvx.h.
+HEXAGON_STREAM_ROWS = 8192
+
+
 def _pair_add_row_stats(descriptor) -> None:
     """Hexagon: an FP32 add whose result the next call of the same function
     reduces to per-row square sums (norm_stats/local, RMS) computes those sums
@@ -79,7 +85,7 @@ def _pair_add_row_stats(descriptor) -> None:
         rows, columns = stats.get("outer_capacity"), stats.get("reduction_capacity")
         if (stats.get("family") != "norm_stats" or stats.get("variant") != "local" or stats.get("use_mean")
                 or stats.get("source") != add.get("result") or not isinstance(rows, int)
-                or not isinstance(columns, int) or columns % 32 or rows > 4096
+                or not isinstance(columns, int) or columns % 32 or rows > HEXAGON_STREAM_ROWS
                 or rows * columns != add.get("local_capacity")):
             continue
         add["row_stats_rows"], add["row_stats_columns"] = rows, columns
@@ -891,6 +897,9 @@ def _pair_hc_fusions(descriptor) -> None:
             b_res = c0.get("result")
             if b_res not in (c1.get("lhs"), c1.get("rhs")) or not is_dead_after(fn_list, pos + 1, b_res):
                 continue
+            tile = plan_layout(c0)[0]
+            if tile is None or tile["mode"] != 2 or tile["stride"]:
+                continue  # the fused kernel repeats one tile for every token
             c0["hc_defer_to_mul"] = True
             c1["hc_consume_tile_mul"] = True
             claimed.update((i0, i1))
@@ -993,7 +1002,7 @@ def _hc_mix(calls, start):
     """The operators of one hyper-connection mix from its RMS statistics at ``start``, or None.
 
     norm_stats, norm_apply, tile, mul | down, scale, silu | up, sigmoid, mul, sum, scale | and, anywhere later,
-    inject, scale, pad, sigmoid, scale, broadcast. Returns (mix positions, inject positions).
+    inject, scale, pad, sigmoid, (slice,) scale, broadcast. Returns (mix positions, inject positions, tokens).
     """
     def shape(position, family, variant=None, **fields):
         if position >= len(calls):
@@ -1002,33 +1011,40 @@ def _hc_mix(calls, start):
         return (call.get("family") == family and (variant is None or call.get("variant") == variant)
                 and not call.get("fusion_lines") and all(call.get(key) == value for key, value in fields.items()))
 
-    if not (shape(start, "norm_stats", "local", outer_capacity=4, reduction_capacity=2048)
-            and shape(start + 1, "norm_apply", "local", local_capacity=8192, normalization_size=2048)
-            and shape(start + 2, "broadcast_to", "local", capacity=8192)
-            and shape(start + 3, "elementwise", "mul", local_capacity=8192)):
+    tokens = {4: 1, 8: 2}.get(calls[start].get("outer_capacity"))
+    if tokens is None or not (
+            shape(start, "norm_stats", "local", reduction_capacity=2048)
+            and shape(start + 1, "norm_apply", "local", local_capacity=8192 * tokens, normalization_size=2048)
+            and shape(start + 2, "broadcast_to", "local", capacity=8192 * tokens)
+            and shape(start + 3, "elementwise", "mul", local_capacity=8192 * tokens)):
         return None
     normed = calls[start + 3]["result"]
 
     def product(position, rows, columns, source):
         call = calls[position] if position < len(calls) else {}
-        return (shape(position, "block_fp8", "simt", weight_encoding="Q8_0", local_m=1, local_n_capacity=rows, k=columns)
-                and call.get("activation_quantization") == "int16_block32" and source in str(call.get("value")))
+        return (shape(position, "block_fp8", "simt", weight_encoding="Q8_0", local_n_capacity=rows, k=columns)
+                and call.get("local_m", 1) == tokens and call.get("activation_quantization") == "int16_block32" and source in str(call.get("value")))
+
+    sliced = int(tokens > 1)  # the padding of several rows is cut out of the middle
+    inject_calls = 6 + sliced
 
     def injects(position):
         return (product(position, 4, 8192, normed)
                 and shape(position + 1, "elementwise", "scale", scale=0.25) and shape(position + 2, "pad")
-                and shape(position + 3, "elementwise", "sigmoid") and shape(position + 4, "elementwise", "scale", scale=2.0)
-                and shape(position + 5, "broadcast_to", "local", capacity=8192))
+                and shape(position + 3, "elementwise", "sigmoid")
+                and (not sliced or shape(position + 4, "slice", "local", capacity=4 * tokens))
+                and shape(position + 4 + sliced, "elementwise", "scale", scale=2.0)
+                and shape(position + 5 + sliced, "broadcast_to", "local", capacity=8192 * tokens))
 
     down = start + 4
     inject = None
     if injects(down):  # the block-inject product may run before the mix
-        inject, down = down, down + 6
+        inject, down = down, down + inject_calls
     if not (product(down, 256, 8192, normed)
             and shape(down + 1, "elementwise", "scale", scale=0.25) and shape(down + 2, "elementwise", "silu")
             and product(down + 3, 8192, 256, str(calls[down + 2].get("result")))
             and shape(down + 4, "elementwise", "sigmoid") and shape(down + 5, "elementwise", "mul")
-            and shape(down + 6, "reduce_sum", "local", rows=2048) and shape(down + 7, "elementwise", "scale", scale=0.25)):
+            and shape(down + 6, "reduce_sum", "local", rows=2048 * tokens) and shape(down + 7, "elementwise", "scale", scale=0.25)):
         return None
     end = down + 8
     if inject is None:
@@ -1038,8 +1054,8 @@ def _hc_mix(calls, start):
         # Nothing between may replace the normed streams the late product reads.
         if any(call.get("result") == normed for call in calls[end:inject]):
             return None
-    mix = [position for position in range(start, end) if not inject <= position < inject + 6]
-    return mix, list(range(inject, inject + 6))
+    mix = [position for position in range(start, end) if not inject <= position < inject + inject_calls]
+    return mix, list(range(inject, inject + inject_calls)), tokens
 
 
 def _block_is_closed(body, covered, outputs) -> bool:
@@ -1060,7 +1076,7 @@ def _block_is_closed(body, covered, outputs) -> bool:
 
 
 def _fuse_hc_decode(descriptor) -> None:
-    """Hexagon decode: a hyper-connection mix (4 streams x 2048, one token) runs as one pool job (hc_decode.h).
+    """Hexagon decode: a hyper-connection mix (4 streams x 2048, one or two tokens) runs as one pool job (hc_decode.h).
 
     The calls stay as the fallback of a program whose VTCM lease or weights the job cannot take; hc_decode writes
     their final results only, so every intermediate must die inside the block.
@@ -1079,14 +1095,14 @@ def _fuse_hc_decode(descriptor) -> None:
             found = _hc_mix(body, start)
             if found is None:
                 continue
-            mix, inject = found
+            mix, inject, tokens = found
             stats, norm, tile, _ = (body[position] for position in mix[:4])
             down, up, last = body[mix[4]], body[mix[7]], body[mix[-1]]
             name = f"ftt_hcd_{start}"
             block = {"name": name, "streams": norm["source"], "scale": norm["scale"], "bias": norm["bias"],
                      "tile": tile["source"], "epsilon": norm["epsilon"], "inject": body[inject[0]]["weight"],
                      "down": down["weight"], "up": up["weight"], "mixed": last["result"],
-                     "gates": body[inject[-1]]["result"]}
+                     "gates": body[inject[-1]]["result"], "tokens": tokens}
             covered = sorted(mix + inject)
             # The residual of the block before (broadcast, gates x block, streams + it) joins the phase over the rows.
             if previous is not None and start >= 3:
@@ -1096,7 +1112,7 @@ def _fuse_hc_decode(descriptor) -> None:
                         and spread.get("family") == "broadcast_to" and spread.get("result") in (scaled.get("lhs"), scaled.get("rhs"))
                         and scaled.get("variant") == "mul" and added.get("variant") == "add"
                         and scaled.get("result") in operands and added.get("result") == norm["source"]
-                        and added.get("local_capacity") == 8192):
+                        and added.get("local_capacity") == 8192 * tokens and previous["tokens"] == tokens):
                     block.update(streams=(operands - {scaled["result"]}).pop(), block=spread["source"],
                                  after=added["result"], previous=previous["name"])
                     covered = [start - 3, start - 2, start - 1] + covered
@@ -1131,13 +1147,13 @@ def _chain_weight_loads(descriptor) -> None:
                 if call.get("hc_decode"):
                     host = None
                 continue
-            one_row = int(call.get("local_m", call.get("tokens", 1)) or 1) == 1
-            load = _next_load(call) if one_row else None
+            step = int(call.get("local_m", call.get("tokens", 1)) or 1) <= STEP_ROWS
+            load = _next_load(call) if step else None
             if host is not None and load is not None:
                 host["weights_next"] = load
                 if call["family"] == "gdn_recurrent":
                     call["gate_rows_ahead"] = True
-            if one_row and _streams_weights(call):
+            if step and _streams_weights(call):
                 host = call
             elif not _weightless(call):
                 host = None
@@ -1256,6 +1272,7 @@ def apply_hexagon_fusions(descriptor: dict) -> None:
     """Run every fusion pass on one entry descriptor, in place."""
     for fusion in _PASSES:
         fusion(descriptor)
+    plan_hexagon_kernels(descriptor)
     # What the schedule emits around a call, by symbol (entrypoints/call_graph.cpp.jinja).
     descriptor["hexagon_calls"] = {
         call["symbol"]: {key: call[key] for key in _SCHEDULE_FIELDS if key in call}
@@ -1265,7 +1282,7 @@ def apply_hexagon_fusions(descriptor: dict) -> None:
     descriptor["hexagon_moe_rows"] = sorted({
         tuple(call[key] for key in ("tokens", "hidden", "intermediate", "top_k", "experts"))
         for call in descriptor.get("render_calls", ())
-        if call.get("family") == "routed_experts" and call.get("variant") == "hvx" and call.get("tokens", 1) > 1})
+        if call.get("family") == "routed_experts" and call.get("variant") == "hvx" and call.get("tokens", 1) > STEP_ROWS})
 
 
 def hexagon_launch_flags(descriptor) -> list[str]:

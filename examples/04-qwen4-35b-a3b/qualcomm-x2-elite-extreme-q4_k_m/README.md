@@ -127,13 +127,13 @@ The server returns the model's reasoning in `reasoning_content`. It counts towar
 
 | Test | Tokens/s |
 | --- | ---: |
-| pp512 | 882.0 ± 1.8 |
-| pp1024 | 993.8 ± 17.3 |
-| pp2048 | 993.0 ± 14.9 |
+| pp512 | 884.2 ± 1.4 |
+| pp1024 | 1011.5 ± 3.4 |
+| pp2048 | 1008.5 ± 5.4 |
 | pp4096 * | 992.1 ± 0.2 |
 | pp16384 * | 954.9 ± 6.4 |
 | pp32768 * | 913.0 ± 9.4 |
-| tg128 | 28.62 ± 0.35 |
+| tg128 | 29.01 ± 0.05 |
 
 \* Measured before the decode schedule (fused hyper-connections, weights loaded ahead) was added; not repeated since.
 

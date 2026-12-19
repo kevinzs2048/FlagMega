@@ -85,7 +85,8 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {# The query and partial-state pointers are rebased per local head, so they
    depend on this loop's variable and cannot be hoisted out of it. #}
 {% set ftt_rows = call.local_capacity // call.num_query_heads %}
-{% set ftt_hmx_prefill = call.local_capacity % call.num_query_heads == 0 and ftt_rows > 1 and call.context_shards == 1
+{% set ftt_steps = call.row_steps | default(false) %}
+{% set ftt_hmx_prefill = not ftt_steps and call.local_capacity % call.num_query_heads == 0 and ftt_rows > 1 and call.context_shards == 1
       and call.query_dim_stride == call.query_lanes and call.accumulator_dim_stride == 1 and call.head_dim % 64 == 0
       and call.num_query_heads % (2 * call.num_kv_heads) == 0 %}
 {% set ftt_online_fp16 = (call.probability_rounding | default("normalized")) == "online_fp16" %}
@@ -108,6 +109,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             return reinterpret_cast<float *>({{ call.partial_sum | cppexpr }}); };
         auto ftt_acc_at = [&](ftt::dim_t attention_state_offsets) {
             return reinterpret_cast<float *>({{ call.partial_accumulator | cppexpr }}); };
+{% if call.hexagon_layout is defined %}
+        using ftt_q_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.query | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+        using ftt_acc_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.partial_accumulator | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+        using ftt_cache_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.kv_cache | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+        constexpr int ftt_prefill_rows = (std::is_same_v<ftt_q_type, float> && std::is_same_v<ftt_acc_type, float>
+            && sizeof(ftt_cache_type) == 2) ? 1 : -1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_prefill_rows;  // 0 unchecked, 1 dense, -1 not
         if (!ftt_prefill_rows) {
             using ftt_q_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.query | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
@@ -120,6 +128,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                     && ({{ call.query_token | cppexpr }}) == attention_state_offsets / {{ call.num_query_heads }}LL;
             ftt_prefill_rows = ok ? 1 : -1;
         }
+{% endif %}
         if (ftt_prefill_rows < 0) __builtin_trap();  // a prefill call must take the HMX path
         const ftt::dim_t attention_state_offsets = 0;
         (void)attention_state_offsets;
@@ -137,9 +146,14 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
         return;
     }
 {% endif %}
-{% set ftt_hmx_decode = not ftt_hmx_prefill and ftt_rows == 1 and call.local_capacity == call.num_query_heads
+{% set ftt_hmx_decode = not ftt_hmx_prefill and (ftt_steps or ftt_rows == 1) and call.local_capacity == call.num_query_heads * ftt_rows
       and call.context_shards == 1 and call.query_dim_stride == call.query_lanes and call.accumulator_dim_stride == 1
       and call.head_dim % 64 == 0 %}
+{% if ftt_steps %}
+    // A step of a few tokens: the one-token attention of each, in order; the context grows by one per row.
+    for (ftt::dim_t ftt_row = 0; ftt_row < {{ ftt_rows }}LL; ++ftt_row) {
+    const ftt::dim_t ftt_state0 = ftt_row * {{ call.num_query_heads }}LL;
+{% endif %}
 {% if ftt_hmx_decode %}
     {
         // A decode token with a long context: every query head at once on HMX (the G query heads of a KV head as
@@ -151,6 +165,13 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 #define FTT_ATTN_DECODE_HMX_MIN 1024
 #endif
 #endif
+{% if call.hexagon_layout is defined %}
+        using ftt_q_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.query | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+        using ftt_acc_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.partial_accumulator | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+        using ftt_cache_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.kv_cache | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
+        constexpr int ftt_decode_rows = (std::is_same_v<ftt_q_type, float> && std::is_same_v<ftt_acc_type, float>
+            && sizeof(ftt_cache_type) == 2) ? 1 : -1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_decode_rows;  // 0 unchecked, 1 dense, -1 not
         if (!ftt_decode_rows) {
             using ftt_q_type = std::remove_cv_t<std::remove_pointer_t<decltype({{ call.query | cppexpr | replace("attention_state_offsets", "0LL") }})>>;
@@ -159,25 +180,26 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             bool ok = std::is_same_v<ftt_q_type, float> && std::is_same_v<ftt_acc_type, float> && sizeof(ftt_cache_type) == 2;
             for (ftt::dim_t attention_state_offsets = 0; ok && attention_state_offsets < {{ call.local_capacity }}LL;
                  ++attention_state_offsets)
-                ok = ({{ call.active | cppexpr }}) && ({{ call.head | cppexpr }}) == attention_state_offsets
-                    && ({{ call.query_token | cppexpr }}) == 0;
+                ok = ({{ call.active | cppexpr }}) && ({{ call.head | cppexpr }}) == attention_state_offsets{{ " % " ~ call.num_query_heads ~ "LL" if ftt_steps }}
+                    && ({{ call.query_token | cppexpr }}) == {{ "attention_state_offsets / " ~ call.num_query_heads ~ "LL" if ftt_steps else "0" }};
             ftt_decode_rows = ok ? 1 : -1;
         }
-        const ftt::dim_t ftt_length = static_cast<ftt::dim_t>(({{ call.slot_mapping | cppexpr | replace("attention_state_offsets", "0LL") }})[0]) + 1;
+{% endif %}
+        const ftt::dim_t ftt_length = static_cast<ftt::dim_t>(({{ call.slot_mapping | cppexpr | replace("attention_state_offsets", "0LL") }})[0]) + 1{{ " + ftt_row" if ftt_steps }};
         if (ftt_decode_rows > 0 && ftt_length >= FTT_ATTN_DECODE_HMX_MIN) {
             const auto *const ftt_cache = reinterpret_cast<const _Float16 *>({{ call.kv_cache | cppexpr | replace("attention_state_offsets", "0LL") }});
             const auto *const ftt_table = reinterpret_cast<const int *>({{ call.block_table | cppexpr | replace("attention_state_offsets", "0LL") }});
             using ftt_geometry = ftt::hexagon::attention_geometry<{{ call.head_dim }}, {{ call.block_size }}, {{ call.num_kv_heads }},
                 {{ call.num_layers }}, {{ call.num_blocks }}, {{ call.num_blocks * call.block_size }}>;
             if (ftt::hexagon::attention_decode_hmx<{{ call.head_dim }}>(
-                    [&](ftt::dim_t attention_state_offsets) { return reinterpret_cast<const float *>({{ call.query | cppexpr }}); },
-                    [&](ftt::dim_t attention_state_offsets) { return reinterpret_cast<float *>({{ call.partial_max | cppexpr }}); },
-                    [&](ftt::dim_t attention_state_offsets) { return reinterpret_cast<float *>({{ call.partial_sum | cppexpr }}); },
-                    [&](ftt::dim_t attention_state_offsets) { return reinterpret_cast<float *>({{ call.partial_accumulator | cppexpr }}); },
+                    [&](ftt::dim_t ftt_state) { const ftt::dim_t attention_state_offsets = ftt_state{{ " + ftt_state0" if ftt_steps }}; (void)attention_state_offsets; return reinterpret_cast<const float *>({{ call.query | cppexpr }}); },
+                    [&](ftt::dim_t ftt_state) { const ftt::dim_t attention_state_offsets = ftt_state{{ " + ftt_state0" if ftt_steps }}; (void)attention_state_offsets; return reinterpret_cast<float *>({{ call.partial_max | cppexpr }}); },
+                    [&](ftt::dim_t ftt_state) { const ftt::dim_t attention_state_offsets = ftt_state{{ " + ftt_state0" if ftt_steps }}; (void)attention_state_offsets; return reinterpret_cast<float *>({{ call.partial_sum | cppexpr }}); },
+                    [&](ftt::dim_t ftt_state) { const ftt::dim_t attention_state_offsets = ftt_state{{ " + ftt_state0" if ftt_steps }}; (void)attention_state_offsets; return reinterpret_cast<float *>({{ call.partial_accumulator | cppexpr }}); },
                     [&](ftt::dim_t kv_head, ftt::dim_t token) {
                         return ftt_geometry::key(ftt_cache, ftt_table, attention_layer_id, kv_head, token); },
                     ftt_geometry::value_offset, ftt_length, {{ call.num_query_heads }}LL, {{ call.num_kv_heads }}LL, {{ call.scale }}f))
-                return;
+                {{ "continue" if ftt_steps else "return" }};
         }
     }
 {% endif %}
@@ -189,10 +211,10 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
 {% if ftt_static_scores %}
         // Decode contexts past the worker stack: each local head's scores in its own static row (a prefill
         // program takes the HMX path above and needs none).
-        alignas(128) static float ftt_attention_scores[{{ call.local_capacity }}][{{ ftt_max_context }}];
+        alignas(128) static float ftt_attention_scores[{{ call.num_query_heads if ftt_steps else call.local_capacity }}][{{ ftt_max_context }}];
 {% endif %}
-        ftt::hexagon::parallel_for({{ call.local_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
-        for (ftt::dim_t attention_state_offsets = ftt_begin; attention_state_offsets < ftt_end;
+        ftt::hexagon::parallel_for({{ call.num_query_heads if ftt_steps else call.local_capacity }}LL, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+        for (ftt::dim_t attention_state_offsets = ftt_begin{{ " + ftt_state0" if ftt_steps }}; attention_state_offsets < ftt_end{{ " + ftt_state0" if ftt_steps }};
              ++attention_state_offsets) {
 {{ head_setup(call) }}
             const bool ftt_done = ftt::hexagon::attention_partial_head<{{ call.head_dim }}, {{ call.block_size }},
@@ -202,13 +224,20 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                                       + dimension % {{ call.query_lanes }}LL]; },
                 ftt_kv_cache, ftt_block_table, attention_layer_id, kv_head, token_begin, token_end, {{ call.scale }}f,
                 ftt_partial_max, ftt_partial_sum,
-                [&](ftt::dim_t dimension) { return &ftt_partial_accumulator[dimension * {{ call.accumulator_dim_stride }}LL]; }{{ ", ftt_attention_scores[attention_state_offsets]" if ftt_static_scores else "" }});
+                [&](ftt::dim_t dimension) { return &ftt_partial_accumulator[dimension * {{ call.accumulator_dim_stride }}LL]; }{{ (", ftt_attention_scores[" ~ ("attention_head" if ftt_steps else "attention_state_offsets") ~ "]") if ftt_static_scores else "" }});
             // The buffer types decide it for every head alike.
             if (!ftt_done) ftt_hvx_attention = false;
         }
         });
-        if (ftt_hvx_attention) return;
+        if (ftt_hvx_attention) {{ "continue" if ftt_steps else "return" }};
+{% if ftt_steps %}
+        __builtin_trap();  // the one-token kernels take every step
+{% endif %}
     }
+{% if ftt_steps %}
+    }
+    return;
+{% endif %}
     for (ftt::dim_t attention_state_offsets = 0;
          attention_state_offsets < {{ call.local_capacity }}LL;
          ++attention_state_offsets) {

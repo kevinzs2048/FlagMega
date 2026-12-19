@@ -26,7 +26,7 @@ extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
 {% endif %}
         .scale = {{ hc.scale | cppexpr }}, .bias = {{ hc.bias | cppexpr }}, .tile = {{ hc.tile | cppexpr }},
         .eps = {{ hc.epsilon }}f, .inject = {{ hc.inject | cppexpr }},
-        .down = {{ hc.down | cppexpr }}, .up = {{ hc.up | cppexpr }}, .mixed = {{ hc.mixed | cppexpr }}});
+        .down = {{ hc.down | cppexpr }}, .up = {{ hc.up | cppexpr }}, .mixed = {{ hc.mixed | cppexpr }}, .tokens = {{ hc.tokens }}});
 {% endif %}
 {% if fused.weights_next is defined %}
 {% set load = fused.weights_next %}
@@ -39,7 +39,7 @@ extern "C" __attribute__((weak)) int ftt_hexagon_launch_flags = 0;
 {%- endmacro %}
 {% macro hexagon_after(fused) -%}
 {% if fused.hc_decode_gates is defined %}
-    if ({{ fused.hc_decode_gates.name }}) ftt::hexagon::hc_decode_gates({{ fused.hc_decode_gates.gates | cppexpr }}, ftt::hexagon::g_hcd.gates);
+    if ({{ fused.hc_decode_gates.name }}) ftt::hexagon::hc_decode_gates({{ fused.hc_decode_gates.gates | cppexpr }}, ftt::hexagon::g_hcd.gates{% if fused.hc_decode_gates.tokens > 1 %}, {{ fused.hc_decode_gates.tokens }}{% endif %});
 {% endif %}
 {%- endmacro %}
 

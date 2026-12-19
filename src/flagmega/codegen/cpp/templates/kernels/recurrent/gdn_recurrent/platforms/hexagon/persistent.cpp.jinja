@@ -58,7 +58,8 @@
 {% if render_calls is defined %}
 {% for call in render_calls %}
 {% if call.family == "gdn_recurrent" and call.variant == "persistent" %}
-{% set ftt_norm_fuse = (call.tokens | default(1)) == 1 and not (call.head_gate_cache | default(false))
+{% set ftt_steps = call.row_steps | default(false) %}
+{% set ftt_norm_fuse = ((call.tokens | default(1)) == 1 or ftt_steps) and not (call.head_gate_cache | default(false))
     and not call.round_normalized_qk and not call.round_core and call.key_dim % 32 == 0
     and call.local_capacity == call.value_heads * call.value_dim %}
 {% if ftt_norm_fuse %}
@@ -105,10 +106,13 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
     // All CTA threads publish and observe the final F32 gate bits each invocation.
     ftt::arch::cta_sync();
 {% endif %}
-{% if call.tokens | default(1) > 1 %}
+{% if call.tokens | default(1) > 1 and not ftt_steps %}
     {
         // Prefill chunk: the recurrence token by token. Each token's core
         // values go to its result row; the norm phase finishes them in place.
+{% if call.hexagon_layout is defined %}
+        constexpr int ftt_dense_state = 1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_dense_state;  // 0 unchecked, 1 dense, -1 not
         if (!ftt_dense_state) {
             bool ftt_dense = {{ "true" if call.local_capacity == call.value_heads * call.value_dim else "false" }};
@@ -117,6 +121,7 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
                     && ({{ call.global_value | cppexpr }}) == local_values;
             ftt_dense_state = ftt_dense ? 1 : -1;
         }
+{% endif %}
         if (ftt_dense_state < 0) __builtin_trap();  // a multi-token recurrence needs the whole state locally
         auto *const ftt_gdn_qkv_rows = ftt_gdn_qkv;
         auto *const ftt_gdn_projection_rows = ftt_gdn_projection_input;
@@ -143,9 +148,15 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
         // Blocks of 32 tokens in chunked (WY) form on HMX when the rows are
         // dense and FP32 (checked once): the gates of every token first.
         alignas(128) static float ftt_chunk_gates[{{ call.tokens * 2 * call.value_heads }}];
+{% if call.hexagon_layout is not defined %}
         static int ftt_chunk_rows;  // 0 unchecked, 1 dense rows, -1 not
+{% endif %}
         auto ftt_qkv_at = [&](ftt::dim_t gdn_token) -> ftt::dim_t { return {{ call.qkv_token_offset | cppexpr }}; };
         auto ftt_core_at = [&](ftt::dim_t gdn_token) -> ftt::dim_t { return {{ call.result_token_offset | cppexpr }}; };
+{% if call.hexagon_layout is defined %}
+        const int ftt_chunk_rows = ftt::hexagon::gdn_hvx_types<decltype(ftt_gdn_qkv), decltype(ftt_gdn_state), decltype(ftt_gdn_result_rows)>()
+            ? 1 : -1;  // planned: hexagon_kernel_plan.py
+{% else %}
         if (!ftt_chunk_rows) {
             bool ok = ftt::hexagon::gdn_hvx_types<decltype(ftt_gdn_qkv), decltype(ftt_gdn_state), decltype(ftt_gdn_result_rows)>()
                 && ftt_qkv_at(0) == 0 && ftt_core_at(0) == 0;
@@ -153,6 +164,7 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
                 ok = ftt_qkv_at(t) == t * ftt_qkv_at(1) && ftt_core_at(t) == t * ftt_core_at(1);
             ftt_chunk_rows = ok ? 1 : -1;
         }
+{% endif %}
         const bool ftt_chunked = ftt_chunk_rows > 0;
         float log_decay = 0.0f;
 {% endif %}
@@ -376,10 +388,27 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
     }
 {% endif %}
 {% set ftt_hvx_gdn = not (call.head_gate_cache | default(false)) and not call.round_normalized_qk and not call.round_core and call.key_dim % 32 == 0 and call.local_capacity == call.value_heads * call.value_dim %}
+{% if ftt_steps %}
+    // A step of several rows: the one-row recurrence of each, in order.
+    auto *const ftt_gdn_qkv_rows = ftt_gdn_qkv;
+    auto *const ftt_gdn_projection_rows = ftt_gdn_projection_input;
+    alignas(128) static float ftt_step_core[{{ call.local_capacity }}];
+    const auto ftt_next = ftt::hexagon::g_next;  // the weights after this call load behind its last row only
+    ftt::hexagon::g_next.base = nullptr;
+    for (ftt::dim_t gdn_token = 0; gdn_token < {{ call.tokens }}LL; ++gdn_token) {
+    const ftt::dim_t recurrent_token = gdn_token; (void)recurrent_token;
+    auto *const ftt_gdn_qkv = ftt_gdn_qkv_rows + ({{ call.qkv_token_offset | cppexpr }});
+    auto *const ftt_gdn_projection_input = ftt_gdn_projection_rows + ({{ call.projection_token_offset | cppexpr }});
+    float *const ftt_gdn_scratch = ftt_step_core;
+    if (gdn_token == {{ call.tokens - 1 }}LL) ftt::hexagon::g_next = ftt_next;
+{% endif %}
 {% if ftt_hvx_gdn %}
     if (ftt::hexagon::gdn_hvx_types<decltype(ftt_gdn_qkv), decltype(ftt_gdn_state), decltype(ftt_gdn_scratch)>()) {
         // Hexagon: the whole call is every value of every head, in order. The
         // offsets are fixed per call site: checked once.
+{% if call.hexagon_layout is defined %}
+        constexpr int ftt_dense_state = 1;  // planned: hexagon_kernel_plan.py
+{% else %}
         static int ftt_dense_state;  // 0 unchecked, 1 dense, -1 not
         if (!ftt_dense_state) {
             bool ftt_dense = true;
@@ -388,6 +417,7 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
                     && ({{ call.global_value | cppexpr }}) == local_values;
             ftt_dense_state = ftt_dense ? 1 : -1;
         }
+{% endif %}
         if (ftt_dense_state > 0) {
             alignas(128) static float ftt_gates[2 * {{ call.value_heads }}];
 {% set ftt_hvx_q8_gate_rows = call.b_weight_encoding == "Q8_0" and call.a_weight_encoding == "Q8_0"
@@ -453,9 +483,22 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
 {% if ftt_norm_fuse %}
             // The output norm with each head (the norm phase's operations) when z, the result and
             // the norm weight are dense FP32 rows of the call's values (checked once).
+{% if ftt_steps %}
+            auto ftt_z_row = [&](ftt::dim_t local_values) -> ftt::dim_t { const ftt::dim_t global_value = local_values; (void)global_value; return {{ call.z_offset | cppexpr }}; };
+            auto ftt_result_row = [&](ftt::dim_t local_values) -> ftt::dim_t { const ftt::dim_t global_value = local_values; (void)global_value; return {{ call.result_offset | cppexpr }}; };
+            auto *const ftt_gdn_z = {{ call.z | cppexpr }} + ftt_z_row(0);
+            auto *const ftt_gdn_result = {{ call.result | cppexpr }} + ftt_result_row(0);
+{% else %}
             auto *const ftt_gdn_z = {{ call.z | cppexpr }};
-            auto *const ftt_gdn_norm_weight = {{ call.norm_weight | cppexpr }};
             auto *const ftt_gdn_result = {{ call.result | cppexpr }};
+{% endif %}
+            auto *const ftt_gdn_norm_weight = {{ call.norm_weight | cppexpr }};
+{% if call.hexagon_layout is defined %}
+            constexpr int ftt_norm_dense = (// planned: hexagon_kernel_plan.py
+                std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_result)>>, float>
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_z)>>, float>
+                && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_norm_weight)>>, float>) ? 1 : -1;
+{% else %}
             static int ftt_norm_dense;  // 0 unchecked, 1 dense, -1 not
             if (!ftt_norm_dense) {
                 bool ok = std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_result)>>, float>
@@ -463,11 +506,17 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
                     && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_norm_weight)>>, float>;
                 for (ftt::dim_t local_values = 0; ok && local_values < {{ call.local_capacity }}LL; ++local_values) {
                     const ftt::dim_t global_value = {{ call.global_value | cppexpr }};
+{% if ftt_steps %}
+                    ok = global_value == local_values && ftt_z_row(local_values) == ftt_z_row(0) + local_values
+                        && ftt_result_row(local_values) == ftt_result_row(0) + local_values;
+{% else %}
                     ok = global_value == local_values && ({{ call.z_offset | cppexpr }}) == local_values
                         && ({{ call.result_offset | cppexpr }}) == local_values;
+{% endif %}
                 }
                 ftt_norm_dense = ok ? 1 : -1;
             }
+{% endif %}
             const ftt::hexagon::gdn_output_norm ftt_norm{reinterpret_cast<const float *>(ftt_gdn_z),
                 reinterpret_cast<const float *>(ftt_gdn_norm_weight), reinterpret_cast<float *>(ftt_gdn_result),
                 {{ call.epsilon | cppfloat }}, {{ "true" if call.accurate_norm_silu else "false" }},
@@ -481,11 +530,21 @@ static FTT_DEVICE void {{ call.symbol }}__core({{ entry.device_signature(call) }
 {% if ftt_norm_fuse %}
                 {{ call.symbol }}__norm_fused = ftt_norm_ran;
 {% endif %}
+{% if ftt_steps %}
+                if (!ftt_norm_ran) __builtin_trap();
+                continue;
+{% else %}
                 return;
+{% endif %}
             }
             __builtin_trap();
         }
     }
+{% endif %}
+{% if ftt_steps %}
+    __builtin_trap();  // the one-row kernel takes every step
+    }
+    return;
 {% endif %}
 {{ entry.strided_loop("local_values", call.local_capacity) }} {
         if (!(local_values < ({{ call.active_values | cppexpr }})) || !({{ call.writer_active | cppexpr }})) continue;
@@ -577,6 +636,13 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
         auto ftt_out_at = [&](ftt::dim_t gdn_token, ftt::dim_t local_values) -> ftt::dim_t {
             const ftt::dim_t recurrent_token = gdn_token; (void)recurrent_token;
             const ftt::dim_t global_value = local_values; (void)global_value; return {{ call.result_offset | cppexpr }}; };
+{% if call.hexagon_layout is defined %}
+        constexpr ftt::dim_t ftt_norm_stride = {{ call.hexagon_layout.stride }}LL;  // planned: hexagon_kernel_plan.py
+        constexpr int ftt_norm_rows = (
+            std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_result)>>, float>
+            && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_z)>>, float>
+            && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_gdn_norm_weight)>>, float>) ? 1 : -1;
+{% else %}
         static int ftt_norm_rows;  // 0 unchecked, 1 dense, -1 not
         static ftt::dim_t ftt_norm_stride;
         if (!ftt_norm_rows) {
@@ -593,6 +659,7 @@ static FTT_DEVICE void {{ call.symbol }}__norm({{ entry.device_signature(call) }
             ftt_norm_rows = ok ? 1 : -1;
             ftt_norm_stride = stride;
         }
+{% endif %}
         if (ftt_norm_rows > 0) {
             ftt::hexagon::gdn_norm_gate_rows<{{ call.value_dim }}>(reinterpret_cast<float *>(ftt_gdn_result),
                 reinterpret_cast<const float *>(ftt_gdn_z) + ftt_z_at(0, 0), reinterpret_cast<const float *>(ftt_gdn_norm_weight),

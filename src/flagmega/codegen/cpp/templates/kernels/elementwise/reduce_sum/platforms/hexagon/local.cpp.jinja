@@ -12,11 +12,41 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
     auto *const ftt_result = {{ call.result | cppexpr }};
 {% if call.source is not none %}
     auto *const ftt_source = {{ call.source | cppexpr }};
-{% if not call.identity and call.rows % 32 == 0 and call.capacity >= 2 %}
+{% if (call.hexagon_layout | default({})).mode | default(0) == 2 %}
+    if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>
+                  && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
+        // Planned (hexagon_kernel_plan.py): sums along dense rows, 32 rows at a time, each in the scalar loop's order.
+        constexpr ftt::dim_t ftt_rows = {{ call.rows }}LL, ftt_K = {{ call.capacity }}LL, ftt_stride = {{ call.hexagon_layout.stride }}LL;
+        const float *const src = ftt_source + {{ call.hexagon_layout.source }}LL;
+        float *const dst = ftt_result + {{ call.hexagon_layout.result }}LL;
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        ftt::hexagon::hmx_w8a8::ddr_bypass_ensure_hvx_readable(src, uint64_t((ftt_rows - 1) * ftt_stride + ftt_K) * sizeof(float));
+#endif
+        ftt::hexagon::parallel_for((ftt_rows + 31) / 32, [&](ftt::dim_t ftt_begin, ftt::dim_t ftt_end) {
+            for (ftt::dim_t group = ftt_begin; group < ftt_end; ++group) {
+                const ftt::dim_t first = group * 32;
+                const int rows = int(ftt_rows - first < 32 ? ftt_rows - first : 32);
+                alignas(128) float sums[32];
+                *reinterpret_cast<HVX_Vector *>(sums) =
+                    ftt::hexagon::hvx_row_sums_in_order_sf(src + first * ftt_stride, ftt_stride, rows, ftt_K);
+                memcpy(dst + first, sums, size_t(rows) * sizeof(float));
+            }
+        });
+#if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
+        ftt::hexagon::hmx_w8a8::ddr_bypass_drop_overlap(dst, uint64_t(ftt_rows) * sizeof(float));
+#endif
+        return;
+    }
+{% elif not call.identity and call.rows % 32 == 0 and call.capacity >= 2 %}
     if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_source)>>, float>
                   && std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {
         constexpr ftt::dim_t ftt_rows = {{ call.rows }}LL;
         constexpr ftt::dim_t ftt_K = {{ call.capacity }}LL;
+{% if call.hexagon_layout | default(none) %}
+        constexpr int ftt_rmode = 1;  // planned: hexagon_kernel_plan.py
+        constexpr ftt::dim_t ftt_src_base = {{ call.hexagon_layout.source }}LL, ftt_dst_base = {{ call.hexagon_layout.result }}LL;
+        constexpr ftt::dim_t ftt_D = {{ call.hexagon_layout.step }}LL;
+{% else %}
         static int ftt_rmode;  // 0 unchecked, 1 strided-D HVX reduction, -1 fallback
         static ftt::dim_t ftt_src_base, ftt_dst_base, ftt_D;
         if (!ftt_rmode) {
@@ -37,6 +67,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             ftt_D = D;
             ftt_rmode = ok ? 1 : -1;
         }
+{% endif %}
         if (ftt_rmode > 0) {
             const float *const src = ftt_source + ftt_src_base;
             float *const dst = ftt_result + ftt_dst_base;
@@ -51,6 +82,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
                 ftt::hexagon::g_hc_mix.stage = 3;
                 return;
             }
+            __builtin_trap();  // paired when generated: the calls before wrote nothing
 {% endif %}
             ftt::hexagon::parallel_for(T, [&](ftt::dim_t t0, ftt::dim_t t1) {
                 const uint64_t row_bytes = uint64_t(ftt_K * D) * 4ull;

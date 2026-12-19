@@ -72,6 +72,11 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             acc = attention_accumulator_index * {{ call.partial_accumulator_owner_stride }}LL + ({{ call.partial_accumulator_offset | cppexpr }});
         };
         constexpr ftt::dim_t ftt_dim = {{ call.head_dim }}LL;
+{% if call.hexagon_layout is defined %}
+        constexpr int ftt_dense = 1;  // planned: hexagon_kernel_plan.py
+        constexpr ftt::dim_t ftt_result_base = {{ call.hexagon_layout.result }}LL, ftt_sum_base = {{ call.hexagon_layout.sum }}LL,
+                             ftt_acc_base = {{ call.hexagon_layout.accumulator }}LL;
+{% else %}
         static int ftt_dense;  // 0 unchecked, 1 dense, -1 not
         static ftt::dim_t ftt_result_base, ftt_sum_base, ftt_acc_base;
         if (!ftt_dense) {
@@ -87,6 +92,7 @@ static FTT_DEVICE void {{ call.symbol }}({{ entry.device_signature(call) }}) {
             }
             ftt_dense = ok ? 1 : -1;
         }
+{% endif %}
         if (ftt_dense > 0) {
 #if defined(FTT_HEXAGON_W8A8_HMX) && defined(FTT_HEXAGON_HMX) && defined(__HEXAGON_ARCH__) && (__HEXAGON_ARCH__ >= 79)
             if constexpr (std::is_same_v<std::remove_cv_t<std::remove_pointer_t<decltype(ftt_result)>>, float>) {

@@ -1051,7 +1051,7 @@ inline bool hc_try_mix_scale(const float *lhs, float *res, float scale, int64_t 
 }
 
 // ---- Fusion 3: broadcast_to(inj, mode1) + broadcast_to(blk, mode2) -> mul -> add (+ optional RMS row_stats) ----
-constexpr int64_t hc_max_inj_vals = 4096;
+constexpr int64_t hc_max_inj_vals = stream_rows_max;
 alignas(128) inline float g_hc_inj_vals[hc_max_inj_vals];
 
 struct hc_bcast_m1_board {
