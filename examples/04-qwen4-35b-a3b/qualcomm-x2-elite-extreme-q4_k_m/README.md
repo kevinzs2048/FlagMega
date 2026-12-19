@@ -116,7 +116,7 @@ process at a time. After one exits, Windows can take several minutes to return i
 
 | Option | Effect |
 | --- | --- |
-| `-Extra '--ctx-checkpoints','0'` (`server`) | A 41-token chat prompt takes 0.47 s instead of 1.17 s. Later turns may have to process the whole history again. |
+| `-Extra '--ctx-checkpoints','0'` (`server`) | A 41-token chat prompt takes 0.38 s instead of 0.94 s. Later turns may have to process the whole history again. |
 
 The server returns the model's reasoning in `reasoning_content`. It counts towards `max_tokens`: with a small limit,
 `content` is empty.
@@ -127,25 +127,27 @@ llama-bench with the settings of `.\run.ps1 bench` on the machine above, on AC p
 
 | Test | Tokens/s |
 | --- | ---: |
-| pp512 | 873.9 |
-| pp1024 | 1014.2 |
-| pp4096 | 1005.9 |
-| pp16384 | 971.3 |
-| pp32768 | 929.6 |
-| tg128 | 28.8 |
+| pp512 | 900.3 |
+| pp1024 | 1037.1 |
+| pp4096 | 1031.2 |
+| pp16384 * | 971.3 |
+| pp32768 * | 929.6 |
+| tg128 | 29.1 |
+
+\* Measured one build earlier; the later change only affects prompts that do not fill their last chunk.
 
 llama-server with a 2243-token English prompt and 200 generated tokens:
 
 | Context checkpoints | Prompt, first run | Prompt, later runs | Generation |
 | --- | ---: | ---: | ---: |
-| On (default) | 739 tokens/s | 823, 822 tokens/s | 30 tokens/s |
-| Off (`--ctx-checkpoints 0`) | 887 tokens/s | 1005, 1005 tokens/s | 30 tokens/s |
+| On (default) | 848 tokens/s | 960, 961 tokens/s | 30 tokens/s |
+| Off (`--ctx-checkpoints 0`) | 910 tokens/s | 1053, 1058 tokens/s | 30 tokens/s |
 
 - The 13.4 GB n-gram (per-layer) embedding stays on the SSD and its rows are read on demand. Loading it into RAM
-  (`-lzm off`) gave the same text at the same speed (820, 813 tokens/s), and leaves little free memory.
+  (`-lzm off`) gave the same text at the same speed, and left 0.2 GB of memory free while loading.
 - How a prompt is cut into chunks changes the rounding, so checkpoints on and off can give different text.
   Against llama.cpp on the CPU, at 48 places in English, Chinese and Python text, the most likely next token
-  was the same at 46; the mean KL divergence was 0.013.
+  was the same at all 48; the mean KL divergence was 0.012.
 - [NPU against CPU](#check-the-npu-against-the-cpu), all 15 subparts: median relative error per token 0.004 to 0.056,
   largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes.
 
