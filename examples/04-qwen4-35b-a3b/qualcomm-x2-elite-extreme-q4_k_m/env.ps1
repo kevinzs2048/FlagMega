@@ -63,5 +63,3 @@ $env:FLAGMEGA_HEXAGON_HOST_LIBRARY = Join-Path $OUT "flagmega_hexagon_host.dll"
 $env:FLAGOS_HEXAGON_LIBS = Join-Path $stage "libqwen4_35b_ggml.so"
 $env:FLAGOS_HEXAGON_PARTS = "@" + (Join-Path $OUT "qwen4-35b-a3b\parts.txt")
 $env:FLAGOS_HEXAGON_DEVICES = "1"
-$env:FLAGOS_HEXAGON_DELAYED_RDATA = "2"
-$env:FLAGOS_HEXAGON_KEEP_VTCM = "1"
