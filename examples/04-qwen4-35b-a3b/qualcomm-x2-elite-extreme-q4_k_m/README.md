@@ -98,7 +98,10 @@ model file, and stops with the reason if one is missing. Then it:
    `D:\fm\out\stage`.
 
 The first run took 59 minutes, almost all of it step 4. If it stops halfway, run `.\setup.ps1` again: finished work
-is kept. After a change to FlagMega's kernels, run `.\setup.ps1 -Force` to compile the model again.
+is kept.
+
+To update, run `git pull` in `FlagMega` and `ggml-flagos`, then `.\setup.ps1 -Force`. Without `-Force` the library that
+is already there stays in use. Do the same after changing FlagMega's kernels.
 
 ## 4. Run
 
@@ -149,7 +152,7 @@ llama-server with a 2243-token English prompt and 200 generated tokens:
   Against llama.cpp on the CPU, at 48 places in English, Chinese and Python text, the most likely next token
   was the same at all 48; the mean KL divergence was 0.012.
 - [NPU against CPU](#check-the-npu-against-the-cpu), all 15 subparts: median relative error per token 0.004 to 0.056,
-  largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes.
+  largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes. Measured on an earlier build.
 
 ## Limitations
 
