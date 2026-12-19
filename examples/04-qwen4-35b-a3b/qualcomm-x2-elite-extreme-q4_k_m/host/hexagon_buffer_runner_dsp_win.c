@@ -13,6 +13,20 @@
 #undef hexagon_buffer_runner_load
 #undef hexagon_buffer_runner_invoke_buffers
 
+// memcpy with the source fetched into L2 two blocks ahead: without it every line is a cache miss of its own.
+static void fmh_copy(unsigned char *dst, const unsigned char *src, size_t len) {
+  enum { BLOCK = 16 * 1024 };
+  for (size_t at = 0; at < len; at += BLOCK) {
+    const size_t ahead = at == 0 ? 0 : at + BLOCK, stop = at + 2 * BLOCK;
+    for (size_t f = ahead; f < stop && f < len; f += BLOCK) {
+      const size_t n = len - f < BLOCK ? len - f : BLOCK;
+      const uint64_t box = ((uint64_t)128 << 32) | (128u << 16) | (uint64_t)((n + 127) / 128);  // stride, width, height
+      __asm__ __volatile__("l2fetch(%0,%1)" : : "r"(src + f), "r"(box));
+    }
+    memcpy(dst + at, src + at, len - at < BLOCK ? len - at : BLOCK);
+  }
+}
+
 int hexagon_buffer_runner_load(remote_handle64 handle, const char *library,
                                unsigned stack_bytes, int *loader_result) {
   int tid = qurt_thread_get_id();
@@ -162,12 +176,12 @@ int hexagon_buffer_runner_sync_buffer(remote_handle64 handle, int fd, uint64 off
   if (rc != 0 || !base) return rc ? rc : AEE_EFAILED;
   unsigned char *p = (unsigned char *)base + offset;
   if (in_bufLen > 0) {
-    memcpy(p, in_buf, (size_t)in_bufLen);
+    fmh_copy(p, in_buf, (size_t)in_bufLen);
     qurt_mem_cache_clean((qurt_addr_t)p, (qurt_size_t)in_bufLen, QURT_MEM_CACHE_FLUSH, QURT_MEM_DCACHE);
   }
   if (out_bufLen > 0) {
     qurt_mem_cache_clean((qurt_addr_t)p, (qurt_size_t)out_bufLen, QURT_MEM_CACHE_INVALIDATE, QURT_MEM_DCACHE);
-    memcpy(out_buf, p, (size_t)out_bufLen);
+    fmh_copy(out_buf, p, (size_t)out_bufLen);
   }
   HAP_mmap_put(fd);
   return AEE_SUCCESS;
