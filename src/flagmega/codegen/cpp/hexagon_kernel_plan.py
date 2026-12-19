@@ -9,9 +9,10 @@ a slow path is a property of the generated program, never of a run.
 
 from __future__ import annotations
 
+import ast
 import json
+import operator
 from functools import lru_cache
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -35,15 +36,76 @@ KERNELS = (
 )
 
 
+_BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+           ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.LShift: operator.lshift, ast.RShift: operator.rshift,
+           ast.BitAnd: operator.and_, ast.BitOr: operator.or_, ast.BitXor: operator.xor}
+_UNARY = {ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Not: operator.not_, ast.Invert: operator.invert}
+_COMPARE = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt,
+            ast.GtE: operator.ge}
+
+
+def _reader(node):
+    """A function of the names that computes ``node``: numbers, names, operators and ``tl.where``, nothing else."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (bool, int, float)):
+        return lambda names, value=node.value: value
+    if isinstance(node, ast.Name):
+        def read(names, name=node.id):
+            try:
+                return names[name]
+            except KeyError:
+                raise NameError(f"name '{name}' is not defined") from None
+        return read
+    if isinstance(node, ast.BinOp) and type(node.op) in _BINARY:
+        apply, left, right = _BINARY[type(node.op)], _reader(node.left), _reader(node.right)
+        return lambda names: apply(left(names), right(names))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _UNARY:
+        apply, operand = _UNARY[type(node.op)], _reader(node.operand)
+        return lambda names: apply(operand(names))
+    if isinstance(node, ast.BoolOp):
+        first, *rest = map(_reader, node.values)
+        stop = isinstance(node.op, ast.Or)  # the truth value that ends the chain
+
+        def chain(names):
+            value = first(names)
+            for part in rest:
+                if bool(value) is stop:
+                    return value
+                value = part(names)
+            return value
+        return chain
+    if isinstance(node, ast.Compare) and all(type(op) in _COMPARE for op in node.ops):
+        first, rest = _reader(node.left), [(_COMPARE[type(op)], _reader(part)) for op, part in zip(node.ops, node.comparators)]
+
+        def compare(names):
+            left, result = first(names), True
+            for at, (apply, part) in enumerate(rest):
+                right = part(names)
+                result = apply(left, right)
+                if at + 1 < len(rest) and not result:
+                    break
+                left = right
+            return result
+        return compare
+    if isinstance(node, ast.IfExp):
+        test, then, other = _reader(node.test), _reader(node.body), _reader(node.orelse)
+        return lambda names: then(names) if test(names) else other(names)
+    if (isinstance(node, ast.Call) and not node.keywords and len(node.args) == 3 and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "where" and isinstance(node.func.value, ast.Name) and node.func.value.id == "tl"):
+        test, then, other = map(_reader, node.args)
+        return lambda names: np.where(test(names), then(names), other(names))
+    raise SyntaxError(f"'{ast.unparse(node)}' in an index expression")
+
+
 @lru_cache(maxsize=1024)
-def _compiled(expression: str):
-    return compile(expression, "<index>", "eval")
+def _index(expression: str):
+    """The compiler's own index expression as a function of its names."""
+    return _reader(ast.parse(expression, mode="eval").body)
 
 
 def _value(expression, row: int, column: int) -> int:
     names = {"linear_row": row, "native_m": row, "local_n_offsets": column, "interleaved_m": row,
              "interleaved_offsets": column, **_ONE_SHARD}
-    return int(eval(_compiled(str(expression)), {"__builtins__": {}}, names))  # noqa: S307 - the compiler's own index expressions
+    return int(_index(str(expression))(names))
 
 
 def _dense(expression, rows: int, columns: int, row_stride=None, step: int = 1):
@@ -141,7 +203,7 @@ def _runs_from(expression: str, name: str, count: int) -> bool:
     if expression == name:
         return True
     index = np.arange(count, dtype=np.int64)
-    values = eval(_compiled(expression), {"__builtins__": {}}, {name: index, **_ONE_SHARD})  # noqa: S307 - as _value
+    values = _index(expression)({name: index, **_ONE_SHARD})
     return bool(np.array_equal(values, index + int(np.broadcast_to(values, count)[0])))
 
 
@@ -151,7 +213,7 @@ def _always(expression: str, name: str, count: int) -> bool:
     if expression == "True":
         return True
     index = np.arange(count, dtype=np.int64)
-    return bool(np.all(eval(_compiled(expression), {"__builtins__": {}}, {name: index, **_ONE_SHARD})))  # noqa: S307
+    return bool(np.all(_index(expression)({name: index, **_ONE_SHARD})))
 
 
 def plan_elementwise(call) -> str:
@@ -179,12 +241,9 @@ class _ZeroWhenUnknown(dict):
         return 0
 
 
-_TL = SimpleNamespace(where=np.where)
-
-
 def _over(expression, count: int, **names):
     """``expression`` for ``count`` index tuples (arrays or numbers), as an array."""
-    value = eval(_compiled(str(expression)), {"__builtins__": {}}, {"tl": _TL, **names, **_ONE_SHARD})  # noqa: S307 - as _value
+    value = _index(str(expression))({**names, **_ONE_SHARD})
     return np.broadcast_to(np.asarray(value), count)
 
 
@@ -449,7 +508,7 @@ def _plan_qkv_head(call, head, prefix: str, tokens: int):
 
 
 def _over_cache(expression, count: int, **names):
-    value = eval(_compiled(str(expression)), {"__builtins__": {}}, _ZeroWhenUnknown(names, tl=_TL, **_ONE_SHARD))  # noqa: S307
+    value = _index(str(expression))(_ZeroWhenUnknown(names, **_ONE_SHARD))
     return np.broadcast_to(np.asarray(value), count)
 
 

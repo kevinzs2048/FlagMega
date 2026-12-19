@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Hexagon: every matrix product gets its one kernel when the program is generated."""
 
+import numpy as np
 import pytest
 
-from flagmega.codegen.cpp.hexagon_kernel_plan import plan_hexagon_kernels, plan_interleaved, plan_layout, plan_product
+from flagmega.codegen.cpp.hexagon_kernel_plan import (
+    _index, plan_hexagon_kernels, plan_interleaved, plan_layout, plan_product)
 
 
 def _product(tokens, rows, width, activation="int16_block32", **changes):
@@ -269,3 +271,31 @@ def test_a_build_can_refuse_calls_that_run_scalar_loops(monkeypatch):
     with pytest.raises(CodegenError, match="rhs_offset"):
         _require_hexagon_kernels(descriptor, module)
     _require_hexagon_kernels({"hexagon_scalar_calls": []}, module)
+
+
+@pytest.mark.parametrize("expression, names, value", [
+    ("(a + 3) * 4 - a // 2 % 5", {"a": 7}, 37),
+    ("(a < 8) & (b >= 2)", {"a": 7, "b": 1}, False),
+    ("0 <= a < 8 and not b", {"a": 7, "b": 0}, True),
+    ("a if b else -a", {"a": 7, "b": 0}, -7),
+    ("b != 0 and a // b > 1", {"a": 7, "b": 0}, False),
+    ("a == 0 or a >> 1 == 3 | 0", {"a": 7}, True),
+])
+def test_index_expressions_have_their_python_value(expression, names, value):
+    assert _index(expression)(names) == value
+
+
+def test_index_expressions_take_arrays():
+    at = np.arange(6)
+    assert _index("tl.where(i < 3, i, i - 3) * 2 + 1")({"i": at}).tolist() == [1, 3, 5, 1, 3, 5]
+
+
+@pytest.mark.parametrize("expression", ["__import__('os')", "a.b", "open('x')", "[a]", "tl.where(a, b)", "'text'", "lambda: 1"])
+def test_index_expressions_are_arithmetic_only(expression):
+    with pytest.raises(SyntaxError):
+        _index(expression)
+
+
+def test_an_unknown_name_is_a_name_error():
+    with pytest.raises(NameError):
+        _index("a + missing")({"a": 1})
