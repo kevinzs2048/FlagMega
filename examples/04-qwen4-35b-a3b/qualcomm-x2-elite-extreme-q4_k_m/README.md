@@ -107,7 +107,7 @@ model file, and stops with the reason if one is missing. Then it:
 4. compiles the model: 15 subparts x 3 programs, linked into `libqwen4_35b_ggml.so` and signed into
    `D:\fm\out\qwen4-35b-a3b\stage`.
 
-The first run took 59 minutes, almost all of it step 4 (MiniCPM-V: 27 minutes). If it stops halfway, run `.\setup.ps1` again: finished work
+The first run took 59 minutes, almost all of it step 4 (2026-12-18; MiniCPM-V-4.7: 27 minutes, Qwen4: 40 minutes on 2026-12-21). If it stops halfway, run `.\setup.ps1` again: finished work
 is kept.
 
 To update, run `git pull` in `FlagMega` and `ggml-flagos`, then `.\setup.ps1 -Force`. Without `-Force` the library that
@@ -129,32 +129,51 @@ process at a time. After one exits, Windows can take several minutes to return i
 
 | Option | Effect |
 | --- | --- |
-| `-Extra '--ctx-checkpoints','0'` (`server`) | A 41-token chat prompt takes 0.38 s instead of 0.94 s. Later turns may have to process the whole history again. |
+| `-Extra '--ctx-checkpoints','0'` (`server`) | A 41-token chat prompt takes 0.38 s instead of 0.94 s (2026-12-20). Later turns may have to process the whole history again. |
 
 The server returns the model's reasoning in `reasoning_content`. It counts towards `max_tokens`: with a small limit,
 `content` is empty.
 
 ## Results
 
-llama-bench with the settings of `.\run.ps1 bench` on the machine above, on AC power, two repetitions:
+Each table says when it was measured. All on the machine above, on AC power, llama-bench with the settings of
+`.\run.ps1 bench`, two repetitions, in tokens/s. "llama.cpp" is llama.cpp b13548 (2026-12-20) with its own Hexagon
+backend (`-dev HTP0`, default `-lzm`, which is faster for it than `-lzm on`). `4096 + 1024` is one run: 4096 prompt
+tokens, then 1024 generated. `tg1024 @ 4096` generates 1024 tokens after a 4096-token context.
 
-| Test | Tokens/s | llama.cpp |
-| --- | ---: | ---: |
-| pp512 | 907 | 660 |
-| pp1024 | 1040 | 874 |
-| pp4096 | 1035 | 874 |
-| pp16384 * | 971 | |
-| pp32768 * | 930 | |
-| tg128 | 29.9 | 20.9 |
-| 1024 + 128 | 216 | 156 |
-| 4096 + 256 | 336 | 250 |
+### Measured 2026-12-21
 
-llama.cpp is b13548 with its own Hexagon backend (`-dev HTP0`) and its default `-lzm`, which is faster for it than
-`-lzm on`. `1024 + 128` is measured as one run: 1024 prompt tokens, then 128 generated.
+FlagMega `1fe9ab6`, ggml-flagos `0b06e9a`. This backend / llama.cpp:
 
-\* Measured on an earlier build.
+| Test | Qwen4-35B-A3B | MiniCPM5-15B-A2.5B | MiniCPM-V-4.7-35B-A3B (text) |
+| --- | ---: | ---: | ---: |
+| pp512 | 907 / 660 | 1863 / 795 | 1468 / 819 |
+| pp1024 | 1040 / 874 | 2083 / 993 | 1769 / 1190 |
+| pp4096 | 1035 / 874 | 1801 / 919 | 1726 / 1158 |
+| tg128 | 29.9 / 20.9 | 59.2 / 43.8 | 42.6 / 42.5 |
+| tg1024 @ 4096 | 28.3 / 20.1 | 52.5 / 39.1 | 40.7 / 40.2 |
+| 1024 + 128 | 216 / 156 | 430 / 281 | 314 / 294 |
+| 4096 + 256 | 336 / 250 | 613 / 396 | 499 / 440 |
+| 4096 + 1024 | 129 / 92 | 235 / 167 | 185 / 175 |
+| 4096 + 1024, seconds | 39.7 / 55.7 | 21.8 / 30.7 | 27.6 / 29.2 |
 
-llama-server with a 2243-token English prompt and 200 generated tokens:
+Most likely next token equal to llama.cpp's on the CPU at 48 places in English, Chinese and Python text, with the mean
+KL divergence (`check\check_text.py`):
+
+| | Qwen4-35B-A3B | MiniCPM5-15B-A2.5B | MiniCPM-V-4.7-35B-A3B |
+| --- | ---: | ---: | ---: |
+| This backend, prefill | 48, 0.013 | 42, 0.048 | 45, 0.020 |
+| This backend, decode | 46, 0.009 | 46, 0.012 | 47, 0.004 |
+| llama.cpp's Hexagon backend | | 40, 0.130 | 42, 0.079 |
+
+### Measured earlier, Qwen4-35B-A3B
+
+| Test | Tokens/s | Measured |
+| --- | ---: | --- |
+| pp16384 | 971 | 2026-12-19 |
+| pp32768 | 930 | 2026-12-19 |
+
+llama-server with a 2243-token English prompt and 200 generated tokens, 2026-12-20:
 
 | Context checkpoints | Prompt, first run | Prompt, later runs | Generation |
 | --- | ---: | ---: | ---: |
@@ -162,35 +181,10 @@ llama-server with a 2243-token English prompt and 200 generated tokens:
 | Off (`--ctx-checkpoints 0`) | 910 tokens/s | 1053, 1058 tokens/s | 30 tokens/s |
 
 - The 13.4 GB n-gram (per-layer) embedding stays on the SSD and its rows are read on demand. Loading it into RAM
-  (`-lzm off`) gave the same text at the same speed, and left 0.2 GB of memory free while loading.
+  (`-lzm off`) gave the same text at the same speed, and left 0.2 GB of memory free while loading (2026-12-20).
 - How a prompt is cut into chunks changes the rounding, so checkpoints on and off can give different text.
-  Against llama.cpp on the CPU, at 48 places in English, Chinese and Python text, the most likely next token was the
-  same at 48 for prefill and 46 for decode; the mean KL divergence was 0.013 and 0.009.
 - [NPU against CPU](#check-the-npu-against-the-cpu), all 15 subparts: median relative error per token 0.004 to 0.056,
-  largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes. Measured on an earlier build.
-
-### MiniCPM
-
-The same settings, two repetitions, against the Hexagon backend of llama.cpp b13548 (`-dev HTP0`) on the same machine,
-in tokens/s. `1024 + 128` is measured as one run: 1024 prompt tokens, then 128 generated.
-
-| Test | MiniCPM5-15B-A2.5B | llama.cpp | MiniCPM-V-4.7-35B-A3B | llama.cpp |
-| --- | ---: | ---: | ---: | ---: |
-| pp512 | 1863 | 795 | 1468 | 819 |
-| pp1024 | 2083 | 993 | 1769 | 1190 |
-| pp4096 | 1801 | 919 | 1726 | 1158 |
-| tg128 | 59.2 | 43.8 | 42.6 | 42.5 |
-| 1024 + 128 | 430 | 281 | 314 | 294 |
-| 4096 + 256 | 613 | 396 | 499 | 440 |
-
-Most likely next token equal to llama.cpp's on the CPU, at 48 places in English, Chinese and Python text, and the mean
-KL divergence:
-
-| | MiniCPM5-15B-A2.5B | MiniCPM-V-4.7-35B-A3B |
-| --- | ---: | ---: |
-| This backend, prefill | 42, 0.048 | 45, 0.020 |
-| This backend, decode | 46, 0.012 | 47, 0.004 |
-| llama.cpp's Hexagon backend | 40, 0.130 | 42, 0.079 |
+  largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes (2026-12-18).
 
 ## Limitations
 
