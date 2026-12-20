@@ -573,7 +573,9 @@ register_stage(
         "form-add-norm-stats",
         "attention_decomposed",
         "stats_combined",
-        lambda module, _target: form_add_norm_stats(module),
+        # A target without a kernel for the combined operation keeps the add and its statistics apart.
+        lambda module, target: (form_add_norm_stats(module) if getattr(target, "combines_add_norm_stats", True)
+                                else module),
         compatible_input_stages=frozenset({"stats_threaded"}),
     ))
 

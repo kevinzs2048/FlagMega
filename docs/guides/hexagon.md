@@ -9,7 +9,7 @@ To run a model now, follow an example. It covers the environment, the build and 
 
 | Example | Chip | Host |
 | --- | --- | --- |
-| [Qwen4-35B-A3B Q4_K_M](https://github.com/flagos-ai/FlagMega/tree/main/examples/04-qwen4-35b-a3b/qualcomm-x2-elite-extreme-q4_k_m) | Snapdragon X2 Elite Extreme, `hexagon-v81` | Windows ARM64 |
+| [Qwen4-35B-A3B, MiniCPM5-15B-A2.5B, MiniCPM-V-4.7-35B-A3B Q4_K_M](https://github.com/flagos-ai/FlagMega/tree/main/examples/04-qwen4-35b-a3b/qualcomm-x2-elite-extreme-q4_k_m) | Snapdragon X2 Elite Extreme, `hexagon-v81` | Windows ARM64 |
 | [Qwen3.5-4B Q8_0 / Q4_K_M](https://github.com/flagos-ai/FlagMega/tree/main/examples/06-qwen3.5-4b/qualcomm-qcs9075-gguf) | QCS9075, `hexagon-v73` | Linux aarch64 |
 
 ## What runs where

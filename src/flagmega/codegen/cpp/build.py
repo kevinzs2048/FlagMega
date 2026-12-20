@@ -573,7 +573,8 @@ def build_hexagon_program_library(sources, output: str | Path, *, target: str, d
     for source in sources:
         if not source.is_file():
             raise CodegenError(f"Generated C++ source {source} is missing.")
-    use_long_calls = os.environ.get("FLAGMEGA_HEXAGON_LONG_CALLS") == "1" or len(sources) >= 20
+    # Libraries of this many programs pass the 8 MiB reach of a direct call (below); skip the attempt without long calls.
+    use_long_calls = os.environ.get("FLAGMEGA_HEXAGON_LONG_CALLS") == "1" or len(sources) >= 12
     if use_long_calls:
         return _link_hexagon_programs(toolchain, sources, output, work, ("-mlong-calls",), ("-Wl,-Bsymbolic",),
                                       defines=defines, extra_objects=extra_objects)

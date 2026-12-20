@@ -1,0 +1,27 @@
+{
+  "name": "minicpm5-15b-a2.5b",
+  "library": "libminicpm5_15b_ggml.so",
+  "importer": "ggml_decoder",
+  "layers": 28,
+  "parts": [
+    "0-4",
+    "5-9",
+    "10-14",
+    "15-19",
+    "20-23",
+    "24-27"
+  ],
+  "host_embedding": false,
+  "host_output": false,
+  "cpu_tensors": [],
+  "context": 33792,
+  "prefill_sizes": [
+    1024,
+    512
+  ],
+  "numerics": {
+    "decode": "hexagon-decode",
+    "prefill": "hexagon-prefill-fp16-softmax"
+  },
+  "max_chunk_mib": 1000
+}

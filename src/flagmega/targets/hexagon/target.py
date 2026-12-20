@@ -17,6 +17,8 @@ class HexagonTarget(PyFttTarget):
     # Entry tensors arrive contiguous: an innermost-axis pack of one is a view
     # (a pipelined model part takes the previous part's hidden state as is).
     entry_parameter_pack_views = True
+    # hexagon_fusion.py pairs an add with the norm_stats call that reads it, so the add kernel writes both results.
+    combines_add_norm_stats = False
 
     def __init__(self, capability: HexagonCapability | None = None, *, options: FttTargetOptions | None = None,
                  triton_implementation_model=None, packing_policy=None, **policies) -> None:

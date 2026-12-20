@@ -388,6 +388,14 @@ def write_outputs(out, files):
         tmp.replace(out / name)
 
 
+def record_library(manifest, library):
+    """Write the library's CRC-32 and size into a manifest exported before the library was built."""
+    crc, size = file_crc(library)
+    lines = [f"library {crc:08x} {size} {library.name}" if line.startswith("library ") else line
+             for line in manifest.read_text().splitlines()]
+    write_outputs(manifest.parent, {manifest.name: ("\n".join(lines) + "\n").encode()})
+
+
 def export_part(gguf, build, libdir, part, sizes, kv_layout, library_path=None, chunks_path=None,
                 decode_name=None, prefill_names=None):
     decode = build / (decode_name or f"decode-s{part}")
@@ -476,7 +484,8 @@ def export_part(gguf, build, libdir, part, sizes, kv_layout, library_path=None, 
     if capacity is None:
         raise SystemExit(f"{decode}: no paged attention state (KV capacity unknown)")
     lines.append(f"capacity {capacity}")
-    crc, size = file_crc(library)
+    # 0 bytes for a library that is still to be built: record_library fills it in.
+    crc, size = (0, 0) if library_path is not None and not library.is_file() else file_crc(library)
     lines.append(f"library {crc:08x} {size} {library.name}")
     lines.append(f"rdata {total}")
     lines += [f"chunk {lo} {hi}" for lo, hi in chunks]

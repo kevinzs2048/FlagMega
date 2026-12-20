@@ -9,7 +9,7 @@ repeat starts from the same states, so repeats must give identical bytes.
 Needs ARM64 Python (the host library is ARM64) with numpy and llama.cpp's gguf-py, and the reference files of
 dump_ref.exe. Run env.ps1 first. Example:
 
-    python check\\check_part.py --ref $OUT\\ref --part 4 --program decode --tokens 512
+    python check\\check_part.py --gguf $MODEL_GGUF --ref $OUT\\ref --part 4 --program decode --tokens 512
 """
 from __future__ import annotations
 
@@ -42,10 +42,13 @@ def read_manifest(path: Path):
     return chunks, derived, weights, programs
 
 
+def result_name(program) -> str:
+    """``layer_<last layer>_0``, or ``logits`` for the part that holds the LM head."""
+    return next(a["name"] for a in program["args"] if a["kind"] == "result")
+
+
 def result_layer(program) -> int:
-    # The result argument is named layer_<last layer>_0.
-    name = next(a["name"] for a in program["args"] if a["kind"] == "result")
-    return int(name.split("_")[1])
+    return int(result_name(program).split("_")[1])
 
 
 def main() -> int:
@@ -53,8 +56,8 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", type=Path, default=Path(env_out) if env_out else None, help="$OUT of env.ps1")
     p.add_argument("--model-dir", default="qwen4-35b-a3b")
-    p.add_argument("--gguf", type=Path, help="default: $OUT\\models\\Qwen4-35B-A3B-Q4_K_M.gguf")
-    p.add_argument("--library", type=Path, help="default: $OUT\\stage\\libqwen4_35b_ggml.so")
+    p.add_argument("--gguf", type=Path, required=True)
+    p.add_argument("--library", type=Path, help="default: the library in $OUT\\MODEL_DIR\\stage")
     p.add_argument("--ref", type=Path, required=True, help="directory written by dump_ref.exe")
     p.add_argument("--part", type=int, required=True)
     p.add_argument("--program", default="decode", help="decode, prefill1024 or prefill512")
@@ -63,8 +66,7 @@ def main() -> int:
     a = p.parse_args()
     if a.out is None:
         p.error("--out is required when env.ps1 has not been run")
-    gguf_path = a.gguf or a.out / "models" / "Qwen4-35B-A3B-Q4_K_M.gguf"
-    lib = a.library or a.out / "stage" / "libqwen4_35b_ggml.so"
+    lib = a.library or next((a.out / a.model_dir / "stage").glob("lib*_ggml.so"))
 
     import gguf  # llama.cpp's gguf-py
 
@@ -75,7 +77,7 @@ def main() -> int:
     prog = next(pr for pr in programs if pr["name"].rsplit("-s", 1)[0] == a.program)
     # The provider numbers programs across subparts in parts.txt order.
     program_id = sum(len(m[3]) for m in manifests[: a.part]) + prog["index"]
-    last = result_layer(prog)
+    has_head = result_name(prog) == "logits"
     mdir = parts[a.part] / "assets" / "ggml"
     init = (mdir / "init.bin").read_bytes() if (mdir / "init.bin").exists() else b""
     der = (mdir / "derived.bin").read_bytes()
@@ -91,8 +93,19 @@ def main() -> int:
     def ref(name):  # one row per token
         return np.fromfile(a.ref / f"{name}.f32", np.float32).reshape(n_ref, -1)[:T]
 
-    x_ref = ref("model.input_embed" if a.part == 0 else f"l_last-{result_layer(manifests[a.part - 1][3][0])}")
-    gold = ref(f"l_last-{last}")
+    def hidden(layer):  # llama.cpp names a layer's output l_last in Qwen4 and l_out in the other models
+        return ref(next(n for n in (f"l_last-{layer}", f"l_out-{layer}") if (a.ref / f"{n}.f32").exists()))
+
+    if a.part:
+        x_ref = hidden(result_layer(manifests[a.part - 1][3][0]))
+    elif any(x["name"] == "input_ids" for x in prog["args"]):
+        x_ref = np.fromfile(a.ref / "tokens.i32", np.int32)[:T]
+    else:
+        x_ref = ref("model.input_embed")
+    if has_head:  # one row of logits per call: the last token's
+        gold = ref("result_output")[rows - 1::rows]
+    else:
+        gold = hidden(result_layer(prog))
     has_ple = any(x["name"] == "ple_rows" for x in prog["args"])
     ple_ref = ref("ple_embd") if has_ple else None
 
@@ -117,7 +130,7 @@ def main() -> int:
         return fd.value, addr
 
     # Weight chunks: GGUF tensors as they are, plus the derived (repacked) data, at the manifest's offsets.
-    tensors = {t.name: t for t in gguf.GGUFReader(str(gguf_path)).tensors}
+    tensors = {t.name: t for t in gguf.GGUFReader(str(a.gguf)).tensors}
     chunk_bufs = []
     for lo, hi in chunks:
         fd, addr = alloc(hi - lo)
@@ -164,7 +177,7 @@ def main() -> int:
     first, hashes, dsp_us = None, [], 0
     for rep in range(a.repeat):
         for b in bufs:
-            if b[3] is not None and b[0]["kind"] == "state":
+            if b[3] is not None and b[0]["kind"] in ("state", "param"):
                 put(b, b[3])
         out = []
         for s in range(0, T, rows):
@@ -176,7 +189,7 @@ def main() -> int:
             if rc or entry.value:
                 sys.exit(f"launch failed at token {s}: rc {rc}, entry {entry.value}")
             dsp_us += du.value
-            out.append(get(result, (rows, -1)))
+            out.append(get(result, (1 if has_head else rows, -1)))
         out = np.concatenate(out)
         hashes.append(hashlib.sha1(out.tobytes()).hexdigest()[:8])
         if first is None:
@@ -187,10 +200,12 @@ def main() -> int:
 
     err = np.linalg.norm(first - gold, axis=1) / np.linalg.norm(gold, axis=1)
     worst = np.argsort(-np.nan_to_num(err, nan=np.inf))[:5]
-    print(f"part {a.part} {prog['name']} (layers to {last}), {T} tokens: {dsp_us / a.repeat / 1000:.1f} ms on the NPU, "
+    print(f"part {a.part} {prog['name']} ({'logits' if has_head else 'layers to %d' % result_layer(prog)}), {T} tokens: {dsp_us / a.repeat / 1000:.1f} ms on the NPU, "
           f"repeats {'identical' if len(set(hashes)) == 1 else 'DIFFER'} {hashes}")
     print(f"  vs CPU, relative error per token: median {np.median(err):.3g}, p99 {np.quantile(err, .99):.3g}, "
           f"max {np.nanmax(err):.3g}; worst tokens {[(int(i), round(float(err[i]), 3)) for i in worst]}")
+    if has_head:
+        print(f"  same most likely token as the CPU: {int((first.argmax(1) == gold.argmax(1)).sum())} of {len(gold)}")
     return 0 if len(set(hashes)) == 1 and np.isfinite(err).all() else 1
 
 

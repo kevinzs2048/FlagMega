@@ -98,13 +98,14 @@ def import_part(spec: ModelSpec, checkpoint, index: int, *, phase: str, tokens: 
 
 
 def render(spec: ModelSpec, checkpoint, out: Path, *, target: str, context: int, prefill: list[int],
-           force: bool) -> None:
+           force: bool, parts: list[int] | None = None) -> None:
     from flagmega.artifacts import write_artifact
     from flagmega.compiler import Compiler
     from flagmega.options import CompileOptions
 
     options = CompileOptions(target=target, bufferize_opt_level="optimized")
-    for index, layers in enumerate(spec.parts):
+    for index in range(len(spec.parts)) if parts is None else parts:
+        layers = spec.parts[index]
         for name, phase, tokens in [("decode", "decode", 1), *((f"prefill{n}", "prefill", n) for n in prefill)]:
             directory = out / f"{name}-s{index}"
             weights = directory / "assets" / "rdata.bin"
@@ -126,14 +127,15 @@ def render(spec: ModelSpec, checkpoint, out: Path, *, target: str, context: int,
                 os.link(out / f"decode-s{index}" / "assets" / "rdata.bin", weights)
 
 
-def split_weights(spec: ModelSpec, gguf, out: Path, prefill: list[int]) -> tuple[list[Path], list[Path]]:
+def split_weights(spec: ModelSpec, gguf, out: Path, prefill: list[int],
+                  parts: list[int] | None = None) -> tuple[list[Path], list[Path]]:
     """``(rewritten sources in program order, chunk list of each part)``."""
     from flagmega.export.ggml_hexagon import coalesce_declared, declared_names, rdata_entries
     from flagmega.export.hexagon_chunks import chunks_of, transform
 
     work = out / ".ggml"
     sources, chunk_files = [], []
-    for index in range(len(spec.parts)):
+    for index in range(len(spec.parts)) if parts is None else parts:
         decode = out / f"decode-s{index}"
         entries, _, table = rdata_entries(decode)
         named = coalesce_declared(gguf, entries, declared_names(gguf, table, decode))
@@ -153,30 +155,39 @@ def build(spec: ModelSpec, gguf_path: Path, out: Path, *, target: str, context: 
           force: bool = False, keep_weights: bool = False) -> Path:
     """Build ``out/<library>`` and the manifests beside it; returns the library."""
     from flagmega.codegen.cpp.build import build_hexagon_program_library
-    from flagmega.export.ggml_hexagon import GgufFile, export_part
+    from flagmega.export.ggml_hexagon import GgufFile, export_part, record_library
     from flagmega.importer import InPlaceGGUFCheckpoint
 
     context = context or spec.context
     spec.check_context(context)
     prefill = list(spec.prefill_sizes)
     out.mkdir(parents=True, exist_ok=True)
-    print(f"[1/4] Compiling {len(spec.parts)} parts x {1 + len(prefill)} programs to C++", flush=True)
-    render(spec, InPlaceGGUFCheckpoint(gguf_path), out, target=target, context=context, prefill=prefill, force=force)
-    print("[2/4] Splitting the weights into chunks", flush=True)
-    gguf = GgufFile(str(gguf_path))
-    sources, chunk_files = split_weights(spec, gguf, out, prefill)
-    print(f"[3/4] Building {spec.library} from {len(sources)} programs", flush=True)
     library = out / spec.library
+    gguf, checkpoint = GgufFile(str(gguf_path)), InPlaceGGUFCheckpoint(gguf_path)
+    sources, manifests = [], []
+    print(f"[1/2] Compiling {len(spec.parts)} parts x {1 + len(prefill)} programs to C++", flush=True)
+    for index in range(len(spec.parts)):
+        programs = [out / f"{name}-s{index}" for name in ("decode", *(f"prefill{n}" for n in prefill))]
+        manifests.append(programs[0] / "assets" / "ggml" / "manifest.txt")
+        done = manifests[-1].is_file() and all((p / "artifact.json").is_file() for p in programs)
+        if done and not force:
+            print(f"  reusing part {index}", flush=True)
+        else:
+            render(spec, checkpoint, out, target=target, context=context, prefill=prefill, force=force, parts=[index])
+        part_sources, (chunks,) = split_weights(spec, gguf, out, prefill, parts=[index])
+        sources += part_sources
+        if force or not done:
+            export_part(gguf, out, out, index, prefill, "llama", library_path=library, chunks_path=chunks)
+        if not keep_weights:  # a copy of the part's GGUF tensors: delete it before the next part writes its own
+            for program in programs:
+                (program / "assets" / "rdata.bin").unlink(missing_ok=True)
+    print(f"[2/2] Building {spec.library} from {len(sources)} programs", flush=True)
     shutil.rmtree(f"{library}.objects", ignore_errors=True)  # the kernel headers may have changed
     build_hexagon_program_library(sources, library, target=target)
-    print("[4/4] Writing the manifests", flush=True)
-    for index, chunks in enumerate(chunk_files):
-        export_part(gguf, out, out, index, prefill, "llama", library_path=library, chunks_path=chunks)
+    for manifest in manifests:
+        record_library(manifest, library)
     (out / "parts.txt").write_text(
         "".join(f"{(out / f'decode-s{index}').resolve()}\n" for index in range(len(spec.parts))), encoding="utf-8")
-    if not keep_weights:  # llama.cpp owns the weights at run time
-        for weights in out.glob("*/assets/rdata.bin"):
-            weights.unlink()
     return library
 
 

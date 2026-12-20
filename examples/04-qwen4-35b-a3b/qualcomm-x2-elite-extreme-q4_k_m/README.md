@@ -16,6 +16,17 @@ llama-server / llama-completion / llama-bench   unmodified llama.cpp
 llama.cpp owns the weights and the KV cache. The compiled library holds code only, so the GGUF file is needed at
 run time too.
 
+The same scripts run two more models:
+
+| `-Model` | File in `out\models` | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| `qwen4-35b-a3b` (default) | `Qwen4-35B-A3B-Q4_K_M.gguf` | 37,308,182,816 | `e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7` |
+| `minicpm5-15b-a2.5b` | `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` | 9,115,883,936 | `658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523` |
+| `minicpm-v-4.7-35b-a3b` (text only) | `MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf` | 21,166,255,008 | `9ecf91e814d7e9adc64325b1b65f8628a9b1bb8da4f61a92869ca7489bfd888e` |
+
+The steps below are written for Qwen4. For another model, put its file in place and give `-Model` to `setup.ps1`,
+`run.ps1` and `env.ps1`.
+
 ## Requirements
 
 Checked on this machine; other configurations are untested.
@@ -24,7 +35,7 @@ Checked on this machine; other configurations are untested.
 | --- | --- |
 | SoC | Snapdragon X2 Elite Extreme X2E94100 (Hexagon v81, 8 MiB VTCM) |
 | Memory | 48 GB. The model does not fit the NPU's memory limit on a 32 GB machine with these settings. |
-| Free disk | 35 GB for the GGUF file and about 30 GB during the build |
+| Free disk | 35 GB for the GGUF file and about 5 GB during the build |
 | OS | Windows 11 ARM64, with the Hexagon NPU driver (`qcnspmcdm*` in the driver store) |
 
 Install:
@@ -76,8 +87,7 @@ llama.cpp changes its backend interface often; `d264076` is the revision this wa
 from the `hexagon` provider of ggml-flagos; `setup.ps1` stops if your clone does not have it.
 
 Put `Qwen4-35B-A3B-Q4_K_M.gguf` (34.7 GiB) into `D:\fm\out\models`, or pass `-Gguf <path>` to both scripts below.
-The compiled library fits the tensor types of one file: the one used here is 37,308,182,816 bytes, SHA-256
-`e460b427a02773d2efb8f7c267460763333991ef46fb7e6db632894f7a2da3e7`.
+The compiled library fits the tensor types of one file, the one in the table above.
 
 ## 3. Build
 
@@ -95,9 +105,9 @@ model file, and stops with the reason if one is missing. Then it:
 2. builds the FastRPC transport and FlagMega's native runtime into `D:\fm\out`;
 3. builds llama.cpp with the ggml-flagos backend into `D:\fm\ggml-flagos\build\bin`;
 4. compiles the model: 15 subparts x 3 programs, linked into `libqwen4_35b_ggml.so` and signed into
-   `D:\fm\out\stage`.
+   `D:\fm\out\qwen4-35b-a3b\stage`.
 
-The first run took 59 minutes, almost all of it step 4. If it stops halfway, run `.\setup.ps1` again: finished work
+The first run took 59 minutes, almost all of it step 4 (MiniCPM-V: 27 minutes). If it stops halfway, run `.\setup.ps1` again: finished work
 is kept.
 
 To update, run `git pull` in `FlagMega` and `ggml-flagos`, then `.\setup.ps1 -Force`. Without `-Force` the library that
@@ -154,6 +164,29 @@ llama-server with a 2243-token English prompt and 200 generated tokens:
 - [NPU against CPU](#check-the-npu-against-the-cpu), all 15 subparts: median relative error per token 0.004 to 0.056,
   largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes. Measured on an earlier build.
 
+### MiniCPM
+
+The same settings, two repetitions, against the Hexagon backend of llama.cpp b13548 (`-dev HTP0`) on the same machine,
+in tokens/s. `1024 + 128` is measured as one run: 1024 prompt tokens, then 128 generated.
+
+| Test | MiniCPM5-15B-A2.5B | llama.cpp | MiniCPM-V-4.7-35B-A3B | llama.cpp |
+| --- | ---: | ---: | ---: | ---: |
+| pp512 | 1863 | 795 | 1468 | 819 |
+| pp1024 | 2083 | 993 | 1769 | 1190 |
+| pp4096 | 1801 | 919 | 1726 | 1158 |
+| tg128 | 59.2 | 43.8 | 42.6 | 42.5 |
+| 1024 + 128 | 430 | 281 | 314 | 294 |
+| 4096 + 256 | 613 | 396 | 499 | 440 |
+
+Most likely next token equal to llama.cpp's on the CPU, at 48 places in English, Chinese and Python text, and the mean
+KL divergence:
+
+| | MiniCPM5-15B-A2.5B | MiniCPM-V-4.7-35B-A3B |
+| --- | ---: | ---: |
+| This backend, prefill | 42, 0.048 | 45, 0.020 |
+| This backend, decode | 46, 0.012 | 47, 0.004 |
+| llama.cpp's Hexagon backend | 40, 0.130 | 42, 0.079 |
+
 ## Limitations
 
 - Full-attention layers should attend to the top 2048 positions only (QSA). Above 2048 tokens this build attends to
@@ -185,7 +218,7 @@ of ggml-flagos. To run single steps by hand, do the same in a new window:
 cd D:\fm\FlagMega\examples\04-qwen4-35b-a3b\qualcomm-x2-elite-extreme-q4_k_m
 . .\env.ps1 -Root D:\fm
 .\build_host.ps1                     # step 2 of setup.ps1
-& $PY build.py --force               # step 4; build.py --help lists the options, such as --ctx
+& $PY build.py --gguf $MODEL_GGUF --force   # step 4; build.py --help lists the options, such as --ctx
 ```
 
 Step 3 is the CMake build in [`setup.ps1`](setup.ps1), with `-DGGML_FLAGOS_HEXAGON=ON` (it is off by default, and
@@ -213,11 +246,10 @@ as a long README:
 
 ```powershell
 .\check\build_dump.ps1
-$GGUF = "$OUT\models\Qwen4-35B-A3B-Q4_K_M.gguf"
 $REF = "$OUT\ref"; mkdir $REF
 $names = "model.input_embed,ple_embd," + (((0..39) | % { "l_last-$_" }) -join ",")
 $keep = $env:GGML_BACKEND_PATH; $env:GGML_BACKEND_PATH = ""      # CPU only
-& "$BIN\dump_ref.exe" $GGUF TEXT.txt 2048 1024 $REF $names
+& "$BIN\dump_ref.exe" $MODEL_GGUF TEXT.txt 2048 1024 $REF $names
 $env:GGML_BACKEND_PATH = $keep
 ```
 
@@ -225,9 +257,9 @@ Then check each subpart and program:
 
 ```powershell
 foreach ($part in 0..14) {
-    & $PYA .\check\check_part.py --ref $REF --part $part --program decode --tokens 512 --repeat 1
-    & $PYA .\check\check_part.py --ref $REF --part $part --program prefill1024 --tokens 2048
-    & $PYA .\check\check_part.py --ref $REF --part $part --program prefill512 --tokens 1024
+    & $PYA .\check\check_part.py --gguf $MODEL_GGUF --ref $REF --part $part --program decode --tokens 512 --repeat 1
+    & $PYA .\check\check_part.py --gguf $MODEL_GGUF --ref $REF --part $part --program prefill1024 --tokens 2048
+    & $PYA .\check\check_part.py --gguf $MODEL_GGUF --ref $REF --part $part --program prefill512 --tokens 1024
 }
 ```
 
@@ -242,7 +274,14 @@ part 14 prefill1024-s14 (layers to 39), 2048 tokens: 424.2 ms on the NPU, repeat
 What to expect is in [Results](#results). A kernel bug usually shows as a maximum far above that on a few tokens,
 or as repeats that differ. The script exits with 1 when repeats differ or a value is not finite.
 
-Each run loads the subpart's weights (up to 4 GB) first, so one run takes one to three minutes. It is one NPU
+This does not cover what connects the subparts. `check_text.py` runs the whole model on three texts of at least 1100
+tokens each, with prompt lengths that do not fill a chunk, and compares the next token with the CPU:
+
+```powershell
+& $PYA .\check\check_text.py --bin $BIN --model $Model --gguf $MODEL_GGUF en.txt zh.txt code.txt
+```
+
+Each run of `check_part.py` loads the subpart's weights (up to 4 GB) first, so one run takes one to three minutes. It is one NPU
 process: do not run llama.cpp at the same time.
 
 ## Files
@@ -257,4 +296,4 @@ process: do not run llama.cpp at the same time.
 | [`build.py`](build.py) | Compiles, links and signs the model library |
 | [`sign.py`](sign.py) | Catalog signing |
 | [`host/`](host) | Windows ARM64 sources of the FastRPC transport |
-| [`check/`](check) | CPU reference dump and the per-subpart check (For developers) |
+| [`check/`](check) | CPU reference dump, the per-subpart check and the whole-model check (For developers) |

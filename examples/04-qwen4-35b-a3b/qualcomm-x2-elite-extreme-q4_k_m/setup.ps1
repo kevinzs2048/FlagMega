@@ -8,17 +8,18 @@
 #   .\setup.ps1                                        later
 #   .\setup.ps1 -Force                                 after a change to FlagMega's kernels
 param(
+    [string]$Model = "qwen4-35b-a3b",   # or minicpm5-15b-a2.5b, minicpm-v-4.7-35b-a3b (env.ps1)
     [string]$Python,    # x64 Python 3.10 or 3.11; used once, to create $Root\venv-x64
     [string]$Root = (Get-Item $PSScriptRoot).Parent.Parent.Parent.Parent.FullName,
     [string]$Sdk,       # Hexagon SDK root, if not C:\Qualcomm\Hexagon_SDK\6.7.0.0
-    [string]$Gguf,      # default: $Root\out\models\Qwen4-35B-A3B-Q4_K_M.gguf
+    [string]$Gguf,      # default: the model's file name in $Root\out\models
     [switch]$Force      # compile every program of the model again
 )
 $ErrorActionPreference = "Stop"
-$envArgs = @{ Root = $Root }
+$envArgs = @{ Root = $Root; Model = $Model }
 if ($Sdk) { $envArgs.Sdk = $Sdk }
 . (Join-Path $PSScriptRoot "env.ps1") @envArgs
-if (-not $Gguf) { $Gguf = Join-Path $OUT "models\Qwen4-35B-A3B-Q4_K_M.gguf" }
+if (-not $Gguf) { $Gguf = $MODEL_GGUF }
 $started = Get-Date
 
 function Step([string]$text) { Write-Host "`n== $text" -ForegroundColor Cyan }
@@ -43,9 +44,10 @@ if (-not (Test-Path (Join-Path $FLAGOS "ggml-flagos\providers\hexagon"))) {
 }
 $rev = git -C $LLAMA rev-parse --short=7 HEAD
 if ($rev -ne "d264076") { Write-Warning "llama.cpp is at $rev; this was checked with d264076" }
-if (-not (Test-Path $Gguf)) { Fail "no model file ${Gguf}: put Qwen4-35B-A3B-Q4_K_M.gguf there or pass -Gguf" }
-if ((Get-Item $Gguf).Length -ne 37308182816) {
-    Write-Warning "$Gguf is not the file this was checked with (37,308,182,816 bytes); other tensor types can fail"
+if (-not (Test-Path $Gguf)) { Fail "no model file ${Gguf}: put it there or pass -Gguf" }
+$bytes = $MODELS[$Model].Bytes
+if ((Get-Item $Gguf).Length -ne $bytes) {
+    Write-Warning "$Gguf is not the file this was checked with ($bytes bytes); other tensor types can fail"
 }
 "Hexagon SDK $env:HEXAGON_SDK_ROOT; NPU driver found; test signing on; certificate found; llama.cpp $rev"
 
@@ -81,15 +83,15 @@ Native "cmake" @("--build", "$FLAGOS\build", "--target", "ggml-flagos", "flagos-
 Native "$BIN\flagos-check-core.exe" @()
 
 Step "4/4 The model library (about an hour the first time)"
-$library = Join-Path $OUT "stage\libqwen4_35b_ggml.so"
+$library = Join-Path $stage $spec.library
 if ((Test-Path $library) -and -not $Force) {
     "already built: $library (-Force compiles it again)"
 } else {
-    $arguments = @((Join-Path $PSScriptRoot "build.py"), "--gguf", $Gguf)
+    $arguments = @((Join-Path $PSScriptRoot "build.py"), "--model", $Model, "--gguf", $Gguf)
     if ($Force) { $arguments += "--force" }
     Native $PY $arguments
 }
 
 $minutes = [math]::Round(((Get-Date) - $started).TotalMinutes)
-Write-Host "`nsetup.ps1: done in $minutes min. Next: .\run.ps1 (or .\run.ps1 server, .\run.ps1 bench)" `
+Write-Host "`nsetup.ps1: done in $minutes min. Next: .\run.ps1 -Model $Model (or with server, bench)" `
     -ForegroundColor Green
