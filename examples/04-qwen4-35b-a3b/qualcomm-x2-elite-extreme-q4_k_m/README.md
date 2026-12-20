@@ -138,16 +138,21 @@ The server returns the model's reasoning in `reasoning_content`. It counts towar
 
 llama-bench with the settings of `.\run.ps1 bench` on the machine above, on AC power, two repetitions:
 
-| Test | Tokens/s |
-| --- | ---: |
-| pp512 | 900.3 |
-| pp1024 | 1037.1 |
-| pp4096 | 1031.2 |
-| pp16384 * | 971.3 |
-| pp32768 * | 929.6 |
-| tg128 | 29.1 |
+| Test | Tokens/s | llama.cpp |
+| --- | ---: | ---: |
+| pp512 | 907 | 660 |
+| pp1024 | 1040 | 874 |
+| pp4096 | 1035 | 874 |
+| pp16384 * | 971 | |
+| pp32768 * | 930 | |
+| tg128 | 29.9 | 20.9 |
+| 1024 + 128 | 216 | 156 |
+| 4096 + 256 | 336 | 250 |
 
-\* Measured one build earlier; the later change only affects prompts that do not fill their last chunk.
+llama.cpp is b13548 with its own Hexagon backend (`-dev HTP0`) and its default `-lzm`, which is faster for it than
+`-lzm on`. `1024 + 128` is measured as one run: 1024 prompt tokens, then 128 generated.
+
+\* Measured on an earlier build.
 
 llama-server with a 2243-token English prompt and 200 generated tokens:
 
@@ -159,8 +164,8 @@ llama-server with a 2243-token English prompt and 200 generated tokens:
 - The 13.4 GB n-gram (per-layer) embedding stays on the SSD and its rows are read on demand. Loading it into RAM
   (`-lzm off`) gave the same text at the same speed, and left 0.2 GB of memory free while loading.
 - How a prompt is cut into chunks changes the rounding, so checkpoints on and off can give different text.
-  Against llama.cpp on the CPU, at 48 places in English, Chinese and Python text, the most likely next token
-  was the same at all 48; the mean KL divergence was 0.012.
+  Against llama.cpp on the CPU, at 48 places in English, Chinese and Python text, the most likely next token was the
+  same at 48 for prefill and 46 for decode; the mean KL divergence was 0.013 and 0.009.
 - [NPU against CPU](#check-the-npu-against-the-cpu), all 15 subparts: median relative error per token 0.004 to 0.056,
   largest 0.21 (one token in subpart 12). Repeated runs gave identical bytes. Measured on an earlier build.
 
